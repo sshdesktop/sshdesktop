@@ -20,6 +20,8 @@ export interface TargetServer {
   groupId?: string;
   notes?: string;
   osType?: string;
+  proxy_jump?: string;
+  keepalive_interval_sec?: number;
 }
 
 export interface TargetHealth {
@@ -136,6 +138,8 @@ export interface FleetServer {
   osType?: string;
   status: 'active' | 'inactive';
   notes?: string;
+  proxy_jump?: string;
+  keepalive_interval_sec?: number;
   lastChecked?: number;
   createdAt: number;
   updatedAt?: number;

@@ -344,6 +344,8 @@ export async function executeOnServer(
           color: (server as any).color,
           group: server.group,
           tags: server.tags || [],
+          keepalive_interval_sec: (server as any).keepalive_interval_sec,
+          proxy_jump: (server as any).proxy_jump,
         });
         // Retry execution after establishing connection
         res = await sshExec(server.id, preparedCommand);
@@ -418,15 +420,17 @@ export async function executeParallelFleet(
   concurrency: number = 5,
   onServerStart: (serverId: string) => void,
   onServerFinish: (serverId: string, result: ServerExecutionResult) => void,
-  isCancelled: () => boolean
+  isCancelled: () => boolean,
+  stopOnError: boolean = false
 ): Promise<Record<string, ServerExecutionResult>> {
   const results: Record<string, ServerExecutionResult> = {};
   const queue = [...servers];
   const maxWorkers = Math.max(1, Math.min(concurrency, queue.length));
+  let hasFailed = false;
 
   async function worker() {
     while (queue.length > 0) {
-      if (isCancelled()) break;
+      if (isCancelled() || (stopOnError && hasFailed)) break;
       const server = queue.shift();
       if (!server) break;
 
@@ -435,15 +439,22 @@ export async function executeParallelFleet(
       const res = await executeOnServer(server, interpolatedCmd, isSudo);
       results[server.id] = res;
       onServerFinish(server.id, res);
+
+      if (stopOnError && res.status === 'failed') {
+        hasFailed = true;
+      }
     }
   }
 
   const workers = Array.from({ length: maxWorkers }, () => worker());
   await Promise.all(workers);
 
-  // If cancelled, mark any unreached as skipped
+  // If cancelled or stopped early due to stopOnError, mark remaining as skipped
   for (const s of servers) {
     if (!results[s.id]) {
+      const skippedReason = hasFailed
+        ? 'Execution halted: A previous node failed and Stop-On-Error is enabled.'
+        : 'Execution was cancelled by user.';
       results[s.id] = {
         serverId: s.id,
         serverName: s.name || s.host,
@@ -452,7 +463,7 @@ export async function executeParallelFleet(
         username: s.username,
         status: 'skipped',
         stdout: '',
-        stderr: 'Execution was cancelled by user.',
+        stderr: skippedReason,
         exitCode: -1,
         durationMs: 0,
       };
@@ -521,63 +532,76 @@ export async function executeRollingFleet(
 // ==========================================
 export async function probeFleetTelemetry(
   servers: TargetServer[],
-  onServerUpdate?: (health: TargetHealth) => void
+  onServerUpdate?: (health: TargetHealth) => void,
+  maxConcurrency: number = 8
 ): Promise<TargetHealth[]> {
   const telemetryCommand = BUILT_IN_RECIPES[0].command;
+  const results: TargetHealth[] = [];
+  const queue = [...servers];
+  const poolSize = Math.max(1, Math.min(maxConcurrency, queue.length));
 
-  const probePromises = servers.map(async (server) => {
-    const started = Date.now();
-    try {
-      const res = await executeOnServer(server, telemetryCommand, false);
-      const latencyMs = res.durationMs || (Date.now() - started);
+  async function probeWorker() {
+    while (queue.length > 0) {
+      const server = queue.shift();
+      if (!server) break;
 
-      if (res.exitCode !== 0 && !res.stdout.includes('---BEGIN_TELEMETRY---')) {
+      const started = Date.now();
+      try {
+        const res = await executeOnServer(server, telemetryCommand, false);
+        const latencyMs = res.durationMs || (Date.now() - started);
+
+        if (res.exitCode !== 0 && !res.stdout.includes('---BEGIN_TELEMETRY---')) {
+          const item: TargetHealth = {
+            serverId: server.id,
+            reachable: false,
+            latencyMs,
+            error: res.stderr || 'Host unreachable or SSH timeout',
+            lastChecked: Date.now(),
+          };
+          results.push(item);
+          onServerUpdate?.(item);
+          continue;
+        }
+
+        // Parse telemetry output
+        const raw = res.stdout;
+        const getVal = (key: string) => {
+          const match = raw.match(new RegExp(`${key}=(.*)`));
+          return match ? match[1].trim() : undefined;
+        };
+
+        const item: TargetHealth = {
+          serverId: server.id,
+          reachable: true,
+          os: getVal('OS') || server.osType || 'Linux',
+          kernel: getVal('KERNEL') || 'Unknown',
+          uptime: getVal('UPTIME') || 'Up',
+          loadAvg: getVal('LOAD') || '0.00, 0.00, 0.00',
+          memUsage: getVal('MEM') || 'N/A',
+          diskUsage: getVal('DISK') || 'N/A',
+          latencyMs,
+          lastChecked: Date.now(),
+        };
+        results.push(item);
+        onServerUpdate?.(item);
+      } catch (e: any) {
         const item: TargetHealth = {
           serverId: server.id,
           reachable: false,
-          latencyMs,
-          error: res.stderr || 'Host unreachable or SSH timeout',
+          latencyMs: Date.now() - started,
+          error: e?.message || 'Probe failed',
           lastChecked: Date.now(),
         };
+        results.push(item);
         onServerUpdate?.(item);
-        return item;
       }
-
-      // Parse telemetry output
-      const raw = res.stdout;
-      const getVal = (key: string) => {
-        const match = raw.match(new RegExp(`${key}=(.*)`));
-        return match ? match[1].trim() : undefined;
-      };
-
-      const item: TargetHealth = {
-        serverId: server.id,
-        reachable: true,
-        os: getVal('OS') || server.osType || 'Linux',
-        kernel: getVal('KERNEL') || 'Unknown',
-        uptime: getVal('UPTIME') || 'Up',
-        loadAvg: getVal('LOAD') || '0.00, 0.00, 0.00',
-        memUsage: getVal('MEM') || 'N/A',
-        diskUsage: getVal('DISK') || 'N/A',
-        latencyMs,
-        lastChecked: Date.now(),
-      };
-      onServerUpdate?.(item);
-      return item;
-    } catch (e: any) {
-      const item: TargetHealth = {
-        serverId: server.id,
-        reachable: false,
-        latencyMs: Date.now() - started,
-        error: e?.message || 'Probe failed',
-        lastChecked: Date.now(),
-      };
-      onServerUpdate?.(item);
-      return item;
     }
-  });
+  }
 
-  return Promise.all(probePromises);
+  const workers = Array.from({ length: poolSize }, () => probeWorker());
+  await Promise.all(workers);
+
+  return results;
 }
 
 // ==========================================
@@ -689,8 +713,12 @@ export function getDefaultFleetMatrix(connections: SavedConnection[] = []): Flee
     host: c.host,
     port: Number(c.port) || 22,
     username: c.username,
+    password: c.password,
+    privateKey: (c as any).privateKeyPath || (c as any).private_key_path,
     authType: (c as any).authMethod === 'key' ? 'privateKey' : 'password',
     tags: c.tags || [],
+    proxy_jump: (c as any).proxy_jump || (c as any).proxyJump,
+    keepalive_interval_sec: (c as any).keepalive_interval_sec ?? (c as any).keepaliveIntervalSec,
     status: 'active',
     createdAt: Date.now(),
   }));
@@ -744,8 +772,11 @@ export function loadStoredFleetMatrix(connections: SavedConnection[] = []): Flee
         port: Number(c.port) || 22,
         username: c.username,
         password: c.password,
+        privateKey: (c as any).privateKeyPath || (c as any).private_key_path,
         authType: (c as any).authMethod === 'key' ? 'privateKey' : 'password',
         tags: c.tags || [],
+        proxy_jump: (c as any).proxy_jump || (c as any).proxyJump,
+        keepalive_interval_sec: (c as any).keepalive_interval_sec ?? (c as any).keepaliveIntervalSec,
         status: 'active',
         createdAt: Date.now(),
       }));

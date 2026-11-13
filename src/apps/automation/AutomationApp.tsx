@@ -150,6 +150,8 @@ export default function AutomationApp() {
     tags: string;
     osType: string;
     notes: string;
+    proxy_jump?: string;
+    keepalive_interval_sec?: number;
   }>({
     name: '',
     organizationId: '',
@@ -163,6 +165,8 @@ export default function AutomationApp() {
     tags: '',
     osType: 'Linux',
     notes: '',
+    proxy_jump: '',
+    keepalive_interval_sec: 15,
   });
 
   // History Tab: View All Run Log Modal
@@ -351,10 +355,12 @@ export default function AutomationApp() {
     e?.stopPropagation();
     setBannerNotice({ text: `Testing live connection to "${server.name || server.host}"...` });
     try {
+      let updatedHealth: TargetHealth | null = null;
       await probeFleetTelemetry([server], (health) => {
+        updatedHealth = health;
         setFleetHealth(prev => ({ ...prev, [health.serverId]: health }));
       });
-      const isReachable = fleetHealth[server.id]?.reachable ?? true;
+      const isReachable = updatedHealth ? (updatedHealth as TargetHealth).reachable : (fleetHealth[server.id]?.reachable ?? false);
       setBannerNotice({
         text: `Server "${server.name || server.host}" is ${isReachable ? 'LIVE & ACTIVE' : 'OFFLINE / UNREACHABLE'}.`,
         isError: !isReachable,
@@ -606,7 +612,8 @@ export default function AutomationApp() {
           concurrency,
           onStart,
           onFinish,
-          isCancelled
+          isCancelled,
+          stopOnError
         );
       } else {
         finalResults = await executeRollingFleet(
@@ -1097,6 +1104,8 @@ ${res.stderr || '(none)'}
       tags: '',
       osType: 'Linux',
       notes: '',
+      proxy_jump: '',
+      keepalive_interval_sec: 15,
     });
     setIsServerModalOpen(true);
   };
@@ -1116,6 +1125,8 @@ ${res.stderr || '(none)'}
       tags: (server.tags || []).join(', '),
       osType: server.osType || 'Linux',
       notes: server.notes || '',
+      proxy_jump: server.proxy_jump || '',
+      keepalive_interval_sec: server.keepalive_interval_sec ?? 15,
     });
     setIsServerModalOpen(true);
   };
@@ -1149,6 +1160,8 @@ ${res.stderr || '(none)'}
             password: serverForm.password || undefined,
             privateKey: serverForm.privateKey || undefined,
             authType: serverForm.authType,
+            proxy_jump: serverForm.proxy_jump?.trim() || undefined,
+            keepalive_interval_sec: Number(serverForm.keepalive_interval_sec) || 15,
             status: 'active',
             tags: tagsArray,
             osType: serverForm.osType,
@@ -1173,6 +1186,8 @@ ${res.stderr || '(none)'}
         password: serverForm.password || undefined,
         privateKey: serverForm.privateKey || undefined,
         authType: serverForm.authType,
+        proxy_jump: serverForm.proxy_jump?.trim() || undefined,
+        keepalive_interval_sec: Number(serverForm.keepalive_interval_sec) || 15,
         status: 'active',
         tags: tagsArray,
         osType: serverForm.osType,
@@ -1262,8 +1277,11 @@ ${res.stderr || '(none)'}
           port,
           username: c.username,
           password: c.password,
+          privateKey: (c as any).privateKeyPath || (c as any).private_key_path,
           authType: (c as any).authMethod === 'key' ? 'privateKey' : 'password',
           tags: c.tags || [],
+          proxy_jump: (c as any).proxy_jump || (c as any).proxyJump,
+          keepalive_interval_sec: (c as any).keepalive_interval_sec ?? (c as any).keepaliveIntervalSec,
           status: 'active',
           createdAt: Date.now(),
         });
@@ -3214,6 +3232,34 @@ ${res.stderr || '(none)'}
                   onChange={e => setServerForm(prev => ({ ...prev, tags: e.target.value }))}
                   className="w-full px-3 py-2 rounded-xl bg-black/50 border border-white/15 text-xs text-white focus:outline-none focus:border-blue-500"
                 />
+              </div>
+
+              <div className="grid grid-cols-3 gap-3">
+                <div className="col-span-2">
+                  <label className="text-xs font-semibold text-gray-300 block mb-1">
+                    ProxyJump Bastion (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="e.g. jumpuser@bastion.example.com:22"
+                    value={serverForm.proxy_jump || ''}
+                    onChange={e => setServerForm(prev => ({ ...prev, proxy_jump: e.target.value }))}
+                    className="w-full px-3 py-2 rounded-xl bg-black/50 border border-white/15 text-xs text-white font-mono focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-semibold text-gray-300 block mb-1">
+                    Keepalive (sec)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    max="300"
+                    value={serverForm.keepalive_interval_sec ?? 15}
+                    onChange={e => setServerForm(prev => ({ ...prev, keepalive_interval_sec: Number(e.target.value) || 0 }))}
+                    className="w-full px-3 py-2 rounded-xl bg-black/50 border border-white/15 text-xs text-white font-mono focus:outline-none focus:border-blue-500"
+                  />
+                </div>
               </div>
             </div>
 
