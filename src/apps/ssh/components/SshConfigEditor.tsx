@@ -293,6 +293,10 @@ export default function SshConfigEditor() {
   const [sudoPassword, setSudoPassword] = useState('');
   const [pendingTextToSave, setPendingTextToSave] = useState<string | null>(null);
 
+  // Restore and Revert Confirmation Modals
+  const [showRestoreConfirm, setShowRestoreConfirm] = useState(false);
+  const [showRevertConfirm, setShowRevertConfirm] = useState(false);
+
   // Add / Edit Host block modal
   const [editingHost, setEditingHost] = useState<SshConfigEntry | null>(null);
   const [isNewHost, setIsNewHost] = useState(false);
@@ -471,7 +475,7 @@ Host *
       const stagingFile = `/tmp/.sshdesktop_cfg_${Date.now()}.tmp`;
 
       // 1. Write to user-writable staging file (no sudo needed)
-      const stageRes = await sshExec(activeConnectionId, `echo "${b64}" | base64 -d > "${stagingFile}"`);
+      const stageRes = await sshExec(activeConnectionId, `printf '%s' '${b64}' | base64 -d > "${stagingFile}"`);
       if (stageRes.exit_code !== 0) {
         throw new Error(`Failed to stage config: ${stageRes.stderr || stageRes.stdout}`);
       }
@@ -611,9 +615,14 @@ Host *
     }
   };
 
-  const handleRestoreBackup = async () => {
+  const handleRestoreBackup = () => {
     if (!activeConnectionId) return;
-    if (!confirm(`Restore ${targetFile} from ${targetFile}.sshdesktop.bak?`)) return;
+    setShowRestoreConfirm(true);
+  };
+
+  const confirmRestoreBackup = async () => {
+    setShowRestoreConfirm(false);
+    if (!activeConnectionId) return;
     setIsSaving(true);
     setError(null);
     try {
@@ -973,11 +982,7 @@ Host *
                 {rawText !== originalText && (
                   <button
                     type="button"
-                    onClick={() => {
-                      if (window.confirm('Revert all unsaved changes to original file content?')) {
-                        setRawText(originalText);
-                      }
-                    }}
+                    onClick={() => setShowRevertConfirm(true)}
                     className="px-2 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/20 text-xs flex items-center space-x-1 cursor-pointer transition-colors"
                     title="Discard changes and restore original"
                   >
@@ -1341,6 +1346,79 @@ Host *
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Restore Backup Confirmation Modal */}
+      {showRestoreConfirm && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in">
+          <div className="bg-[#181825] border border-amber-500/30 rounded-3xl w-full max-w-md p-6 shadow-2xl space-y-4">
+            <div className="flex items-center space-x-3">
+              <div className="p-2.5 rounded-2xl bg-amber-500/10 border border-amber-500/20">
+                <RotateCcw className="w-5 h-5 text-amber-400" />
+              </div>
+              <div>
+                <h3 className="text-base font-semibold text-white">Restore Backup Snapshot?</h3>
+                <p className="text-xs text-gray-400 mt-0.5">
+                  Restore <span className="font-mono text-amber-300">{targetFile}</span> from <span className="font-mono text-gray-300">{targetFile}.sshdesktop.bak</span>?
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end space-x-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowRestoreConfirm(false)}
+                className="px-4 py-2 rounded-xl text-xs font-medium text-gray-300 hover:text-white bg-white/5 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={confirmRestoreBackup}
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-white bg-amber-600 hover:bg-amber-500 shadow-lg shadow-amber-600/30 active:scale-95 transition-all cursor-pointer"
+              >
+                Restore Backup
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Revert Changes Confirmation Modal */}
+      {showRevertConfirm && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in">
+          <div className="bg-[#181825] border border-rose-500/30 rounded-3xl w-full max-w-md p-6 shadow-2xl space-y-4">
+            <div className="flex items-center space-x-3">
+              <div className="p-2.5 rounded-2xl bg-rose-500/10 border border-rose-500/20">
+                <RotateCcw className="w-5 h-5 text-rose-400" />
+              </div>
+              <div>
+                <h3 className="text-base font-semibold text-white">Discard Unsaved Changes?</h3>
+                <p className="text-xs text-gray-400 mt-0.5">
+                  All edits to <span className="font-mono text-rose-300">{targetFile}</span> since the last save will be discarded.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end space-x-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowRevertConfirm(false)}
+                className="px-4 py-2 rounded-xl text-xs font-medium text-gray-300 hover:text-white bg-white/5 cursor-pointer"
+              >
+                Keep Editing
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setRawText(originalText);
+                  setShowRevertConfirm(false);
+                }}
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-white bg-rose-600 hover:bg-rose-500 shadow-lg shadow-rose-600/30 active:scale-95 transition-all cursor-pointer"
+              >
+                Revert Changes
+              </button>
+            </div>
           </div>
         </div>
       )}

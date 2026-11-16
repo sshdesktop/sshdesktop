@@ -47,8 +47,11 @@ export default function SshTunnelsManager({ isLight = false }: { isLight?: boole
   const [socksUsername, setSocksUsername] = useState('');
   const [socksPassword, setSocksPassword] = useState('');
 
+  // POSIX shell argument escaper
+  const sq = (s: string) => `'${String(s).replace(/'/g, "'\\''")}'`;
+
   // User home directory calculation (~/.sshdesktop/tunnels.json)
-  const username = activeServer?.username || 'sharuk';
+  const username = activeServer?.username || 'root';
   const [userHome, setUserHome] = useState<string>(() => {
     return (!username || username === 'root') ? '/root' : `/home/${username}`;
   });
@@ -107,7 +110,7 @@ export default function SshTunnelsManager({ isLight = false }: { isLight?: boole
         const b64 = btoa(unescape(encodeURIComponent(jsonStr)));
         const res = await sshExec(
           activeConnectionId,
-          `mkdir -p "${userHome}/.sshdesktop" && printf '%s' '${b64}' | base64 -d > "${tunnelsFilePath}"`
+          `mkdir -p ${sq(`${userHome}/.sshdesktop`)} && printf '%s' '${b64}' | base64 -d > ${sq(tunnelsFilePath)}`
         );
         success = res.exit_code === 0;
       }
@@ -141,7 +144,7 @@ export default function SshTunnelsManager({ isLight = false }: { isLight?: boole
         if (!fileContent) {
           const res = await sshExec(
             activeConnectionId,
-            `cat "${tunnelsFilePath}" 2>/dev/null || cat "${legacyTunnelsFilePath}" 2>/dev/null`
+            `cat ${sq(tunnelsFilePath)} 2>/dev/null || cat ${sq(legacyTunnelsFilePath)} 2>/dev/null`
           ).catch(() => null);
           if (res && res.exit_code === 0 && res.stdout.trim()) {
             fileContent = res.stdout;

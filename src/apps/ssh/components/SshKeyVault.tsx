@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import Editor from '@monaco-editor/react';
 import { 
   Key, Plus, Copy, Check, Download, Upload, Trash2, 
-  ShieldCheck, Eye, EyeOff, Server, Terminal, AlertCircle,
+  ShieldCheck, Eye, EyeOff, Server, Terminal, AlertCircle, AlertTriangle,
   FileCode, Sparkles, RefreshCw
 } from 'lucide-react';
 import { SshKeyItem, SshKeyAlgorithm } from '../types';
@@ -32,11 +32,16 @@ export default function SshKeyVault({ isLight = false }: { isLight?: boolean }) 
   const [genComment, setGenComment] = useState('user@sshdesktop');
   const [genPassphrase, setGenPassphrase] = useState('');
   const [isGenerating, setIsGenerating] = useState(false);
+  const [genError, setGenError] = useState<string | null>(null);
 
   // Import Key State
   const [importName, setImportName] = useState('');
   const [importPublicKey, setImportPublicKey] = useState('');
   const [importPrivateKey, setImportPrivateKey] = useState('');
+  const [importError, setImportError] = useState<string | null>(null);
+
+  // Rotate Key Confirmation Modal
+  const [confirmRotateTarget, setConfirmRotateTarget] = useState<SshKeyItem | null>(null);
 
   const filteredKeys = keys.filter(k => 
     k.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -112,14 +117,17 @@ export default function SshKeyVault({ isLight = false }: { isLight?: boolean }) 
     }
   };
 
-  const handleRotateServerKey = async (key: SshKeyItem) => {
+  const handleRotateServerKey = (key: SshKeyItem) => {
     if (!activeConnectionId || !activeServer) {
       setPushError('No active server connection. Connect to a server before rotating keys.');
       return;
     }
-    if (!window.confirm(`Generate a new ED25519 keypair, install it on ${activeServer.host}, and remove the superseded key '${key.name}' from ~/.ssh/authorized_keys?`)) {
-      return;
-    }
+    setConfirmRotateTarget(key);
+  };
+
+  const executeRotateServerKey = async (key: SshKeyItem) => {
+    setConfirmRotateTarget(null);
+    if (!activeConnectionId || !activeServer) return;
     setRotatingKeyId(key.id);
     setPushError(null);
     try {
@@ -153,6 +161,7 @@ export default function SshKeyVault({ isLight = false }: { isLight?: boolean }) 
     if (!genName.trim()) return;
 
     setIsGenerating(true);
+    setGenError(null);
     try {
       const { publicKey, privateKey, fingerprint } = await generateSshKeyPair(
         genAlgorithm,
@@ -178,6 +187,7 @@ export default function SshKeyVault({ isLight = false }: { isLight?: boolean }) 
       // Reset
       setGenName('');
       setGenPassphrase('');
+      setGenError(null);
 
       addAuditLog({
         action: 'Generated SSH Key',
@@ -187,7 +197,7 @@ export default function SshKeyVault({ isLight = false }: { isLight?: boolean }) 
         details: `Created new ${genAlgorithm.toUpperCase()} keypair: ${newKeyItem.name} (${fingerprint})`,
       });
     } catch (err: any) {
-      alert(`Key generation error: ${err?.message || err}`);
+      setGenError(err?.message || String(err));
     } finally {
       setIsGenerating(false);
     }
@@ -198,6 +208,7 @@ export default function SshKeyVault({ isLight = false }: { isLight?: boolean }) 
     e.preventDefault();
     if (!importName.trim() || !importPublicKey.trim()) return;
 
+    setImportError(null);
     try {
       const parsed = await parseAuthorizedKeyLine(importPublicKey.trim(), 0);
       const fingerprint = parsed?.fingerprint || `SHA256:imported-${Math.random().toString(36).slice(2, 8)}`;
@@ -223,6 +234,7 @@ export default function SshKeyVault({ isLight = false }: { isLight?: boolean }) 
       setImportName('');
       setImportPublicKey('');
       setImportPrivateKey('');
+      setImportError(null);
 
       addAuditLog({
         action: 'Imported SSH Key',
@@ -232,7 +244,7 @@ export default function SshKeyVault({ isLight = false }: { isLight?: boolean }) 
         details: `Imported ${algo.toUpperCase()} key: ${imported.name}`,
       });
     } catch (err: any) {
-      alert(`Import error: ${err?.message || err}`);
+      setImportError(err?.message || String(err));
     }
   };
 
@@ -460,8 +472,15 @@ export default function SshKeyVault({ isLight = false }: { isLight?: boolean }) 
                 <Sparkles className="w-5 h-5 text-amber-400" />
                 <span>Generate Cryptographic SSH Key Pair</span>
               </h3>
-              <button onClick={() => setShowGenModal(false)} className="text-gray-400 hover:text-white cursor-pointer">✕</button>
+              <button onClick={() => { setShowGenModal(false); setGenError(null); }} className="text-gray-400 hover:text-white cursor-pointer">✕</button>
             </div>
+
+            {genError && (
+              <div className="p-3 bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs rounded-xl flex items-center space-x-2">
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>{genError}</span>
+              </div>
+            )}
 
             <form onSubmit={handleGenerateKey} className="space-y-4">
               {/* Key Name */}
@@ -565,8 +584,15 @@ export default function SshKeyVault({ isLight = false }: { isLight?: boolean }) 
                 <Upload className="w-5 h-5 text-blue-400" />
                 <span>Import Existing SSH Key</span>
               </h3>
-              <button onClick={() => setShowImportModal(false)} className="text-gray-400 hover:text-white cursor-pointer">✕</button>
+              <button onClick={() => { setShowImportModal(false); setImportError(null); }} className="text-gray-400 hover:text-white cursor-pointer">✕</button>
             </div>
+
+            {importError && (
+              <div className="p-3 bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs rounded-xl flex items-center space-x-2">
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>{importError}</span>
+              </div>
+            )}
 
             <form onSubmit={handleImportKey} className="space-y-3.5">
               <div>
@@ -620,6 +646,41 @@ export default function SshKeyVault({ isLight = false }: { isLight?: boolean }) 
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Key Rotation Modal */}
+      {confirmRotateTarget && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in">
+          <div className="bg-[#181825] border border-amber-500/30 rounded-3xl w-full max-w-md p-6 shadow-2xl space-y-4">
+            <div className="flex items-center space-x-3">
+              <div className="p-2.5 rounded-2xl bg-amber-500/10 border border-amber-500/20">
+                <RefreshCw className="w-5 h-5 text-amber-400" />
+              </div>
+              <div>
+                <h3 className="text-base font-semibold text-white">Rotate SSH Key on Server?</h3>
+                <p className="text-xs text-gray-400 mt-0.5">
+                  Generate a new ED25519 keypair, install it on <span className="font-mono text-amber-300">{activeServer?.host}</span>, and remove superseded key <span className="font-mono text-gray-300">{confirmRotateTarget.name}</span> from ~/.ssh/authorized_keys?
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end space-x-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setConfirmRotateTarget(null)}
+                className="px-4 py-2 rounded-xl text-xs font-medium text-gray-300 hover:text-white bg-white/5 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => executeRotateServerKey(confirmRotateTarget)}
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-white bg-amber-600 hover:bg-amber-500 shadow-lg shadow-amber-600/30 active:scale-95 transition-all cursor-pointer"
+              >
+                Rotate Key
+              </button>
+            </div>
           </div>
         </div>
       )}

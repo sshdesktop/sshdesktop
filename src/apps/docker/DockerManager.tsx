@@ -145,7 +145,7 @@ export default function DockerManager() {
   const [inspectTarget, setInspectTarget] = useState<ContainerItem | null>(null);
   const [inspectData, setInspectData] = useState<ContainerInspectData | null>(null);
   const [inspectLoading, setInspectLoading] = useState(false);
-  const [inspectTab, setInspectTab] = useState<'overview' | 'env' | 'ports' | 'mounts'>('overview');
+  const [inspectTab, setInspectTab] = useState<'overview' | 'env' | 'ports' | 'mounts' | 'raw'>('overview');
 
   // Logs Modal State
   const [selectedLogs, setSelectedLogs] = useState<ContainerItem | null>(null);

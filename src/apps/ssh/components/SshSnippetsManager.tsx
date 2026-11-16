@@ -3,10 +3,13 @@ import Editor from '@monaco-editor/react';
 import { 
   Terminal, Play, Copy, Check, Plus, Trash2, Edit2, 
   Sparkles, Layers, Radio, Globe, Container, Shield, Database,
-  HardDrive, Cpu
+  HardDrive, Cpu, X, AlertCircle, RefreshCw, CheckCircle2,
+  ChevronDown, ChevronUp, Server, Clock, AlertTriangle
 } from 'lucide-react';
 import { SshSnippet } from '../types';
 import { useSshStore } from '../sshStore';
+import { useConnectionStore } from '../../../lib/store';
+import { sshExec } from '../../../lib/tauri-bridge';
 
 const CATEGORY_ICONS: Record<string, React.ElementType> = {
   system: Cpu,
@@ -104,6 +107,9 @@ export default function SshSnippetsManager({
   isLight = false,
 }: SshSnippetsManagerProps) {
   const { snippets, addSnippet, removeSnippet, updateSnippet, addAuditLog } = useSshStore();
+  const { activeConnectionId, connections, connectedServers } = useConnectionStore();
+  const activeServer = connections.find(c => c.id === activeConnectionId);
+
   const [activeCategory, setActiveCategory] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -111,6 +117,29 @@ export default function SshSnippetsManager({
   // New / Edit modal
   const [editingSnippet, setEditingSnippet] = useState<SshSnippet | null>(null);
   const [isNew, setIsNew] = useState(false);
+
+  // Execution Runner & Output Drawer State
+  const [activeExecSnippet, setActiveExecSnippet] = useState<SshSnippet | null>(null);
+  const [isExecuting, setIsExecuting] = useState(false);
+  const [execResult, setExecResult] = useState<{
+    stdout: string;
+    stderr: string;
+    exitCode: number;
+    durationMs: number;
+    targetServer: string;
+  } | null>(null);
+  const [broadcastResults, setBroadcastResults] = useState<Array<{
+    serverId: string;
+    serverName: string;
+    exitCode: number;
+    stdout: string;
+    stderr: string;
+  }> | null>(null);
+  const [isBroadcasting, setIsBroadcasting] = useState(false);
+  const [showDrawer, setShowDrawer] = useState(false);
+  const [drawerMinimized, setDrawerMinimized] = useState(false);
+  const [drawerCopied, setDrawerCopied] = useState(false);
+  const [runnerError, setRunnerError] = useState<string | null>(null);
 
   const filteredSnippets = snippets.filter(s => {
     const matchesCategory = activeCategory === 'all' || s.category === activeCategory;
@@ -126,29 +155,120 @@ export default function SshSnippetsManager({
     setTimeout(() => setCopiedId(null), 2000);
   };
 
-  const handleExecute = (s: SshSnippet) => {
+  const handleExecute = async (s: SshSnippet) => {
     if (onExecuteInActive) {
       onExecuteInActive(s.command);
     }
-    addAuditLog({
-      action: 'Executed Snippet',
-      host: 'Active Terminal',
-      username: 'active',
-      status: 'success',
-      details: `Ran snippet "${s.title}": ${s.command.slice(0, 50)}...`,
-    });
+
+    if (!activeConnectionId) {
+      setRunnerError('No remote server connected. Please connect to a server in Fleet to run snippets remotely.');
+      setActiveExecSnippet(s);
+      setShowDrawer(true);
+      return;
+    }
+
+    setRunnerError(null);
+    setActiveExecSnippet(s);
+    setIsExecuting(true);
+    setShowDrawer(true);
+    setDrawerMinimized(false);
+    setBroadcastResults(null);
+
+    const startTime = performance.now();
+    try {
+      const res = await sshExec(activeConnectionId, s.command);
+      const durationMs = Math.round(performance.now() - startTime);
+      setExecResult({
+        stdout: res.stdout || '',
+        stderr: res.stderr || '',
+        exitCode: res.exit_code,
+        durationMs,
+        targetServer: activeServer?.name || activeServer?.host || 'server',
+      });
+
+      addAuditLog({
+        action: 'Executed Snippet',
+        host: activeServer?.host || 'server',
+        username: activeServer?.username || 'root',
+        status: res.exit_code === 0 ? 'success' : 'failed',
+        details: `Ran snippet "${s.title}" (exit ${res.exit_code}) in ${durationMs}ms`,
+      });
+    } catch (err: any) {
+      const durationMs = Math.round(performance.now() - startTime);
+      setExecResult({
+        stdout: '',
+        stderr: err?.message || String(err),
+        exitCode: -1,
+        durationMs,
+        targetServer: activeServer?.name || activeServer?.host || 'server',
+      });
+    } finally {
+      setIsExecuting(false);
+    }
   };
 
-  const handleBroadcast = (s: SshSnippet) => {
+  const handleBroadcast = async (s: SshSnippet) => {
     if (onBroadcast) {
       onBroadcast(s.command);
     }
+
+    const targetList = connections.filter(c => connectedServers?.has(c.id));
+    if (targetList.length === 0) {
+      if (activeConnectionId && activeServer) {
+        targetList.push(activeServer);
+      } else {
+        setRunnerError('No connected servers found to broadcast to. Please connect to a server first.');
+        setActiveExecSnippet(s);
+        setShowDrawer(true);
+        return;
+      }
+    }
+
+    setRunnerError(null);
+    setActiveExecSnippet(s);
+    setIsBroadcasting(true);
+    setShowDrawer(true);
+    setDrawerMinimized(false);
+    setExecResult(null);
+
+    const results: Array<{
+      serverId: string;
+      serverName: string;
+      exitCode: number;
+      stdout: string;
+      stderr: string;
+    }> = [];
+
+    for (const server of targetList) {
+      try {
+        const res = await sshExec(server.id, s.command);
+        results.push({
+          serverId: server.id,
+          serverName: server.name || server.host,
+          exitCode: res.exit_code,
+          stdout: res.stdout || '',
+          stderr: res.stderr || '',
+        });
+      } catch (err: any) {
+        results.push({
+          serverId: server.id,
+          serverName: server.name || server.host,
+          exitCode: -1,
+          stdout: '',
+          stderr: err?.message || String(err),
+        });
+      }
+    }
+
+    setBroadcastResults(results);
+    setIsBroadcasting(false);
+
     addAuditLog({
       action: 'Broadcasted Snippet',
-      host: 'All Open Terminals',
+      host: `${targetList.length} Servers`,
       username: 'broadcast',
       status: 'success',
-      details: `Broadcasted command "${s.title}" to all sessions`,
+      details: `Broadcasted command "${s.title}" across ${targetList.length} server(s)`,
     });
   };
 
@@ -289,27 +409,33 @@ export default function SshSnippetsManager({
                   </button>
 
                   <div className="flex items-center space-x-2">
-                    {onBroadcast && (
-                      <button
-                        onClick={() => handleBroadcast(s)}
-                        className="flex items-center space-x-1 px-2.5 py-1 rounded-xl bg-purple-600/20 hover:bg-purple-600/30 text-purple-300 border border-purple-500/30 text-xs transition-colors cursor-pointer"
-                        title="Broadcast command to all open SSH tabs"
-                      >
+                    <button
+                      onClick={() => handleBroadcast(s)}
+                      disabled={isExecuting || isBroadcasting}
+                      className="flex items-center space-x-1 px-2.5 py-1 rounded-xl bg-purple-600/20 hover:bg-purple-600/30 text-purple-300 border border-purple-500/30 text-xs transition-colors cursor-pointer disabled:opacity-50"
+                      title="Broadcast command across connected servers"
+                    >
+                      {isBroadcasting && activeExecSnippet?.id === s.id ? (
+                        <RefreshCw className="w-3 h-3 animate-spin" />
+                      ) : (
                         <Radio className="w-3 h-3" />
-                        <span>Broadcast All</span>
-                      </button>
-                    )}
+                      )}
+                      <span>Broadcast</span>
+                    </button>
 
-                    {onExecuteInActive && (
-                      <button
-                        onClick={() => handleExecute(s)}
-                        className="flex items-center space-x-1 px-3 py-1 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium transition-all shadow-sm cursor-pointer"
-                        title="Execute immediately in active session"
-                      >
+                    <button
+                      onClick={() => handleExecute(s)}
+                      disabled={isExecuting || isBroadcasting}
+                      className="flex items-center space-x-1 px-3 py-1 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium transition-all shadow-sm cursor-pointer disabled:opacity-50"
+                      title="Execute remotely on active server"
+                    >
+                      {isExecuting && activeExecSnippet?.id === s.id ? (
+                        <RefreshCw className="w-3 h-3 animate-spin" />
+                      ) : (
                         <Play className="w-3 h-3" />
-                        <span>Run</span>
-                      </button>
-                    )}
+                      )}
+                      <span>Run</span>
+                    </button>
                   </div>
                 </div>
               </div>
@@ -317,6 +443,155 @@ export default function SshSnippetsManager({
           })
         )}
       </div>
+
+      {/* Execution Console Drawer */}
+      {showDrawer && (
+        <div className={`border-t border-white/10 bg-[#14141e] shadow-2xl transition-all flex flex-col shrink-0 ${
+          drawerMinimized ? 'h-10' : 'h-64'
+        }`}>
+          {/* Drawer Header Bar */}
+          <div className="flex items-center justify-between px-4 py-2 bg-[#181825] border-b border-white/[0.08] text-xs">
+            <div className="flex items-center space-x-2 min-w-0">
+              <Terminal className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span className="font-semibold text-white truncate">
+                {activeExecSnippet ? `Output: ${activeExecSnippet.title}` : 'Command Runner Console'}
+              </span>
+              {isExecuting && (
+                <span className="flex items-center space-x-1 px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-300 text-[10px]">
+                  <RefreshCw className="w-3 h-3 animate-spin" />
+                  <span>Executing...</span>
+                </span>
+              )}
+              {isBroadcasting && (
+                <span className="flex items-center space-x-1 px-2 py-0.5 rounded-full bg-purple-500/20 text-purple-300 text-[10px]">
+                  <RefreshCw className="w-3 h-3 animate-spin" />
+                  <span>Broadcasting across servers...</span>
+                </span>
+              )}
+              {execResult && !isExecuting && (
+                <span className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold ${
+                  execResult.exitCode === 0
+                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                    : 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
+                }`}>
+                  Exit: {execResult.exitCode} ({execResult.durationMs}ms)
+                </span>
+              )}
+              {execResult && (
+                <span className="text-[10px] text-gray-400 font-mono">
+                  [{execResult.targetServer}]
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center space-x-1 shrink-0">
+              {activeExecSnippet && (
+                <button
+                  onClick={() => handleExecute(activeExecSnippet)}
+                  disabled={isExecuting || isBroadcasting}
+                  className="px-2 py-1 rounded-lg bg-emerald-600/30 hover:bg-emerald-600/50 text-emerald-300 text-[11px] font-medium transition-colors flex items-center space-x-1 cursor-pointer disabled:opacity-50"
+                  title="Re-run snippet"
+                >
+                  <RefreshCw className={`w-3 h-3 ${isExecuting ? 'animate-spin' : ''}`} />
+                  <span>Re-run</span>
+                </button>
+              )}
+              {(execResult?.stdout || execResult?.stderr) && (
+                <button
+                  onClick={() => {
+                    const text = (execResult.stdout || '') + (execResult.stderr ? '\n' + execResult.stderr : '');
+                    navigator.clipboard.writeText(text);
+                    setDrawerCopied(true);
+                    setTimeout(() => setDrawerCopied(false), 2000);
+                  }}
+                  className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-white transition-colors cursor-pointer"
+                  title="Copy console output"
+                >
+                  {drawerCopied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                </button>
+              )}
+              <button
+                onClick={() => setDrawerMinimized(!drawerMinimized)}
+                className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-white transition-colors cursor-pointer"
+                title={drawerMinimized ? 'Expand drawer' : 'Minimize drawer'}
+              >
+                {drawerMinimized ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+              </button>
+              <button
+                onClick={() => {
+                  setShowDrawer(false);
+                  setExecResult(null);
+                  setBroadcastResults(null);
+                  setRunnerError(null);
+                }}
+                className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-white transition-colors cursor-pointer"
+                title="Close console drawer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {/* Drawer Body */}
+          {!drawerMinimized && (
+            <div className="flex-1 overflow-y-auto p-3 font-mono text-xs bg-[#0c0d14] text-gray-300 space-y-2 select-text">
+              {runnerError && (
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-300 text-xs flex items-center space-x-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{runnerError}</span>
+                </div>
+              )}
+
+              {isExecuting && (
+                <div className="flex items-center space-x-2 text-gray-400 p-2">
+                  <RefreshCw className="w-4 h-4 animate-spin text-emerald-400" />
+                  <span>Running command on {activeServer?.name || activeServer?.host || 'server'}...</span>
+                </div>
+              )}
+
+              {execResult && (
+                <div className="space-y-2">
+                  <div className="text-[11px] text-gray-500 pb-1 border-b border-white/5 flex items-center space-x-2">
+                    <span className="text-emerald-400">$</span>
+                    <span className="text-white">{activeExecSnippet?.command}</span>
+                  </div>
+                  {execResult.stdout && (
+                    <pre className="text-emerald-300/90 whitespace-pre-wrap leading-relaxed">{execResult.stdout}</pre>
+                  )}
+                  {execResult.stderr && (
+                    <pre className="text-rose-400/90 whitespace-pre-wrap leading-relaxed">{execResult.stderr}</pre>
+                  )}
+                  {!execResult.stdout && !execResult.stderr && (
+                    <div className="text-gray-500 italic text-[11px]">(Command produced no output)</div>
+                  )}
+                </div>
+              )}
+
+              {broadcastResults && (
+                <div className="space-y-3">
+                  <div className="text-[11px] text-gray-400 font-semibold border-b border-white/5 pb-1">
+                    Broadcast Results ({broadcastResults.length} servers):
+                  </div>
+                  {broadcastResults.map((r, i) => (
+                    <div key={i} className="p-2.5 rounded-xl bg-black/40 border border-white/5 space-y-1">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-semibold text-white">{r.serverName}</span>
+                        <span className={`px-1.5 py-0.2 rounded text-[10px] ${
+                          r.exitCode === 0 ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'
+                        }`}>
+                          exit {r.exitCode}
+                        </span>
+                      </div>
+                      {r.stdout && <pre className="text-emerald-300 text-[11px] whitespace-pre-wrap">{r.stdout}</pre>}
+                      {r.stderr && <pre className="text-rose-400 text-[11px] whitespace-pre-wrap">{r.stderr}</pre>}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Edit / Add Modal */}
       {editingSnippet && (

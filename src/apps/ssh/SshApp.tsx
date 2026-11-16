@@ -1,13 +1,14 @@
 import React, { useState } from 'react';
 import { 
   ArrowRightLeft, Key, ShieldCheck, FileCode, 
-  Server, ShieldAlert, Sparkles, Terminal
+  Server, ShieldAlert, Sparkles, Terminal, Folder
 } from 'lucide-react';
 import SshTunnelsManager from './components/SshTunnelsManager';
 import SshKeyVault from './components/SshKeyVault';
 import SshSecurityAuditor from './components/SshSecurityAuditor';
 import SshConfigEditor from './components/SshConfigEditor';
 import SshSnippetsManager from './components/SshSnippetsManager';
+import SshSftpManager from './components/SshSftpManager';
 import { useConnectionStore } from '../../lib/store';
 import { useSshStore } from './sshStore';
 
@@ -17,7 +18,7 @@ export default function SshApp() {
   const { tunnels, keys, snippets } = useSshStore();
 
   // Active main tab: defaults to config
-  const [activeMainTab, setActiveMainTab] = useState<'config' | 'tunnels' | 'keys' | 'security' | 'snippets'>('config');
+  const [activeMainTab, setActiveMainTab] = useState<'config' | 'tunnels' | 'keys' | 'security' | 'snippets' | 'sftp'>('config');
 
   const navTabs = [
     { 
@@ -48,6 +49,12 @@ export default function SshApp() {
       label: 'DevOps Snippets', 
       icon: Terminal, 
       count: snippets.length 
+    },
+    { 
+      id: 'sftp' as const, 
+      label: 'SFTP Explorer', 
+      icon: Folder, 
+      badge: 'Files' 
     },
   ];
 
@@ -139,6 +146,9 @@ export default function SshApp() {
 
         {/* VIEW 5: DEVOPS SNIPPETS */}
         {activeMainTab === 'snippets' && <SshSnippetsManager />}
+
+        {/* VIEW 6: SFTP REMOTE FILE MANAGER */}
+        {activeMainTab === 'sftp' && <SshSftpManager />}
       </div>
     </div>
   );
