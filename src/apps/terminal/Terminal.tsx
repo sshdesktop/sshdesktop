@@ -2,12 +2,13 @@ import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { Terminal as XTerm } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
+import { SearchAddon } from '@xterm/addon-search';
 import '@xterm/xterm/css/xterm.css';
 import { 
-  Plus, X, Terminal as TerminalIcon, Trash2, ChevronDown, Server, 
+  Plus, X, Terminal as TerminalIcon, Trash2, ChevronDown, ChevronUp, Server, 
   ExternalLink, ShieldAlert, Activity, RefreshCw, Copy, CornerDownLeft,
   ZoomIn, ZoomOut, Clipboard, RotateCcw, Check, Sparkles, Palette,
-  PanelBottomClose
+  PanelBottomClose, Search, Edit3
 } from 'lucide-react';
 import { useConnectionStore, useEditorStore } from '../../lib/store';
 import { useWindowManager } from '../../lib/hooks/useWindowManager';
@@ -189,6 +190,7 @@ interface Tab {
 interface TabInstance {
   term: XTerm;
   fitAddon: FitAddon;
+  searchAddon: SearchAddon;
   disposed: boolean;
   cleanup?: () => void;
 }
@@ -216,6 +218,18 @@ export default function TerminalApp() {
   const [fontSize, setFontSize] = useState<number>(14);
   const fontSizeRef = useRef<number>(14);
   fontSizeRef.current = fontSize;
+
+  // Tab Title Renaming state
+  const [editingTabId, setEditingTabId] = useState<string | null>(null);
+  const [tabTitleInput, setTabTitleInput] = useState<string>('');
+
+  // Search & Find state
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
+  const [searchRegex, setSearchRegex] = useState(false);
+  const [searchHasResults, setSearchHasResults] = useState(true);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   // Terminal Theme state & persistence
   const [themeId, setThemeId] = useState<string>(() => {
@@ -319,6 +333,59 @@ export default function TerminalApp() {
     });
   }, []);
 
+  const handleFindNext = useCallback((query?: string) => {
+    const q = query !== undefined ? query : searchQuery;
+    if (!q) return;
+    const inst = tabInstances.current.get(activeTab);
+    if (inst && !inst.disposed) {
+      const found = inst.searchAddon.findNext(q, {
+        caseSensitive: searchCaseSensitive,
+        regex: searchRegex,
+        incremental: false,
+      });
+      setSearchHasResults(found);
+    }
+  }, [activeTab, searchQuery, searchCaseSensitive, searchRegex]);
+
+  const handleFindPrev = useCallback((query?: string) => {
+    const q = query !== undefined ? query : searchQuery;
+    if (!q) return;
+    const inst = tabInstances.current.get(activeTab);
+    if (inst && !inst.disposed) {
+      const found = inst.searchAddon.findPrevious(q, {
+        caseSensitive: searchCaseSensitive,
+        regex: searchRegex,
+      });
+      setSearchHasResults(found);
+    }
+  }, [activeTab, searchQuery, searchCaseSensitive, searchRegex]);
+
+  const handleSearchChange = useCallback((val: string) => {
+    setSearchQuery(val);
+    const inst = tabInstances.current.get(activeTab);
+    if (!val) {
+      setSearchHasResults(true);
+      inst?.searchAddon.clearDecorations();
+      return;
+    }
+    if (inst && !inst.disposed) {
+      const found = inst.searchAddon.findNext(val, {
+        caseSensitive: searchCaseSensitive,
+        regex: searchRegex,
+        incremental: true,
+      });
+      setSearchHasResults(found);
+    }
+  }, [activeTab, searchCaseSensitive, searchRegex]);
+
+  const saveTabRename = useCallback((id: string) => {
+    const trimmed = tabTitleInput.trim();
+    if (trimmed) {
+      setTabs(prev => prev.map(t => t.id === id ? { ...t, title: trimmed } : t));
+    }
+    setEditingTabId(null);
+  }, [tabTitleInput]);
+
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; hasSelection: boolean } | null>(null);
   const [copiedNotice, setCopiedNotice] = useState(false);
 
@@ -400,8 +467,10 @@ export default function TerminalApp() {
           instance.term.write(payload.text);
         } else if (payload.data && Array.isArray(payload.data)) {
           const u8 = new Uint8Array(payload.data);
-          decodedText = new TextDecoder().decode(u8);
           instance.term.write(u8);
+          if (recordingRef.current?.active && recordingRef.current.tabId === payload.terminal_id) {
+            decodedText = new TextDecoder().decode(u8);
+          }
         }
         const rec = recordingRef.current;
         if (rec && rec.active && rec.tabId === payload.terminal_id && decodedText && rec.frames.length < 50000) {
@@ -505,7 +574,9 @@ export default function TerminalApp() {
     });
 
     const fitAddon = new FitAddon();
+    const searchAddon = new SearchAddon();
     term.loadAddon(fitAddon);
+    term.loadAddon(searchAddon);
     term.loadAddon(new WebLinksAddon());
 
     term.open(el);
@@ -535,67 +606,119 @@ export default function TerminalApp() {
     };
     el.addEventListener('wheel', handleWheel, { passive: false, capture: true });
 
-    // Keyboard Key Event Handler: Home / End command navigation & Ctrl Zoom shortcuts
+    // Keyboard Key Event Handler: Home / End command navigation, Copy/Paste, Search & Zoom
     term.attachCustomKeyEventHandler((e: KeyboardEvent) => {
-      // Home Key: Navigate to beginning/front of command line in bash/zsh/GNU Readline
+      const isMac = navigator.platform?.toUpperCase().indexOf('MAC') >= 0;
+      const isCmdOrCtrl = isMac ? e.metaKey : e.ctrlKey;
+
+      // 1. Copy: Ctrl+C / Cmd+C / Ctrl+Shift+C when text is selected
+      if ((isCmdOrCtrl || (e.ctrlKey && e.shiftKey)) && (e.key === 'c' || e.key === 'C')) {
+        if (term.hasSelection()) {
+          if (e.type === 'keydown') {
+            const sel = term.getSelection();
+            if (sel) {
+              navigator.clipboard.writeText(sel).then(() => {
+                setCopiedNotice(true);
+                setTimeout(() => setCopiedNotice(false), 2000);
+              }).catch(() => {});
+            }
+          }
+          return false;
+        }
+        // When no text is selected, let Ctrl+C pass through as SIGINT interrupt
+        return true;
+      }
+
+      // 2. Paste: Ctrl+V / Cmd+V / Ctrl+Shift+V
+      if ((isCmdOrCtrl || (e.ctrlKey && e.shiftKey)) && (e.key === 'v' || e.key === 'V')) {
+        if (e.type === 'keydown') {
+          navigator.clipboard.readText().then(text => {
+            if (text) {
+              terminalWrite(tabId, Array.from(new TextEncoder().encode(text))).catch(() => {});
+            }
+          }).catch(err => {
+            console.warn('Clipboard read notice:', err);
+          });
+        }
+        return false;
+      }
+
+      // 3. Search / Find: Ctrl+F / Cmd+F
+      if (isCmdOrCtrl && (e.key === 'f' || e.key === 'F')) {
+        if (e.type === 'keydown') {
+          setSearchOpen(prev => {
+            const next = !prev;
+            if (next) {
+              setTimeout(() => searchInputRef.current?.focus(), 50);
+            }
+            return next;
+          });
+        }
+        return false;
+      }
+
+      // 4. Select All: Ctrl+A / Cmd+A
+      if (isCmdOrCtrl && (e.key === 'a' || e.key === 'A')) {
+        if (e.type === 'keydown') {
+          term.selectAll();
+        }
+        return false;
+      }
+
+      // 5. Home Key: Navigate to beginning/front of command line in bash/zsh/GNU Readline
       if (e.key === 'Home' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad7')) {
         if (e.type === 'keydown') {
-          // Standard Linux / VT220 readline beginning-of-line escape sequence (\x1b[1~)
-          // For Ctrl+Home send \x1b[1;5H, Shift+Home send \x1b[1;2H
           const seq = e.ctrlKey ? '\x1b[1;5H' : e.shiftKey ? '\x1b[1;2H' : '\x1b[1~';
           terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
         }
         return false;
       }
 
-      // End Key: Navigate to end of command line in bash/zsh/GNU Readline
+      // 6. End Key: Navigate to end of command line in bash/zsh/GNU Readline
       if (e.key === 'End' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad1')) {
         if (e.type === 'keydown') {
-          // Standard Linux / VT220 readline end-of-line escape sequence (\x1b[4~)
-          // For Ctrl+End send \x1b[1;5F, Shift+End send \x1b[1;2F
           const seq = e.ctrlKey ? '\x1b[1;5F' : e.shiftKey ? '\x1b[1;2F' : '\x1b[4~';
           terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
         }
         return false;
       }
 
-      // Left Arrow Key: Move cursor backward on command line without overwriting line
-      if (e.key === 'ArrowLeft' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad4')) {
-        if (e.type === 'keydown') {
-          const seq = e.altKey ? '\x1bb' : e.ctrlKey ? '\x1b[1;5D' : e.shiftKey ? '\x1b[1;2D' : '\x1b[D';
-          terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
+      // 7. Modified Arrow Keys (Alt+Left/Right for word skipping, Ctrl+Arrows for readline jumps)
+      if (e.altKey || e.ctrlKey || e.shiftKey) {
+        if (e.key === 'ArrowLeft' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad4')) {
+          if (e.type === 'keydown') {
+            const seq = e.altKey ? '\x1bb' : e.ctrlKey ? '\x1b[1;5D' : '\x1b[1;2D';
+            terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
+          }
+          return false;
         }
-        return false;
+
+        if (e.key === 'ArrowRight' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad6')) {
+          if (e.type === 'keydown') {
+            const seq = e.altKey ? '\x1bf' : e.ctrlKey ? '\x1b[1;5C' : '\x1b[1;2C';
+            terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
+          }
+          return false;
+        }
+
+        if (e.key === 'ArrowUp' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad8')) {
+          if (e.type === 'keydown') {
+            const seq = e.ctrlKey ? '\x1b[1;5A' : '\x1b[1;2A';
+            terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
+          }
+          return false;
+        }
+
+        if (e.key === 'ArrowDown' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad2')) {
+          if (e.type === 'keydown') {
+            const seq = e.ctrlKey ? '\x1b[1;5B' : '\x1b[1;2B';
+            terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
+          }
+          return false;
+        }
       }
 
-      // Right Arrow Key: Move cursor forward on command line
-      if (e.key === 'ArrowRight' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad6')) {
-        if (e.type === 'keydown') {
-          const seq = e.altKey ? '\x1bf' : e.ctrlKey ? '\x1b[1;5C' : e.shiftKey ? '\x1b[1;2C' : '\x1b[C';
-          terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
-        }
-        return false;
-      }
-
-      // Up Arrow Key: Command history previous
-      if (e.key === 'ArrowUp' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad8')) {
-        if (e.type === 'keydown') {
-          const seq = e.ctrlKey ? '\x1b[1;5A' : e.shiftKey ? '\x1b[1;2A' : '\x1b[A';
-          terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
-        }
-        return false;
-      }
-
-      // Down Arrow Key: Command history next
-      if (e.key === 'ArrowDown' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad2')) {
-        if (e.type === 'keydown') {
-          const seq = e.ctrlKey ? '\x1b[1;5B' : e.shiftKey ? '\x1b[1;2B' : '\x1b[B';
-          terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
-        }
-        return false;
-      }
-
-      // Delete Key: Forward delete character
+      // 8. Delete Key: Forward delete character
       if (e.key === 'Delete' || (!e.getModifierState?.('NumLock') && e.code === 'NumpadDecimal')) {
         if (e.type === 'keydown') {
           terminalWrite(tabId, Array.from(new TextEncoder().encode('\x1b[3~'))).catch(() => {});
@@ -603,7 +726,7 @@ export default function TerminalApp() {
         return false;
       }
 
-      // Keyboard Zoom Shortcuts (Ctrl+Plus, Ctrl+Minus, Ctrl+0)
+      // 9. Keyboard Zoom Shortcuts (Ctrl+Plus, Ctrl+Minus, Ctrl+0)
       if (e.ctrlKey && (e.key === '=' || e.key === '+' || e.key === 'Add')) {
         if (e.type === 'keydown') {
           updateZoom(fontSizeRef.current + 1);
@@ -639,10 +762,12 @@ export default function TerminalApp() {
     const instance: TabInstance = {
       term,
       fitAddon,
+      searchAddon,
       disposed: false,
       cleanup: () => {
         isDisposed = true;
         ro.disconnect();
+        searchAddon.dispose();
         el.removeEventListener('wheel', handleWheel, { capture: true });
       },
     };
@@ -763,12 +888,8 @@ export default function TerminalApp() {
     setShowServerMenu(false);
 
     if (initialDir) {
-      setTimeout(() => {
-        const cmd = `cd "${initialDir}" && clear\r`;
-        const encoder = new TextEncoder();
-        const bytes = Array.from(encoder.encode(cmd));
-        terminalWrite(newId, bytes).catch(() => {});
-      }, 700);
+      const cleanDir = initialDir.replace(/["$`\\]/g, '\\$&');
+      pendingInitialCommandsRef.current.set(newId, `cd "${cleanDir}" && clear\n`);
     }
   };
 
@@ -787,12 +908,8 @@ export default function TerminalApp() {
         connId: activeConnectionId,
         serverName: activeServer?.name || activeServer?.host || 'server'
       }]);
-      setTimeout(() => {
-        const cmd = `cd "${dir}" && clear\r`;
-        const encoder = new TextEncoder();
-        const bytes = Array.from(encoder.encode(cmd));
-        terminalWrite('tab-1', bytes).catch(() => {});
-      }, 700);
+      const cleanDir = dir.replace(/["$`\\]/g, '\\$&');
+      pendingInitialCommandsRef.current.set('tab-1', `cd "${cleanDir}" && clear\n`);
     } else {
       isFirstMount.current = false;
       addTab(activeConnectionId, dir);
@@ -943,8 +1060,14 @@ export default function TerminalApp() {
     e.stopPropagation();
     if (tabs.length === 1) return;
 
+    if (recordingRef.current?.tabId === id) {
+      recordingRef.current = null;
+      setRecordingActive(false);
+    }
+
     terminalClose(id).catch(() => {});
     initializingTabsRef.current.delete(id);
+    pendingInitialCommandsRef.current.delete(id);
     const inst = tabInstances.current.get(id);
     if (inst) {
       inst.disposed = true;
@@ -1000,7 +1123,9 @@ export default function TerminalApp() {
     const castContent = [header, ...rec.frames.map(f => JSON.stringify(f))].join('\n') + '\n';
     try {
       const saved = await recordingsSave(`SSH Session (${hostLabel})`, hostLabel, castContent);
-      inst?.term.writeln(`\r\n\x1b[32m[Session recording saved cleanly (${saved.bytes} bytes, id=${saved.id.slice(0, 8)})]\x1b[0m\r\n`);
+      const byteCount = saved?.bytes ?? castContent.length;
+      const recId = saved?.id ? saved.id.slice(0, 8) : 'done';
+      inst?.term.writeln(`\r\n\x1b[32m[Session recording saved cleanly (${byteCount} bytes, id=${recId})]\x1b[0m\r\n`);
     } catch (err: any) {
       inst?.term.writeln(`\r\n\x1b[31m[Failed saving recording: ${err?.message || err}]\x1b[0m\r\n`);
     }
@@ -1045,6 +1170,10 @@ export default function TerminalApp() {
             <div
               key={tab.id}
               onClick={() => setActiveTab(tab.id)}
+              onDoubleClick={() => {
+                setEditingTabId(tab.id);
+                setTabTitleInput(tab.title);
+              }}
               className={`flex items-center space-x-2 px-3 py-1.5 rounded-t-xl text-xs font-mono transition-colors cursor-pointer group shrink-0 ${
                 activeTab === tab.id
                   ? 'bg-[#14141e] text-blue-400 font-semibold border-t-2 border-t-blue-500 shadow-sm'
@@ -1053,11 +1182,28 @@ export default function TerminalApp() {
             >
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0 animate-pulse" />
               <TerminalIcon className="w-3.5 h-3.5" />
-              <span className="truncate max-w-[130px]">{tab.title}</span>
+              {editingTabId === tab.id ? (
+                <input
+                  type="text"
+                  value={tabTitleInput}
+                  onChange={e => setTabTitleInput(e.target.value)}
+                  onBlur={() => saveTabRename(tab.id)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') saveTabRename(tab.id);
+                    if (e.key === 'Escape') setEditingTabId(null);
+                  }}
+                  autoFocus
+                  onClick={e => e.stopPropagation()}
+                  className="bg-black/60 text-white border border-blue-500 rounded px-1.5 py-0.5 text-xs outline-none w-28 font-mono"
+                />
+              ) : (
+                <span className="truncate max-w-[130px]" title="Double-click to rename tab">{tab.title}</span>
+              )}
               {tabs.length > 1 && (
                 <button
                   onClick={(e) => removeTab(tab.id, e)}
                   className="opacity-0 group-hover:opacity-100 hover:bg-white/20 p-0.5 rounded transition-opacity"
+                  title="Close Tab"
                 >
                   <X className="w-3 h-3" />
                 </button>
@@ -1158,14 +1304,40 @@ export default function TerminalApp() {
             <span>Colorize</span>
           </button>
 
+          {/* Find in Terminal (Ctrl+F) */}
           <button
-            onClick={handleLaunchPutty}
-            className="px-2.5 py-1 bg-blue-500/15 hover:bg-blue-500/25 text-blue-300 border border-blue-500/20 rounded-lg text-xs font-mono flex items-center space-x-1 transition-colors"
-            title="Launch Standalone PuTTY Window with Auto-Login"
+            onClick={() => {
+              setSearchOpen(prev => {
+                const next = !prev;
+                if (next) {
+                  setTimeout(() => searchInputRef.current?.focus(), 50);
+                } else {
+                  tabInstances.current.get(activeTab)?.searchAddon.clearDecorations();
+                }
+                return next;
+              });
+            }}
+            className={`px-2 py-1 border rounded-lg text-xs font-mono flex items-center space-x-1 transition-colors cursor-pointer ${
+              searchOpen 
+                ? 'bg-blue-600 text-white border-blue-500 shadow-sm' 
+                : 'bg-white/5 hover:bg-white/10 text-gray-300 border-white/10'
+            }`}
+            title="Find in Terminal (Ctrl+F)"
           >
-            <ExternalLink className="w-3.5 h-3.5" />
-            <span>PuTTY</span>
+            <Search className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Find</span>
           </button>
+
+          {isTauri() && (
+            <button
+              onClick={handleLaunchPutty}
+              className="px-2.5 py-1 bg-blue-500/15 hover:bg-blue-500/25 text-blue-300 border border-blue-500/20 rounded-lg text-xs font-mono flex items-center space-x-1 transition-colors"
+              title="Launch Standalone PuTTY Window with Auto-Login"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>PuTTY</span>
+            </button>
+          )}
 
           {/* Toggle Status Bar / Footer */}
           <button
@@ -1212,6 +1384,96 @@ export default function TerminalApp() {
           if (showServerMenu) setShowServerMenu(false);
         }}
       >
+        {/* Floating Search / Find Bar */}
+        {searchOpen && (
+          <div 
+            className="absolute top-2 right-4 z-30 flex items-center space-x-1.5 bg-[#1e1e2e]/95 backdrop-blur-md border border-white/20 rounded-xl px-2.5 py-1.5 shadow-2xl text-xs"
+            onClick={e => e.stopPropagation()}
+          >
+            <Search className="w-3.5 h-3.5 text-gray-400" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={searchQuery}
+              onChange={e => handleSearchChange(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === 'Enter') {
+                  if (e.shiftKey) handleFindPrev();
+                  else handleFindNext();
+                } else if (e.key === 'Escape') {
+                  setSearchOpen(false);
+                  tabInstances.current.get(activeTab)?.searchAddon.clearDecorations();
+                  tabInstances.current.get(activeTab)?.term.focus();
+                }
+              }}
+              placeholder="Find in terminal..."
+              className={`bg-black/40 text-white placeholder-gray-500 border rounded px-2 py-1 text-xs outline-none w-44 font-mono ${
+                !searchHasResults && searchQuery ? 'border-rose-500 text-rose-300' : 'border-white/10 focus:border-blue-500'
+              }`}
+            />
+            {!searchHasResults && searchQuery && (
+              <span className="text-[10px] text-rose-400 font-mono">0 results</span>
+            )}
+            <button
+              onClick={() => handleFindPrev()}
+              className="p-1 hover:bg-white/10 rounded text-gray-400 hover:text-white transition-colors"
+              title="Previous Match (Shift+Enter)"
+            >
+              <ChevronUp className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => handleFindNext()}
+              className="p-1 hover:bg-white/10 rounded text-gray-400 hover:text-white transition-colors"
+              title="Next Match (Enter)"
+            >
+              <ChevronDown className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => {
+                const nextCase = !searchCaseSensitive;
+                setSearchCaseSensitive(nextCase);
+                if (searchQuery) {
+                  const inst = tabInstances.current.get(activeTab);
+                  inst?.searchAddon.findNext(searchQuery, { caseSensitive: nextCase, regex: searchRegex });
+                }
+              }}
+              className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold transition-colors ${
+                searchCaseSensitive ? 'bg-blue-600 text-white' : 'bg-white/5 text-gray-400 hover:text-gray-200'
+              }`}
+              title="Match Case (Aa)"
+            >
+              Aa
+            </button>
+            <button
+              onClick={() => {
+                const nextRegex = !searchRegex;
+                setSearchRegex(nextRegex);
+                if (searchQuery) {
+                  const inst = tabInstances.current.get(activeTab);
+                  inst?.searchAddon.findNext(searchQuery, { caseSensitive: searchCaseSensitive, regex: nextRegex });
+                }
+              }}
+              className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold transition-colors ${
+                searchRegex ? 'bg-blue-600 text-white' : 'bg-white/5 text-gray-400 hover:text-gray-200'
+              }`}
+              title="Use Regular Expression (.*)"
+            >
+              .*
+            </button>
+            <button
+              onClick={() => {
+                setSearchOpen(false);
+                tabInstances.current.get(activeTab)?.searchAddon.clearDecorations();
+                tabInstances.current.get(activeTab)?.term.focus();
+              }}
+              className="p-1 hover:bg-white/10 rounded text-gray-400 hover:text-white transition-colors"
+              title="Close Search (Escape)"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         {tabs.map(tab => {
           const isActive = activeTab === tab.id;
           return (
@@ -1454,6 +1716,36 @@ export default function TerminalApp() {
             <span className="text-[10px] text-gray-400 font-mono">Ctrl+A</span>
           </button>
 
+          <button
+            onClick={() => {
+              setContextMenu(null);
+              setSearchOpen(true);
+              setTimeout(() => searchInputRef.current?.focus(), 50);
+            }}
+            className="w-full px-3 py-1.5 hover:bg-blue-600 hover:text-white flex items-center justify-between text-left transition-colors cursor-pointer"
+          >
+            <div className="flex items-center space-x-2">
+              <Search className="w-3.5 h-3.5 text-blue-400" />
+              <span>Find in Terminal</span>
+            </div>
+            <span className="text-[10px] text-gray-400 font-mono">Ctrl+F</span>
+          </button>
+
+          <button
+            onClick={() => {
+              const currentTab = tabs.find(t => t.id === activeTab);
+              if (currentTab) {
+                setEditingTabId(currentTab.id);
+                setTabTitleInput(currentTab.title);
+              }
+              setContextMenu(null);
+            }}
+            className="w-full px-3 py-1.5 hover:bg-blue-600 hover:text-white flex items-center space-x-2 text-left transition-colors cursor-pointer"
+          >
+            <Edit3 className="w-3.5 h-3.5 text-amber-400" />
+            <span>Rename Active Tab...</span>
+          </button>
+
           <div className="my-1 border-t border-white/10 mx-2" />
 
           <button
@@ -1499,13 +1791,15 @@ export default function TerminalApp() {
             <span>New Terminal Tab</span>
           </button>
 
-          <button
-            onClick={() => { handleLaunchPutty(); setContextMenu(null); }}
-            className="w-full px-3 py-1.5 hover:bg-blue-600 hover:text-white flex items-center space-x-2 text-left transition-colors cursor-pointer"
-          >
-            <ExternalLink className="w-3.5 h-3.5 text-blue-400" />
-            <span>Launch Standalone PuTTY</span>
-          </button>
+          {isTauri() && (
+            <button
+              onClick={() => { handleLaunchPutty(); setContextMenu(null); }}
+              className="w-full px-3 py-1.5 hover:bg-blue-600 hover:text-white flex items-center space-x-2 text-left transition-colors cursor-pointer"
+            >
+              <ExternalLink className="w-3.5 h-3.5 text-blue-400" />
+              <span>Launch Standalone PuTTY</span>
+            </button>
+          )}
         </PortalContextMenu>
       )}
 
