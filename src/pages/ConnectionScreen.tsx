@@ -38,6 +38,10 @@ interface ProfileFormData {
   password: string;
   privateKeyPath: string;
   saveToSshConfig?: boolean;
+  proxy_jump?: string;
+  keepalive_interval_sec?: number;
+  group?: string;
+  tags?: string;
 }
 
 export default function ConnectionScreen() {
@@ -65,6 +69,10 @@ export default function ConnectionScreen() {
     authMethod: 'password',
     password: '',
     privateKeyPath: '',
+    proxy_jump: '',
+    keepalive_interval_sec: 15,
+    group: 'Servers',
+    tags: '',
   });
 
   const [showImportModal, setShowImportModal] = useState(false);
@@ -138,6 +146,10 @@ export default function ConnectionScreen() {
     authMethod: 'password',
     password: '',
     privateKeyPath: '',
+    proxy_jump: '',
+    keepalive_interval_sec: 15,
+    group: 'Servers',
+    tags: '',
   });
 
   const selectedConn = connections.find(c => c.id === selectedId);
@@ -294,7 +306,7 @@ export default function ConnectionScreen() {
       downloadAnchor.click();
       downloadAnchor.remove();
     } catch (e: any) {
-      alert(`Export error: ${e?.message || e}`);
+      setErrorMsg(`Export error: ${e?.message || e}`);
     }
   };
 
@@ -311,21 +323,34 @@ export default function ConnectionScreen() {
           let count = 0;
           parsed.forEach(item => {
             if (item.host) {
+              const port = Number(item.port) || 22;
+              const keyPath = (item as any).privateKeyPath || (item as any).private_key_path;
+              const auth = (item as any).authMethod || (item as any).auth_method || (keyPath ? 'key' : 'password');
               const newConn = {
                 ...item,
                 id: item.id || `server-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+                port,
+                authMethod: auth,
+                auth_method: auth,
+                privateKeyPath: keyPath,
+                private_key_path: keyPath,
+                proxy_jump: (item as any).proxy_jump || (item as any).proxyJump,
+                keepalive_interval_sec: (item as any).keepalive_interval_sec ?? (item as any).keepaliveIntervalSec ?? 15,
+                group: item.group || 'Servers',
+                tags: Array.isArray(item.tags) ? item.tags : (item.tags ? [String(item.tags)] : ['Linux', 'SSH Desktop']),
+                created_at: item.created_at || Date.now(),
               };
               addConnection(newConn);
               count++;
             }
           });
-          alert(`Successfully imported ${count} server profiles!`);
+          setErrorMsg(null);
           if (parsed.length > 0) setSelectedId(parsed[0].id);
         } else {
-          alert('Invalid backup file format: Expected JSON array of server profiles.');
+          setErrorMsg('Invalid backup file format: Expected JSON array of server profiles.');
         }
       } catch (err: any) {
-        alert(`Failed to parse JSON file: ${err?.message || err}`);
+        setErrorMsg(`Failed to parse JSON file: ${err?.message || err}`);
       }
     };
     reader.readAsText(file);
@@ -353,6 +378,7 @@ export default function ConnectionScreen() {
         setUsername(conn.username || 'root');
         setPassword(conn.password || '');
         setServerName(conn.name || '');
+        setKeyPassphrase('');
         setProbeResult({ status: 'idle' });
 
         const connKeyPath = (conn as any).privateKeyPath || (conn as any).private_key_path;
@@ -610,9 +636,11 @@ export default function ConnectionScreen() {
         privateKeyPath: authMethod === 'key' ? effectiveKey : undefined,
         passphrase: authMethod === 'key' ? (keyPassphrase || undefined) : undefined,
         color: conn?.color || '#89b4fa',
-        group: 'Servers',
-        tags: ['Linux', 'SSH2 direct'],
-        created_at: Date.now()
+        group: conn?.group || 'Servers',
+        tags: conn?.tags || ['Linux', 'SSH2 direct'],
+        proxy_jump: conn?.proxy_jump || (conn as any)?.proxyJump,
+        keepalive_interval_sec: conn?.keepalive_interval_sec ?? (conn as any)?.keepaliveIntervalSec,
+        created_at: conn?.created_at || Date.now()
       };
 
       if (saveCredentials) {
@@ -622,6 +650,8 @@ export default function ConnectionScreen() {
             password: effectivePassword || undefined,
             privateKeyPath: sanitizeKeyPath(targetConfig.privateKeyPath),
             private_key_path: sanitizeKeyPath(targetConfig.privateKeyPath),
+            proxy_jump: targetConfig.proxy_jump,
+            keepalive_interval_sec: targetConfig.keepalive_interval_sec,
           };
           addConnection(profileToSave);
         } else if (conn) {
@@ -636,6 +666,8 @@ export default function ConnectionScreen() {
             password: effectivePassword || undefined,
             privateKeyPath: authMethod === 'key' ? sanitizeKeyPath(effectiveKey) : undefined,
             private_key_path: authMethod === 'key' ? sanitizeKeyPath(effectiveKey) : undefined,
+            proxy_jump: conn?.proxy_jump || (conn as any)?.proxyJump,
+            keepalive_interval_sec: conn?.keepalive_interval_sec ?? (conn as any)?.keepaliveIntervalSec,
           };
           updateConnection(connId, updatedProfile);
         }
@@ -756,6 +788,10 @@ export default function ConnectionScreen() {
       password: connToEdit.password || '',
       privateKeyPath: keyP,
       saveToSshConfig: Boolean(connToEdit.fromSshConfig),
+      proxy_jump: (connToEdit as any).proxy_jump || (connToEdit as any).proxyJump || '',
+      keepalive_interval_sec: (connToEdit as any).keepalive_interval_sec ?? (connToEdit as any).keepaliveIntervalSec ?? 15,
+      group: connToEdit.group || 'Servers',
+      tags: Array.isArray(connToEdit.tags) ? connToEdit.tags.join(', ') : (connToEdit.tags || ''),
     });
     setProfileModalOpen(true);
   };
@@ -773,6 +809,10 @@ export default function ConnectionScreen() {
       password: '',
       privateKeyPath: '',
       saveToSshConfig: true,
+      proxy_jump: '',
+      keepalive_interval_sec: 15,
+      group: 'Servers',
+      tags: '',
     });
     setProfileModalOpen(true);
   };
@@ -788,6 +828,12 @@ export default function ConnectionScreen() {
     const cleanUser = modalForm.username.trim() || 'root';
     const keyPath = modalForm.authMethod === 'key' ? sanitizeKeyPath(modalForm.privateKeyPath) : undefined;
     const pass = modalForm.password?.trim() || undefined;
+    const cleanTags = modalForm.tags
+      ? modalForm.tags.split(',').map(t => t.trim()).filter(Boolean)
+      : ['Linux', 'SSH Desktop'];
+    const cleanGroup = modalForm.group?.trim() || 'Servers';
+    const cleanProxyJump = modalForm.proxy_jump?.trim() || undefined;
+    const cleanKeepalive = Number(modalForm.keepalive_interval_sec) || 15;
 
     // OpenSSH Config sync
     if (modalForm.saveToSshConfig) {
@@ -815,9 +861,11 @@ export default function ConnectionScreen() {
         password: pass,
         privateKeyPath: keyPath,
         private_key_path: keyPath,
+        proxy_jump: cleanProxyJump,
+        keepalive_interval_sec: cleanKeepalive,
         color: existing?.color || '#89b4fa',
-        group: existing?.group || 'Servers',
-        tags: existing?.tags || ['Linux', 'SSH Desktop'],
+        group: cleanGroup,
+        tags: cleanTags,
         created_at: existing?.created_at || Date.now(),
       };
       updateConnection(modalForm.id, updatedConn);
@@ -855,9 +903,11 @@ export default function ConnectionScreen() {
         password: pass,
         privateKeyPath: keyPath,
         private_key_path: keyPath,
+        proxy_jump: cleanProxyJump,
+        keepalive_interval_sec: cleanKeepalive,
         color: '#89b4fa',
-        group: 'Servers',
-        tags: ['Linux', 'SSH Desktop'],
+        group: cleanGroup,
+        tags: cleanTags,
         created_at: Date.now()
       };
       addConnection(newConn);
@@ -893,6 +943,9 @@ export default function ConnectionScreen() {
     const cleanName = firstProfile.name.trim() || `${firstProfile.username.trim()}@${firstProfile.host.trim()}`;
     const keyPath = firstProfile.authMethod === 'key' ? sanitizeKeyPath(firstProfile.privateKeyPath) : undefined;
     const pass = firstProfile.password?.trim() || undefined;
+    const cleanTags = firstProfile.tags
+      ? firstProfile.tags.split(',').map(t => t.trim()).filter(Boolean)
+      : ['Linux', 'SSH Desktop'];
 
     const newConn: any = {
       id: newId,
@@ -905,9 +958,11 @@ export default function ConnectionScreen() {
       password: saveCredentials ? pass : undefined,
       privateKeyPath: saveCredentials ? keyPath : undefined,
       private_key_path: saveCredentials ? keyPath : undefined,
+      proxy_jump: firstProfile.proxy_jump?.trim() || undefined,
+      keepalive_interval_sec: Number(firstProfile.keepalive_interval_sec) || 15,
       color: '#89b4fa',
-      group: 'Servers',
-      tags: ['Linux', 'SSH Desktop'],
+      group: firstProfile.group?.trim() || 'Servers',
+      tags: cleanTags,
       created_at: Date.now()
     };
     addConnection(newConn);
@@ -1319,6 +1374,30 @@ export default function ConnectionScreen() {
                   </div>
                 )}
 
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="col-span-2">
+                    <label className="text-gray-300 block mb-1 font-medium text-[11px]">ProxyJump Bastion (Optional)</label>
+                    <input
+                      type="text"
+                      placeholder="e.g. jumpuser@bastion.example.com:22"
+                      value={firstProfile.proxy_jump || ''}
+                      onChange={e => setFirstProfile(f => ({ ...f, proxy_jump: e.target.value }))}
+                      className="w-full bg-[#10121d] border border-white/10 rounded-xl px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-gray-300 block mb-1 font-medium text-[11px]">Keepalive (s)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      max="300"
+                      value={firstProfile.keepalive_interval_sec ?? 15}
+                      onChange={e => setFirstProfile(f => ({ ...f, keepalive_interval_sec: Number(e.target.value) || 0 }))}
+                      className="w-full bg-[#10121d] border border-white/10 rounded-xl px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-blue-500 text-center"
+                    />
+                  </div>
+                </div>
+
                 <div className="flex items-center space-x-2 pt-1 pb-1">
                   <input
                     type="checkbox"
@@ -1629,8 +1708,14 @@ export default function ConnectionScreen() {
                       </div>
                     )}
 
-                    <div className="flex items-center justify-center space-x-2 text-[10px] text-white/70 font-mono mt-0.5">
+                    <div className="flex items-center justify-center flex-wrap gap-2 text-[10px] text-white/70 font-mono mt-0.5">
                       <span>{username}@{host || 'localhost'}:{port}</span>
+                      {selectedConn?.proxy_jump && (
+                        <span className="text-cyan-400 flex items-center space-x-1 bg-cyan-500/15 px-2 py-0.5 rounded-full border border-cyan-500/30 font-sans" title={`Routes through bastion: ${selectedConn.proxy_jump}`}>
+                          <Shield className="w-2.5 h-2.5 text-cyan-400" />
+                          <span>via {selectedConn.proxy_jump}</span>
+                        </span>
+                      )}
                       {probeResult.status === 'success' && (
                         <span className="text-emerald-400 flex items-center space-x-1">
                           <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
@@ -2178,6 +2263,55 @@ export default function ConnectionScreen() {
                   </div>
                 </div>
               )}
+              {/* Group & Tags */}
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="text-gray-300 block mb-1 font-medium">Group / Category</label>
+                  <input
+                    type="text"
+                    value={modalForm.group || ''}
+                    onChange={e => setModalForm(f => ({ ...f, group: e.target.value }))}
+                    placeholder="e.g. Production, Staging, DB"
+                    className="w-full bg-[#10121d] border border-white/10 rounded-xl px-3 py-2 text-white text-xs focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+                <div>
+                  <label className="text-gray-300 block mb-1 font-medium">Tags (comma-separated)</label>
+                  <input
+                    type="text"
+                    value={modalForm.tags || ''}
+                    onChange={e => setModalForm(f => ({ ...f, tags: e.target.value }))}
+                    placeholder="e.g. aws, eu-central, primary"
+                    className="w-full bg-[#10121d] border border-white/10 rounded-xl px-3 py-2 text-white text-xs focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+              </div>
+
+              {/* Enterprise Bastion ProxyJump & Keepalive */}
+              <div className="grid grid-cols-3 gap-2">
+                <div className="col-span-2">
+                  <label className="text-gray-300 block mb-1 font-medium">ProxyJump Bastion (Optional)</label>
+                  <input
+                    type="text"
+                    value={modalForm.proxy_jump || ''}
+                    onChange={e => setModalForm(f => ({ ...f, proxy_jump: e.target.value }))}
+                    placeholder="e.g. jumpuser@bastion.example.com:22"
+                    className="w-full bg-[#10121d] border border-white/10 rounded-xl px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+                <div>
+                  <label className="text-gray-300 block mb-1 font-medium">Keepalive (s)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    max="300"
+                    value={modalForm.keepalive_interval_sec ?? 15}
+                    onChange={e => setModalForm(f => ({ ...f, keepalive_interval_sec: Number(e.target.value) || 0 }))}
+                    className="w-full bg-[#10121d] border border-white/10 rounded-xl px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-blue-500 text-center"
+                  />
+                </div>
+              </div>
+
               {/* Sync with ~/.ssh/config */}
               <div className="pt-1 border-t border-white/5">
                 <label className="flex items-center space-x-2 text-xs text-gray-300 cursor-pointer select-none">
@@ -2531,23 +2665,39 @@ export default function ConnectionScreen() {
                           </div>
                         </div>
 
-                        {/* Card Actions: Connect, Duplicate, Edit, Delete */}
+                        {/* Card Actions: Select, Connect, Duplicate, Edit, Delete */}
                         <div className="pt-2 border-t border-white/10 flex items-center justify-between">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedId(conn.id);
-                              setShowProfileManagerModal(false);
-                            }}
-                            className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center space-x-1.5 transition-all shadow-sm ${
-                              isSelected
-                                ? 'bg-blue-600 text-white shadow-blue-500/30'
-                                : 'bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/30'
-                            }`}
-                          >
-                            <Server className="w-3 h-3" />
-                            <span>{isSelected ? 'Active Profile' : 'Select & Connect'}</span>
-                          </button>
+                          <div className="flex items-center space-x-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedId(conn.id);
+                                setShowProfileManagerModal(false);
+                              }}
+                              className={`px-2.5 py-1.5 rounded-xl text-xs font-semibold flex items-center space-x-1 transition-all ${
+                                isSelected
+                                  ? 'bg-blue-600 text-white shadow-blue-500/30'
+                                  : 'bg-white/10 hover:bg-white/20 text-gray-200'
+                              }`}
+                              title="Select this profile for the login screen"
+                            >
+                              <Check className="w-3 h-3" />
+                              <span>{isSelected ? 'Active' : 'Select'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedId(conn.id);
+                                setShowProfileManagerModal(false);
+                                handleLaunch(conn.id, conn);
+                              }}
+                              className="px-2.5 py-1.5 rounded-xl text-xs font-semibold flex items-center space-x-1 transition-all bg-emerald-600/30 hover:bg-emerald-600/40 text-emerald-300 border border-emerald-500/30 shadow-sm"
+                              title="Connect to this server now"
+                            >
+                              <Server className="w-3 h-3" />
+                              <span>Connect</span>
+                            </button>
+                          </div>
 
                           <div className="flex items-center space-x-1">
                             <button
@@ -2642,13 +2792,26 @@ export default function ConnectionScreen() {
                                     setSelectedId(conn.id);
                                     setShowProfileManagerModal(false);
                                   }}
-                                  className={`px-2.5 py-1 rounded-lg text-[11px] font-medium transition-all ${
+                                  className={`px-2 py-1 rounded-lg text-[11px] font-medium transition-all ${
                                     isSelected
                                       ? 'bg-blue-600 text-white'
-                                      : 'bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300'
+                                      : 'bg-white/10 hover:bg-white/20 text-gray-300'
                                   }`}
+                                  title="Select this profile"
                                 >
                                   {isSelected ? 'Active' : 'Select'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedId(conn.id);
+                                    setShowProfileManagerModal(false);
+                                    handleLaunch(conn.id, conn);
+                                  }}
+                                  className="px-2 py-1 rounded-lg text-[11px] font-medium transition-all bg-emerald-600/30 hover:bg-emerald-600/40 text-emerald-300 border border-emerald-500/30"
+                                  title="Connect immediately"
+                                >
+                                  Connect
                                 </button>
                                 <button
                                   type="button"

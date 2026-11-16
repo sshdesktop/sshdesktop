@@ -5,7 +5,7 @@ import {
 } from 'lucide-react';
 import SshDesktopLogo from '../components/SshDesktopLogo';
 import { 
-  authGetStatus, authLogin, authChangeCredentials, AuthStatusResponse,
+  authGetStatus, authLogin, authChangeCredentials, authLogout, AuthStatusResponse,
   isTauri, AUTH_STORAGE_KEY, LEGACY_AUTH_STORAGE_KEY
 } from '../lib/tauri-bridge';
 
@@ -517,7 +517,13 @@ export function isWebAuthenticated(): boolean {
       localStorage.removeItem(LEGACY_AUTH_STORAGE_KEY);
       return false;
     }
-    return Boolean(parsed && typeof parsed.token === 'string' && parsed.token.length > 0);
+    // Auth relies on HttpOnly cookies; browser storage stores username & expiration
+    return Boolean(
+      parsed && (
+        (typeof parsed.username === 'string' && parsed.username.length > 0) ||
+        (typeof parsed.token === 'string' && parsed.token.length > 0)
+      )
+    );
   } catch {
     return false;
   }
@@ -529,8 +535,10 @@ export function logoutWebSession(): void {
     localStorage.removeItem(AUTH_STORAGE_KEY);
     sessionStorage.removeItem(LEGACY_AUTH_STORAGE_KEY);
     localStorage.removeItem(LEGACY_AUTH_STORAGE_KEY);
-    window.location.reload();
   } catch {
     // ignore
   }
+  authLogout().catch(() => {}).finally(() => {
+    window.location.reload();
+  });
 }
