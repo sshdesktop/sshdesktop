@@ -348,31 +348,36 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
 
   // Global Recursive Search (Always Active When Typing Search)
   const executeGlobalSearch = useCallback(async (query: string) => {
-    if (!query.trim()) {
+    const trimmed = query.trim();
+    if (!trimmed) {
       setGlobalResults([]);
       return;
     }
     setIsSearchingGlobal(true);
     try {
-      const cleanQ = query.trim().replace(/[^a-zA-Z0-9._-]/g, '');
+      const safeQ = trimmed.replace(/'/g, '');
       const sq = (s: string) => `'${String(s || '').replace(/'/g, "'\\''")}'`;
-      const cmd = `find ${sq(currentPath)} -maxdepth 4 -iname ${sq(`*${cleanQ}*`)} 2>/dev/null | head -n 120`;
+      const cmd = `find ${sq(currentPath)} -maxdepth 4 -iname ${sq(`*${safeQ}*`)} -exec sh -c 'for x; do if [ -d "$x" ]; then echo "d|$x"; else echo "f|$x"; fi; done' sh {} + 2>/dev/null | head -n 120`;
       const res = await sshExec(activeConnId, cmd);
       if (res.stdout) {
         const lines = res.stdout.split('\n').map(l => l.trim()).filter(Boolean);
         const mapped: RemoteFile[] = lines.map(line => {
-          const parts = line.split('/');
-          const name = parts[parts.length - 1] || line;
-          const isDir = !name.includes('.');
+          const pipeIdx = line.indexOf('|');
+          const typeFlag = pipeIdx !== -1 ? line.slice(0, pipeIdx) : '';
+          const fullPath = pipeIdx !== -1 ? line.slice(pipeIdx + 1) : line;
+          const isDir = typeFlag === 'd';
+          const parts = fullPath.split('/');
+          const name = parts[parts.length - 1] || fullPath;
           return {
             name,
             type: isDir ? 'dir' : 'file',
-            size: line,
+            size: isDir ? 'Folder' : fullPath,
             rawSize: 0,
             permissions: isDir ? 'drwxr-xr-x' : '-rw-r--r--',
             owner: currentUsername,
-            modified: line,
+            modified: fullPath,
             extension: name.includes('.') ? name.split('.').pop()?.toLowerCase() : undefined,
+            fullPath,
           };
         });
         setGlobalResults(mapped);
@@ -660,17 +665,23 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
     }
   };
 
-  const openFileTarget = (fileName: string) => {
-    const fullPath = currentPath === '/' ? `/${fileName}` : `${currentPath}/${fileName}`;
+  const openFileTarget = (fileOrName: RemoteFile | string) => {
+    const fullPath = typeof fileOrName === 'string'
+      ? (fileOrName.startsWith('/') ? fileOrName : (currentPath === '/' ? `/${fileOrName}` : `${currentPath}/${fileOrName}`))
+      : (fileOrName.fullPath || (currentPath === '/' ? `/${fileOrName.name}` : `${currentPath}/${fileOrName.name}`));
+    const fileName = typeof fileOrName === 'string'
+      ? (fileOrName.split('/').filter(Boolean).pop() || fileOrName)
+      : fileOrName.name;
     openFileInEditor(fullPath);
     openApp('editor', `Edit: ${fileName}`);
   };
 
   const handleFileDoubleClick = (f: RemoteFile) => {
+    const targetPath = f.fullPath || (currentPath === '/' ? `/${f.name}` : `${currentPath}/${f.name}`);
     if (f.type === 'dir') {
       setSearch('');
       setOpeningFolder(f.name);
-      navigateTo(currentPath === '/' ? `/${f.name}` : `${currentPath}/${f.name}`);
+      navigateTo(targetPath);
     } else if (
       f.name.toLowerCase().endsWith('.deb') ||
       f.name.toLowerCase().endsWith('.rpm') ||
@@ -681,7 +692,7 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
     } else if (isMediaFile(f)) {
       handleQuickLookToggle(f, true);
     } else {
-      openFileTarget(f.name);
+      openFileTarget(f);
     }
   };
 
@@ -701,7 +712,8 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
 
   // Quick Look Toggle (<kbd>Ctrl</kbd> + <kbd>Space</kbd>)
   const handleQuickLookToggle = async (targetFile?: RemoteFile, forceOpen: boolean = false) => {
-    const file = targetFile || (selectedFiles.size > 0 ? files.find(f => selectedFiles.has(f.name)) : null);
+    const activeList = search.trim().length >= 2 ? globalResults : files;
+    const file = targetFile || (selectedFiles.size > 0 ? (activeList.find(f => selectedFiles.has(f.name)) || files.find(f => selectedFiles.has(f.name))) : null);
     if (!file) return;
 
     if (!forceOpen && quickLookFile?.name === file.name) {
@@ -719,7 +731,7 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
 
     if (file.type === 'file') {
       const ext = file.extension?.toLowerCase() || '';
-      const fullPath = currentPath === '/' ? `/${file.name}` : `${currentPath}/${file.name}`;
+      const fullPath = file.fullPath || (currentPath === '/' ? `/${file.name}` : `${currentPath}/${file.name}`);
       
       const imageExts = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'ico', 'bmp'];
       const videoExts = ['mp4', 'webm', 'ogg', 'mov'];
@@ -1188,7 +1200,8 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
           currentNames.push(destName);
         }
         const dest = currentPath === '/' ? `/${destName}` : `${currentPath}/${destName}`;
-        const cmd = effectiveClipboard.isCut ? `mv '${src}' '${dest}'` : `cp -r '${src}' '${dest}'`;
+        const sq = (s: string) => `'${String(s || '').replace(/'/g, "'\\''")}'`;
+        const cmd = effectiveClipboard.isCut ? `mv -- ${sq(src)} ${sq(dest)}` : `cp -r -- ${sq(src)} ${sq(dest)}`;
         await sshExec(activeConnId, cmd);
 
         setTransferState(prev => prev ? {
@@ -1381,14 +1394,27 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
 
   // 4. Live Download Files
   const handleDownloadFile = async (targetFile?: RemoteFile) => {
+    const activeList = search.trim().length >= 2 ? globalResults : files;
     const itemsToDownload = targetFile 
       ? [targetFile] 
       : (selectedFiles.size > 0 
-          ? files.filter(f => selectedFiles.has(f.name)) 
+          ? activeList.filter(f => selectedFiles.has(f.name)) 
           : []);
 
     if (itemsToDownload.length === 0) {
       showToast('Select a file or folder to download');
+      return;
+    }
+
+    const hasDirectories = itemsToDownload.some(f => f.type === 'dir');
+    if (hasDirectories) {
+      setLiveArchiveModal({
+        isOpen: true,
+        mode: 'compress',
+        archiveType: 'tar.gz',
+        items: itemsToDownload.map(f => f.name),
+      });
+      showToast('Folders must be compressed before downloading. Archive dialog opened.');
       return;
     }
 
@@ -1423,7 +1449,7 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
           progressPercent: Math.round((i / itemsToDownload.length) * 100),
         } : null);
 
-        const filePath = currentPath === '/' ? `/${file.name}` : `${currentPath}/${file.name}`;
+        const filePath = file.fullPath || (currentPath === '/' ? `/${file.name}` : `${currentPath}/${file.name}`);
         await sftpDownloadFile(activeConnId, filePath);
 
         setTransferState(prev => prev ? {
@@ -1452,9 +1478,18 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
 
   // Other Actions
   const handleDeleteSelected = (targetItems?: string[]) => {
-    const items = targetItems || (selectedFiles.size > 0 
-      ? Array.from(selectedFiles) 
-      : (contextMenu?.file ? [contextMenu.file.name] : []));
+    const activeList = search.trim().length >= 2 ? globalResults : files;
+    let items: string[] = [];
+    if (targetItems && targetItems.length > 0) {
+      items = targetItems;
+    } else if (selectedFiles.size > 0) {
+      items = Array.from(selectedFiles).map(name => {
+        const found = activeList.find(f => f.name === name);
+        return found?.fullPath || name;
+      });
+    } else if (contextMenu?.file) {
+      items = [contextMenu.file.fullPath || contextMenu.file.name];
+    }
     if (items.length === 0) return;
     setDeleteItemsTarget(items);
     setShowLiveDeleteModal(true);
@@ -1470,18 +1505,35 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
   };
 
   const handleGetInfo = useCallback((file?: RemoteFile) => {
-    const target = file || (selectedFiles.size > 0 ? files.find(f => selectedFiles.has(f.name)) : null) || {
+    const activeList = search.trim().length >= 2 ? globalResults : files;
+    const target = file || (selectedFiles.size > 0 ? (activeList.find(f => selectedFiles.has(f.name)) || files.find(f => selectedFiles.has(f.name))) : null) || {
       name: currentPath === '/' ? 'File System' : currentPath.split('/').filter(Boolean).pop() || 'Folder',
-      type: 'dir',
+      type: 'dir' as const,
       size: `${files.length} items`,
       rawSize: 0,
       permissions: 'drwxr-xr-x',
       owner: currentUsername,
       modified: 'Current Session',
+      fullPath: currentPath,
     };
     setGetInfoTarget(target);
     setShowGetInfo(true);
-  }, [selectedFiles, files, currentPath, currentUsername]);
+  }, [selectedFiles, files, globalResults, search, currentPath, currentUsername]);
+
+  const handleChmod = useCallback((file?: RemoteFile) => {
+    const activeList = search.trim().length >= 2 ? globalResults : files;
+    const target = file || (selectedFiles.size > 0 ? (activeList.find(f => selectedFiles.has(f.name)) || files.find(f => selectedFiles.has(f.name))) : null);
+    if (!target) return;
+    setChmodTarget(target);
+    setShowChmodModal(true);
+  }, [selectedFiles, files, globalResults, search]);
+
+  const handleChown = useCallback((file?: RemoteFile) => {
+    const activeList = search.trim().length >= 2 ? globalResults : files;
+    const target = file || (selectedFiles.size > 0 ? (activeList.find(f => selectedFiles.has(f.name)) || files.find(f => selectedFiles.has(f.name))) : null);
+    setChownTarget(target || null);
+    setShowChownModal(true);
+  }, [selectedFiles, files, globalResults, search]);
 
   const handleCreateTar = (type: 'tar.gz' | 'zip') => {
     const items = selectedFiles.size > 0 
@@ -1928,6 +1980,8 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
             }
           }}
           onGetInfo={handleGetInfo}
+          onChmod={handleChmod}
+          onChown={handleChown}
           onCompress={handleCreateTar}
           onExtract={handleExtractArchive}
           onInstallPackage={(f) => setPackageInstallerFile(f)}
@@ -2265,6 +2319,8 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
           }
         }}
         onGetInfo={handleGetInfo}
+        onChmod={handleChmod}
+        onChown={handleChown}
         onCalculateFolderSize={calculateFolderSize}
         onExtract={handleExtractArchive}
         onCompress={handleCreateTar}
@@ -2388,6 +2444,7 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
         onSuccess={async () => {
           dirCache.current.delete(currentPath);
           await loadDirectory(currentPath, true);
+          showToast('Permissions updated (chmod)');
         }}
       />
 
@@ -2404,6 +2461,7 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
         onSuccess={async () => {
           dirCache.current.delete(currentPath);
           await loadDirectory(currentPath, true);
+          showToast('Ownership updated (chown)');
         }}
       />
 

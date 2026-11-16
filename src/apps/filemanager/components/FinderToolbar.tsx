@@ -3,7 +3,7 @@ import {
   ArrowLeft, ArrowRight, ArrowUp, Grid, List, Columns, Image as ImageIcon, 
   Search, RefreshCw, MoreHorizontal, Eye, EyeOff, Sliders, Info, Copy, 
   Scissors, ClipboardPaste, Plus, FileText, Folder, PackageOpen, Archive, Trash2, Terminal,
-  PanelLeft, HardDrive
+  PanelLeft, HardDrive, Key, Users
 } from 'lucide-react';
 import { RemoteFile, FinderTab } from '../types';
 
@@ -46,6 +46,8 @@ interface FinderToolbarProps {
   onPaste: () => void;
   onRename: () => void;
   onGetInfo: () => void;
+  onChmod?: (file?: RemoteFile) => void;
+  onChown?: (file?: RemoteFile) => void;
   onCompress: (type: 'zip' | 'tar.gz') => void;
   onExtract: (file: RemoteFile) => void;
   onInstallPackage: (file: RemoteFile) => void;
@@ -97,6 +99,8 @@ export const FinderToolbar: React.FC<FinderToolbarProps> = ({
   onPaste,
   onRename,
   onGetInfo,
+  onChmod,
+  onChown,
   onCompress,
   onExtract,
   onInstallPackage,
@@ -469,6 +473,24 @@ export const FinderToolbar: React.FC<FinderToolbarProps> = ({
                     <Archive className="w-3.5 h-3.5 text-yellow-400" />
                     <span>Compress to .zip</span>
                   </div>
+                  {onChmod && (
+                    <div 
+                      onClick={() => { onChmod(selectedFileObj); setShowActionMenu(false); }}
+                      className="px-3.5 py-1.5 hover:bg-amber-600 hover:text-white cursor-pointer flex items-center space-x-2 text-amber-300 font-medium"
+                    >
+                      <Key className="w-3.5 h-3.5" />
+                      <span>Permissions (chmod)...</span>
+                    </div>
+                  )}
+                  {onChown && (
+                    <div 
+                      onClick={() => { onChown(selectedFileObj); setShowActionMenu(false); }}
+                      className="px-3.5 py-1.5 hover:bg-purple-600 hover:text-white cursor-pointer flex items-center space-x-2 text-purple-300 font-medium"
+                    >
+                      <Users className="w-3.5 h-3.5" />
+                      <span>Ownership (chown)...</span>
+                    </div>
+                  )}
                   <div className="my-1 border-t border-white/10" />
                   <div 
                     onClick={() => { onDelete(); setShowActionMenu(false); }}

@@ -8,7 +8,7 @@ interface PackageInstallModalProps {
   isOpen: boolean;
   onClose: () => void;
   activeConnId: string;
-  file: { name: string; size: string; permissions?: string } | null;
+  file: { name: string; size: string; permissions?: string; fullPath?: string } | null;
   currentPath: string;
   onSuccess?: () => void;
 }
@@ -58,13 +58,13 @@ export const PackageInstallModal: React.FC<PackageInstallModalProps> = ({
   }, [logLines]);
 
   const fullFilePath = file
-    ? (currentPath === '/' ? `/${file.name}` : `${currentPath}/${file.name}`)
+    ? (file.fullPath || (currentPath === '/' ? `/${file.name}` : `${currentPath}/${file.name}`))
     : '';
 
   const fetchPackageInfo = async (fileName: string) => {
     setIsLoadingInfo(true);
     setPackageInfo({});
-    const path = currentPath === '/' ? `/${fileName}` : `${currentPath}/${fileName}`;
+    const path = file?.fullPath || (currentPath === '/' ? `/${fileName}` : `${currentPath}/${fileName}`);
     const escaped = `'${path.replace(/'/g, "'\\''")}'`;
 
     try {

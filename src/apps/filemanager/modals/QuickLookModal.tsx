@@ -83,7 +83,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
                 </button>
                 <button
                   onClick={() => {
-                    onEdit(quickLookFile.name);
+                    onEdit(quickLookFile.fullPath || quickLookFile.name);
                     onClose();
                   }}
                   className="px-3 py-1 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-medium shadow-md transition-colors flex items-center space-x-1"

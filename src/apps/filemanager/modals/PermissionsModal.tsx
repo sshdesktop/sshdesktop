@@ -26,7 +26,7 @@ export const ChmodModal: React.FC<ChmodModalProps> = ({
 
   if (!isOpen || !target) return null;
 
-  const targetPath = currentPath === '/' ? `/${target.name}` : `${currentPath}/${target.name}`;
+  const targetPath = target.fullPath || (currentPath === '/' ? `/${target.name}` : `${currentPath}/${target.name}`);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -136,7 +136,8 @@ export const ChownModal: React.FC<ChownModalProps> = ({
     setError(null);
     try {
       for (const name of items) {
-        const targetPath = currentPath === '/' ? `/${name}` : `${currentPath}/${name}`;
+        const targetPath = (target?.name === name ? target.fullPath : undefined) || 
+          (name.startsWith('/') ? name : (currentPath === '/' ? `/${name}` : `${currentPath}/${name}`));
         await sftpChown(activeConnId, targetPath, owner.trim(), group.trim());
       }
       onSuccess();

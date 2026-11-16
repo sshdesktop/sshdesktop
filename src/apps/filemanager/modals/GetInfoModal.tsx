@@ -30,7 +30,9 @@ export const GetInfoModal: React.FC<GetInfoModalProps> = ({
   const [itemCount, setItemCount] = useState<number | null>(null);
   const [isCalculating, setIsCalculating] = useState(false);
 
-  const targetPath = !getInfoTarget ? '' : currentPath === '/' ? `/${getInfoTarget.name}` : `${currentPath}/${getInfoTarget.name}`;
+  const targetPath = !getInfoTarget 
+    ? '' 
+    : getInfoTarget.fullPath || (currentPath === '/' ? `/${getInfoTarget.name}` : `${currentPath}/${getInfoTarget.name}`);
 
   useEffect(() => {
     if (getInfoTarget?.type === 'dir') {
@@ -261,7 +263,7 @@ export const GetInfoModal: React.FC<GetInfoModalProps> = ({
               <>
                 <button
                   onClick={() => {
-                    onEdit(getInfoTarget.name);
+                    onEdit(getInfoTarget.fullPath || getInfoTarget.name);
                     onClose();
                   }}
                   className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-medium shadow-md transition-colors flex items-center space-x-1"

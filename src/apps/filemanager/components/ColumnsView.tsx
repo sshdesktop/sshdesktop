@@ -23,7 +23,7 @@ interface ColumnsViewProps {
   handleContextMenu: (e: React.MouseEvent, file?: RemoteFile) => void;
   handleMoveItems: (items: string[], targetDir: string) => void;
   handleQuickLookToggle: (file: RemoteFile, open: boolean) => void;
-  openFileTarget: (filename: string) => void;
+  openFileTarget: (fileOrName: RemoteFile | string) => void;
   onCalculateFolderSize?: (folderName: string) => void;
 }
 
@@ -203,7 +203,7 @@ export const ColumnsView: React.FC<ColumnsViewProps> = ({
               </button>
               {selectedFileObj.type === 'file' && !isMediaFile(selectedFileObj) && (
                 <button
-                  onClick={() => openFileTarget(selectedFileObj.name)}
+                  onClick={() => openFileTarget(selectedFileObj.fullPath || selectedFileObj.name)}
                   className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-semibold shadow-lg transition-colors"
                 >
                   Open in Editor

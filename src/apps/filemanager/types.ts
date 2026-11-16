@@ -8,6 +8,7 @@ export interface RemoteFile {
   modified: string;
   extension?: string;
   tag?: string;
+  fullPath?: string;
 }
 
 export interface ClipboardState {

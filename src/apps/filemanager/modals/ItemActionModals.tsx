@@ -197,7 +197,8 @@ export const RenameModal: React.FC<RenameModalProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   React.useEffect(() => {
-    setNewName(target);
+    const base = target.includes('/') ? target.split('/').filter(Boolean).pop() || target : target;
+    setNewName(base);
     setError(null);
   }, [target, isOpen]);
 
@@ -206,14 +207,16 @@ export const RenameModal: React.FC<RenameModalProps> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = newName.trim();
-    if (!trimmed || trimmed === target) {
+    const baseTarget = target.includes('/') ? target.split('/').filter(Boolean).pop() || target : target;
+    if (!trimmed || trimmed === baseTarget) {
       onClose();
       return;
     }
     setIsSubmitting(true);
     setError(null);
-    const oldPath = currentPath === '/' ? `/${target}` : `${currentPath}/${target}`;
-    const newPath = currentPath === '/' ? `/${trimmed}` : `${currentPath}/${trimmed}`;
+    const oldPath = target.startsWith('/') ? target : (currentPath === '/' ? `/${target}` : `${currentPath}/${target}`);
+    const parentDir = target.startsWith('/') ? (target.substring(0, target.lastIndexOf('/')) || '/') : currentPath;
+    const newPath = parentDir === '/' ? `/${trimmed}` : `${parentDir}/${trimmed}`;
     try {
       await sftpRename(activeConnId, oldPath, newPath);
       onSuccess(trimmed);
