@@ -4,7 +4,8 @@ import {
   Search, ScrollText, RefreshCw, X, ShieldAlert, Sliders, Copy, Terminal, 
   Layers, Check, ExternalLink, Power, Eye, Filter, ArrowUpRight, FileCode,
   Flame, Lock, Unlock, PlayCircle, StopCircle, ArrowUp, ArrowDown, 
-  ChevronsUp, ChevronsDown, ArrowDownToLine, Pause, Download, Trash2
+  ChevronsUp, ChevronsDown, ArrowDownToLine, Pause, Download, Trash2,
+  Plus, Shield, Skull, Ban, CheckCircle2, MoreHorizontal
 } from 'lucide-react';
 import { serviceList, serviceAction, serviceLogs, serviceStatus, sshExec } from '../../lib/tauri-bridge';
 import { useConnectionStore, useEditorStore } from '../../lib/store';
@@ -13,7 +14,14 @@ import { useUserPrivilege } from '../../lib/permissions';
 import PermissionAlertBanner from '../../components/PermissionAlertBanner';
 import PermissionAlertModal from '../../components/PermissionAlertModal';
 import EditServiceModal from './modals/EditServiceModal';
+import CreateServiceModal from './modals/CreateServiceModal';
 import { PortalContextMenu } from '../../components/PortalContextMenu';
+import { 
+  sq, 
+  buildKillServiceCommand, 
+  buildMaskServiceCommand, 
+  buildDeleteServiceCommand 
+} from './service-utils';
 
 interface ServiceItem {
   name: string;
@@ -39,6 +47,10 @@ export default function ServiceManager() {
   const [viewMode, setViewMode] = useState<'table' | 'cards'>('table');
   const [selectedServiceName, setSelectedServiceName] = useState<string | null>(null);
 
+  // Sorting
+  const [sortField, setSortField] = useState<'name' | 'status' | 'subState' | 'enabled'>('name');
+  const [sortAsc, setSortAsc] = useState<boolean>(true);
+
   // Modals & Panels
   const [selectedLogsService, setSelectedLogsService] = useState<string | null>(null);
   const [logContent, setLogContent] = useState<string>('');
@@ -49,11 +61,15 @@ export default function ServiceManager() {
   const [isLiveStreaming, setIsLiveStreaming] = useState<boolean>(true);
   const [autoScroll, setAutoScroll] = useState<boolean>(true);
   const logsContainerRef = useRef<HTMLDivElement>(null);
-  const liveIntervalRef = useRef<any>(null);
 
   const [inspectService, setInspectService] = useState<ServiceItem | null>(null);
   const [serviceStatusOutput, setServiceStatusOutput] = useState<string>('');
   const [editingService, setEditingService] = useState<string | null>(null);
+  const [showCreateModal, setShowCreateModal] = useState<boolean>(false);
+  const [killServiceTarget, setKillServiceTarget] = useState<ServiceItem | null>(null);
+  const [deleteServiceTarget, setDeleteServiceTarget] = useState<ServiceItem | null>(null);
+  const [isDeletingService, setIsDeletingService] = useState(false);
+  const [isReloadingDaemon, setIsReloadingDaemon] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
   const [isLoading, setIsLoading] = useState(false);
@@ -120,6 +136,105 @@ export default function ServiceManager() {
     }
   };
 
+  const handleDaemonReload = async () => {
+    if (!hasSudo && !isRoot) {
+      setRestrictedAction('systemctl daemon-reload');
+      return;
+    }
+    setIsReloadingDaemon(true);
+    try {
+      const res = await sshExec(activeConnId, 'sudo systemctl daemon-reload');
+      if (res.exit_code === 0) {
+        setActionNotice({ text: 'systemctl daemon-reload completed successfully', isError: false });
+        setTimeout(() => setActionNotice(null), 3000);
+        await loadServices();
+      } else {
+        setActionNotice({ text: `daemon-reload failed: ${res.stderr || res.stdout}`, isError: true });
+      }
+    } catch (err: any) {
+      setActionNotice({ text: `daemon-reload error: ${err?.message || err}`, isError: true });
+    } finally {
+      setIsReloadingDaemon(false);
+    }
+  };
+
+  const handleMaskToggle = async (service: ServiceItem) => {
+    if (!hasSudo && !isRoot) {
+      setRestrictedAction(`Mask/Unmask service '${service.name}'`);
+      setContextMenu(null);
+      return;
+    }
+    const isMasked = service.subState === 'masked';
+    const action = isMasked ? 'unmask' : 'mask';
+    setActionInProgress(`${service.name}-${action}`);
+    setContextMenu(null);
+    try {
+      const cmd = buildMaskServiceCommand(service.name, !isMasked);
+      const res = await sshExec(activeConnId, cmd);
+      if (res.exit_code === 0) {
+        setActionNotice({ text: `Service '${service.name}' ${action}ed successfully.`, isError: false });
+        setTimeout(() => setActionNotice(null), 3500);
+        await loadServices();
+      } else {
+        setActionNotice({ text: `Failed to ${action} ${service.name}: ${res.stderr || res.stdout}`, isError: true });
+      }
+    } catch (err: any) {
+      setActionNotice({ text: `Error: ${err?.message || err}`, isError: true });
+    } finally {
+      setActionInProgress(null);
+    }
+  };
+
+  const handleKillService = async (service: ServiceItem, signal: 'SIGKILL' | 'SIGTERM' = 'SIGKILL') => {
+    if (!hasSudo && !isRoot) {
+      setRestrictedAction(`Send ${signal} to service '${service.name}'`);
+      setKillServiceTarget(null);
+      return;
+    }
+    setActionInProgress(`${service.name}-kill`);
+    setKillServiceTarget(null);
+    try {
+      const cmd = buildKillServiceCommand(service.name, signal);
+      const res = await sshExec(activeConnId, cmd);
+      if (res.exit_code === 0) {
+        setActionNotice({ text: `Sent ${signal} to service '${service.name}'.`, isError: false });
+        setTimeout(() => setActionNotice(null), 3500);
+        await loadServices();
+      } else {
+        setActionNotice({ text: `Failed to kill ${service.name}: ${res.stderr || res.stdout}`, isError: true });
+      }
+    } catch (err: any) {
+      setActionNotice({ text: `Error: ${err?.message || err}`, isError: true });
+    } finally {
+      setActionInProgress(null);
+    }
+  };
+
+  const handleDeleteService = async (service: ServiceItem) => {
+    if (!hasSudo && !isRoot) {
+      setRestrictedAction(`Delete service unit '${service.name}'`);
+      setDeleteServiceTarget(null);
+      return;
+    }
+    setIsDeletingService(true);
+    try {
+      const cmd = buildDeleteServiceCommand(service.name);
+      const res = await sshExec(activeConnId, cmd);
+      if (res.exit_code === 0) {
+        setActionNotice({ text: `Service '${service.name}' removed and daemon reloaded.`, isError: false });
+        setTimeout(() => setActionNotice(null), 3500);
+        setDeleteServiceTarget(null);
+        await loadServices();
+      } else {
+        setActionNotice({ text: `Failed to delete ${service.name}: ${res.stderr || res.stdout}`, isError: true });
+      }
+    } catch (err: any) {
+      setActionNotice({ text: `Error: ${err?.message || err}`, isError: true });
+    } finally {
+      setIsDeletingService(false);
+    }
+  };
+
   const handleViewLogs = async (name: string, lines: number = logLinesCount) => {
     setSelectedLogsService(name);
     setIsLogRefreshing(true);
@@ -136,32 +251,35 @@ export default function ServiceManager() {
     }
   };
 
-  // Live journalctl log streaming interval
+  // Live journalctl log streaming with self-scheduling timeout (prevents request stacking)
   useEffect(() => {
     if (!selectedLogsService || !isLiveStreaming) {
-      if (liveIntervalRef.current) {
-        clearInterval(liveIntervalRef.current);
-        liveIntervalRef.current = null;
-      }
       return;
     }
 
-    liveIntervalRef.current = setInterval(async () => {
+    let isMounted = true;
+    let timerId: any = null;
+
+    const poll = async () => {
       try {
         const logs = await serviceLogs(activeConnId, selectedLogsService, logLinesCount);
-        if (logs) {
+        if (isMounted && logs) {
           setLogContent(logs);
         }
       } catch (err) {
         console.warn('Live log stream poll error:', err);
+      } finally {
+        if (isMounted && isLiveStreaming) {
+          timerId = setTimeout(poll, 2000);
+        }
       }
-    }, 2000);
+    };
+
+    timerId = setTimeout(poll, 2000);
 
     return () => {
-      if (liveIntervalRef.current) {
-        clearInterval(liveIntervalRef.current);
-        liveIntervalRef.current = null;
-      }
+      isMounted = false;
+      if (timerId) clearTimeout(timerId);
     };
   }, [selectedLogsService, isLiveStreaming, activeConnId, logLinesCount]);
 
@@ -171,6 +289,21 @@ export default function ServiceManager() {
       logsContainerRef.current.scrollTop = logsContainerRef.current.scrollHeight;
     }
   }, [logContent, autoScroll]);
+
+  const handleDownloadLogs = () => {
+    if (!selectedLogsService || !logContent) return;
+    const blob = new Blob([logContent], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `journalctl-${selectedLogsService}-${Date.now()}.log`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    setActionNotice({ text: 'Log file downloaded successfully.', isError: false });
+    setTimeout(() => setActionNotice(null), 3000);
+  };
 
   const handleInspect = async (service: ServiceItem) => {
     setInspectService(service);
@@ -196,7 +329,7 @@ export default function ServiceManager() {
   // Stream Live in Terminal: Open fresh terminal tab and immediately execute live journalctl
   const handleOpenTerminalLogs = (name: string) => {
     setContextMenu(null);
-    const cmd = `journalctl -u ${name} -f -n 50\n`;
+    const cmd = `journalctl -u ${sq(name)} -f -n 50\n`;
     const title = `journalctl: ${name}`;
     runTerminalCommand({ cmd, title, newTab: true });
     window.dispatchEvent(new CustomEvent('sshdesktop:terminal-run-command', {
@@ -208,8 +341,17 @@ export default function ServiceManager() {
     openApp('terminal', 'Terminal');
   };
 
+  const handleSort = (field: 'name' | 'status' | 'subState' | 'enabled') => {
+    if (sortField === field) {
+      setSortAsc(!sortAsc);
+    } else {
+      setSortField(field);
+      setSortAsc(true);
+    }
+  };
+
   const filtered = useMemo(() => {
-    return services.filter(s => {
+    const list = services.filter(s => {
       if (filter === 'active') return s.status === 'active';
       if (filter === 'inactive') return s.status === 'inactive';
       if (filter === 'failed') return s.status === 'failed';
@@ -218,7 +360,21 @@ export default function ServiceManager() {
       s.name.toLowerCase().includes(search.toLowerCase()) ||
       s.description.toLowerCase().includes(search.toLowerCase())
     );
-  }, [services, filter, search]);
+
+    return list.sort((a, b) => {
+      let cmp = 0;
+      if (sortField === 'name') {
+        cmp = a.name.localeCompare(b.name);
+      } else if (sortField === 'status') {
+        cmp = a.status.localeCompare(b.status);
+      } else if (sortField === 'subState') {
+        cmp = a.subState.localeCompare(b.subState);
+      } else if (sortField === 'enabled') {
+        cmp = (a.enabled ? 1 : 0) - (b.enabled ? 1 : 0);
+      }
+      return sortAsc ? cmp : -cmp;
+    });
+  }, [services, filter, search, sortField, sortAsc]);
 
   const activeCount = useMemo(() => services.filter(s => s.status === 'active').length, [services]);
   const failedCount = useMemo(() => services.filter(s => s.status === 'failed').length, [services]);
@@ -259,7 +415,7 @@ export default function ServiceManager() {
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
         return;
       }
-      if (selectedLogsService || inspectService || editingService) {
+      if (selectedLogsService || inspectService || editingService || showCreateModal || killServiceTarget || deleteServiceTarget) {
         return;
       }
 
@@ -298,13 +454,13 @@ export default function ServiceManager() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [navigateRow, selectedLogsService, inspectService, editingService, selectedServiceName, services]);
+  }, [navigateRow, selectedLogsService, inspectService, editingService, showCreateModal, killServiceTarget, deleteServiceTarget, selectedServiceName, services]);
 
   return (
     <div className="flex flex-col h-full bg-[#181825] text-[#cdd6f4] select-none font-sans overflow-hidden relative">
-      {/* macOS Top Toolbar & Segmented View Bar */}
+      {/* Top Toolbar & Segmented View Bar */}
       <div className="bg-[#14141e]/90 backdrop-blur-2xl border-b border-white/[0.08] px-4 py-2.5 flex items-center justify-between shrink-0 space-x-3 overflow-x-auto scrollbar-thin">
-        {/* Left: macOS Segmented Filter Buttons */}
+        {/* Left: Filter Buttons & Views */}
         <div className="flex items-center space-x-2 shrink-0">
           <div className="mac-segmented-container">
             <button
@@ -353,13 +509,12 @@ export default function ServiceManager() {
             </button>
           </div>
 
-          {/* Up / Down Row Selection & Auto-Scroll Navigation Controls */}
+          {/* Up / Down Row Selection Navigation */}
           <div className="flex items-center space-x-1 bg-[#101018] border border-white/10 rounded-xl px-1.5 py-0.5 text-xs text-gray-400">
-            <span className="text-[10px] px-1 font-mono text-gray-500 hidden xl:inline">Row:</span>
             <button
               onClick={() => navigateRow('start')}
               disabled={filtered.length === 0}
-              className="p-1 hover:bg-white/10 rounded-lg hover:text-white transition-colors disabled:opacity-30"
+              className="p-1 hover:bg-white/10 rounded-lg hover:text-white transition-colors disabled:opacity-30 cursor-pointer"
               title="Jump to Start of List (Home)"
             >
               <ChevronsUp className="w-3.5 h-3.5" />
@@ -367,7 +522,7 @@ export default function ServiceManager() {
             <button
               onClick={() => navigateRow('up')}
               disabled={filtered.length === 0}
-              className="p-1 hover:bg-white/10 rounded-lg hover:text-white transition-colors disabled:opacity-30"
+              className="p-1 hover:bg-white/10 rounded-lg hover:text-white transition-colors disabled:opacity-30 cursor-pointer"
               title="Select Previous Row (Arrow Up)"
             >
               <ArrowUp className="w-3.5 h-3.5" />
@@ -375,7 +530,7 @@ export default function ServiceManager() {
             <button
               onClick={() => navigateRow('down')}
               disabled={filtered.length === 0}
-              className="p-1 hover:bg-white/10 rounded-lg hover:text-white transition-colors disabled:opacity-30"
+              className="p-1 hover:bg-white/10 rounded-lg hover:text-white transition-colors disabled:opacity-30 cursor-pointer"
               title="Select Next Row (Arrow Down)"
             >
               <ArrowDown className="w-3.5 h-3.5" />
@@ -383,7 +538,7 @@ export default function ServiceManager() {
             <button
               onClick={() => navigateRow('end')}
               disabled={filtered.length === 0}
-              className="p-1 hover:bg-white/10 rounded-lg hover:text-white transition-colors disabled:opacity-30"
+              className="p-1 hover:bg-white/10 rounded-lg hover:text-white transition-colors disabled:opacity-30 cursor-pointer"
               title="Jump to End of List (End)"
             >
               <ChevronsDown className="w-3.5 h-3.5" />
@@ -391,21 +546,43 @@ export default function ServiceManager() {
           </div>
         </div>
 
-        {/* Right: Search Pill & Refresh */}
+        {/* Right: Actions, Search, & Refresh */}
         <div className="flex items-center space-x-2 shrink-0">
+          {/* Create New Service Button */}
+          <button
+            onClick={() => setShowCreateModal(true)}
+            className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium shadow-md transition-all active:scale-95 cursor-pointer"
+            title="Create New Systemd Service Unit"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">New Service</span>
+          </button>
+
+          {/* Daemon Reload Button */}
+          <button
+            onClick={handleDaemonReload}
+            disabled={isReloadingDaemon || isLoading}
+            className="flex items-center space-x-1.5 px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-gray-300 hover:text-white text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
+            title="Reload Systemd Daemon Configuration (systemctl daemon-reload)"
+          >
+            <RotateCw className={`w-3.5 h-3.5 ${isReloadingDaemon ? 'animate-spin text-blue-400' : 'text-blue-400'}`} />
+            <span className="hidden md:inline">Reload Daemon</span>
+          </button>
+
+          {/* Search Pill */}
           <div className="relative">
             <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400" />
             <input
               type="text"
-              placeholder="Search service units..."
+              placeholder="Search services..."
               value={search}
               onChange={e => setSearch(e.target.value)}
-              className="bg-[#101018] border border-white/10 rounded-xl pl-8 pr-7 py-1 text-xs text-gray-200 focus:outline-none focus:border-blue-500 w-44 focus:w-60 transition-all shadow-inner"
+              className="bg-[#101018] border border-white/10 rounded-xl pl-8 pr-7 py-1 text-xs text-gray-200 focus:outline-none focus:border-blue-500 w-36 focus:w-56 transition-all shadow-inner"
             />
             {search && (
               <button
                 onClick={() => setSearch('')}
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-500 hover:text-white p-0.5"
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-500 hover:text-white p-0.5 cursor-pointer"
               >
                 <X className="w-3 h-3" />
               </button>
@@ -415,7 +592,7 @@ export default function ServiceManager() {
           <button
             onClick={loadServices}
             disabled={isLoading}
-            className="mac-btn-icon"
+            className="mac-btn-icon cursor-pointer"
             title="Refresh Services"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin text-blue-400' : ''}`} />
@@ -429,7 +606,7 @@ export default function ServiceManager() {
           actionNotice.isError ? 'bg-red-500/20 text-red-300 border border-red-500/40' : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
         }`}>
           <span className="font-mono">{actionNotice.text}</span>
-          <button onClick={() => setActionNotice(null)} className="text-gray-400 hover:text-white">
+          <button onClick={() => setActionNotice(null)} className="text-gray-400 hover:text-white cursor-pointer">
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
@@ -444,17 +621,57 @@ export default function ServiceManager() {
           <div className="absolute top-0 left-0 right-0 h-0.5 bg-gradient-to-r from-blue-500 via-indigo-400 to-blue-500 animate-top-progress z-20 pointer-events-none" />
         )}
         {viewMode === 'table' ? (
-          /* 1. TABLE VIEW */
+          /* 1. TABLE VIEW WITH SORTABLE HEADERS */
           <div className="flex-1 overflow-y-auto overflow-x-auto scrollbar-thin">
             <table className="w-full text-left text-xs font-mono border-collapse">
               <thead className="bg-[#11111a] text-gray-400 border-b border-white/[0.08] select-none sticky top-0 z-10 shadow-sm">
                 <tr>
-                  <th className="py-2.5 px-3">Service Unit</th>
+                  <th 
+                    onClick={() => handleSort('name')}
+                    className="py-2.5 px-3 cursor-pointer hover:text-white transition-colors"
+                  >
+                    <div className="flex items-center space-x-1">
+                      <span>Service Unit</span>
+                      {sortField === 'name' && (
+                        sortAsc ? <ArrowUp className="w-3 h-3 text-blue-400" /> : <ArrowDown className="w-3 h-3 text-blue-400" />
+                      )}
+                    </div>
+                  </th>
                   <th className="py-2.5 px-3">Description</th>
-                  <th className="py-2.5 px-3 w-28">Status</th>
-                  <th className="py-2.5 px-3 w-24">Substate</th>
-                  <th className="py-2.5 px-3 w-28 text-center">Autostart</th>
-                  <th className="py-2.5 px-3 text-right w-52">Actions</th>
+                  <th 
+                    onClick={() => handleSort('status')}
+                    className="py-2.5 px-3 w-28 cursor-pointer hover:text-white transition-colors"
+                  >
+                    <div className="flex items-center space-x-1">
+                      <span>Status</span>
+                      {sortField === 'status' && (
+                        sortAsc ? <ArrowUp className="w-3 h-3 text-blue-400" /> : <ArrowDown className="w-3 h-3 text-blue-400" />
+                      )}
+                    </div>
+                  </th>
+                  <th 
+                    onClick={() => handleSort('subState')}
+                    className="py-2.5 px-3 w-24 cursor-pointer hover:text-white transition-colors"
+                  >
+                    <div className="flex items-center space-x-1">
+                      <span>Substate</span>
+                      {sortField === 'subState' && (
+                        sortAsc ? <ArrowUp className="w-3 h-3 text-blue-400" /> : <ArrowDown className="w-3 h-3 text-blue-400" />
+                      )}
+                    </div>
+                  </th>
+                  <th 
+                    onClick={() => handleSort('enabled')}
+                    className="py-2.5 px-3 w-28 text-center cursor-pointer hover:text-white transition-colors"
+                  >
+                    <div className="flex items-center justify-center space-x-1">
+                      <span>Autostart</span>
+                      {sortField === 'enabled' && (
+                        sortAsc ? <ArrowUp className="w-3 h-3 text-blue-400" /> : <ArrowDown className="w-3 h-3 text-blue-400" />
+                      )}
+                    </div>
+                  </th>
+                  <th className="py-2.5 px-3 text-right w-56">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/[0.04]">
@@ -519,7 +736,7 @@ export default function ServiceManager() {
                           {service.subState}
                         </td>
                         <td className="py-2 px-3 text-center">
-                          {/* macOS Toggle Switch for Autostart */}
+                          {/* Toggle Switch for Autostart */}
                           <button
                             onClick={(e) => {
                               e.stopPropagation();
@@ -541,7 +758,7 @@ export default function ServiceManager() {
                           {/* Inspect Button */}
                           <button
                             onClick={(e) => { e.stopPropagation(); handleInspect(service); }}
-                            className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-white transition-colors"
+                            className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-white transition-colors cursor-pointer"
                             title="Inspect Service Status (Enter)"
                           >
                             <Eye className="w-3.5 h-3.5" />
@@ -550,7 +767,7 @@ export default function ServiceManager() {
                           {/* Logs Button */}
                           <button
                             onClick={(e) => { e.stopPropagation(); handleViewLogs(service.name); }}
-                            className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-blue-400 transition-colors"
+                            className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-blue-400 transition-colors cursor-pointer"
                             title="View Journalctl Live Logs"
                           >
                             <ScrollText className="w-3.5 h-3.5 text-blue-400" />
@@ -559,7 +776,7 @@ export default function ServiceManager() {
                           {/* Edit Service Unit File Button */}
                           <button
                             onClick={(e) => { e.stopPropagation(); handleEditServiceFile(service.name); }}
-                            className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-cyan-400 transition-colors"
+                            className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-cyan-400 transition-colors cursor-pointer"
                             title="Edit Service Unit File (Ctrl+E)"
                           >
                             <FileCode className="w-3.5 h-3.5 text-cyan-400" />
@@ -570,7 +787,7 @@ export default function ServiceManager() {
                             <button
                               onClick={(e) => { e.stopPropagation(); handleAction(service.name, 'stop'); }}
                               disabled={actionInProgress === `${service.name}-stop`}
-                              className="p-1 rounded-lg hover:bg-rose-500/20 text-gray-400 hover:text-rose-400 transition-colors"
+                              className="p-1 rounded-lg hover:bg-rose-500/20 text-gray-400 hover:text-rose-400 transition-colors cursor-pointer"
                               title="Stop Service (Space)"
                             >
                               <Square className="w-3.5 h-3.5" />
@@ -579,7 +796,7 @@ export default function ServiceManager() {
                             <button
                               onClick={(e) => { e.stopPropagation(); handleAction(service.name, 'start'); }}
                               disabled={actionInProgress === `${service.name}-start`}
-                              className="p-1 rounded-lg hover:bg-emerald-500/20 text-gray-400 hover:text-emerald-400 transition-colors"
+                              className="p-1 rounded-lg hover:bg-emerald-500/20 text-gray-400 hover:text-emerald-400 transition-colors cursor-pointer"
                               title="Start Service (Space)"
                             >
                               <Play className="w-3.5 h-3.5" />
@@ -590,10 +807,19 @@ export default function ServiceManager() {
                           <button
                             onClick={(e) => { e.stopPropagation(); handleAction(service.name, 'restart'); }}
                             disabled={actionInProgress === `${service.name}-restart`}
-                            className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-amber-400 transition-colors"
+                            className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-amber-400 transition-colors cursor-pointer"
                             title="Restart Service"
                           >
                             <RotateCw className={`w-3.5 h-3.5 ${actionInProgress === `${service.name}-restart` ? 'animate-spin text-amber-400' : ''}`} />
+                          </button>
+
+                          {/* Force Kill Button */}
+                          <button
+                            onClick={(e) => { e.stopPropagation(); setKillServiceTarget(service); }}
+                            className="p-1 rounded-lg hover:bg-rose-500/20 text-gray-400 hover:text-rose-400 transition-colors cursor-pointer"
+                            title="Force Terminate Service (SIGKILL)"
+                          >
+                            <Skull className="w-3.5 h-3.5" />
                           </button>
                         </td>
                       </tr>
@@ -660,7 +886,7 @@ export default function ServiceManager() {
                           e.stopPropagation();
                           handleAction(service.name, service.enabled ? 'disable' : 'enable');
                         }}
-                        className={`text-[10px] px-2 py-0.5 rounded-md font-semibold ${
+                        className={`text-[10px] px-2 py-0.5 rounded-md font-semibold cursor-pointer ${
                           service.enabled ? 'bg-blue-500/20 text-blue-300' : 'bg-white/5 text-gray-500'
                         }`}
                       >
@@ -671,28 +897,28 @@ export default function ServiceManager() {
                     <div className="flex items-center space-x-1">
                       <button
                         onClick={(e) => { e.stopPropagation(); handleViewLogs(service.name); }}
-                        className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-white"
+                        className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-white cursor-pointer"
                         title="Logs"
                       >
                         <ScrollText className="w-3.5 h-3.5 text-blue-400" />
                       </button>
                       <button
                         onClick={(e) => { e.stopPropagation(); handleEditServiceFile(service.name); }}
-                        className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-cyan-400"
+                        className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-cyan-400 cursor-pointer"
                         title="Edit Service Unit File"
                       >
                         <FileCode className="w-3.5 h-3.5 text-cyan-400" />
                       </button>
                       <button
                         onClick={(e) => { e.stopPropagation(); handleAction(service.name, service.status === 'active' ? 'stop' : 'start'); }}
-                        className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-white"
+                        className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-white cursor-pointer"
                         title={service.status === 'active' ? 'Stop' : 'Start'}
                       >
                         {service.status === 'active' ? <Square className="w-3.5 h-3.5 text-amber-400" /> : <Play className="w-3.5 h-3.5 text-emerald-400" />}
                       </button>
                       <button
                         onClick={(e) => { e.stopPropagation(); handleAction(service.name, 'restart'); }}
-                        className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-white"
+                        className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-white cursor-pointer"
                         title="Restart"
                       >
                         <RotateCw className="w-3.5 h-3.5" />
@@ -705,7 +931,7 @@ export default function ServiceManager() {
           </div>
         )}
 
-        {/* macOS Bottom Status Bar */}
+        {/* Bottom Status Bar */}
         <div className="bg-[#11111a] border-t border-white/[0.08] px-4 py-2 flex items-center justify-between text-xs text-gray-400 shrink-0 font-sans">
           <div className="flex items-center space-x-4">
             <span className="flex items-center space-x-1.5">
@@ -741,10 +967,10 @@ export default function ServiceManager() {
         </div>
       </div>
 
-      {/* macOS Live Journalctl Logs Modal with Auto-Scroll & Start/Stop */}
+      {/* Live Journalctl Logs Modal */}
       {selectedLogsService && (
         <div 
-          className="absolute inset-0 bg-black/60 backdrop-blur-md z-50 flex items-center justify-center p-2 sm:p-4 md:p-6 animate-in fade-in duration-150"
+          className="fixed inset-0 bg-black/60 backdrop-blur-md z-50 flex items-center justify-center p-2 sm:p-4 md:p-6 animate-in fade-in duration-150"
           onClick={() => setSelectedLogsService(null)}
         >
           <div 
@@ -758,7 +984,6 @@ export default function ServiceManager() {
                 <span className="font-mono text-xs font-bold text-white">
                   journalctl -u {selectedLogsService}
                 </span>
-                {/* Live Streaming Badge */}
                 {isLiveStreaming ? (
                   <span className="flex items-center space-x-1 px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[10px] font-mono font-bold animate-pulse">
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
@@ -776,7 +1001,7 @@ export default function ServiceManager() {
                 {/* Start / Stop Toggle Button */}
                 <button
                   onClick={() => setIsLiveStreaming(!isLiveStreaming)}
-                  className={`px-2.5 py-1 rounded-xl text-xs font-medium flex items-center space-x-1.5 border transition-all ${
+                  className={`px-2.5 py-1 rounded-xl text-xs font-medium flex items-center space-x-1.5 border transition-all cursor-pointer ${
                     isLiveStreaming
                       ? 'bg-amber-500/15 border-amber-500/30 text-amber-300 hover:bg-amber-500/25'
                       : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/25'
@@ -786,12 +1011,12 @@ export default function ServiceManager() {
                   {isLiveStreaming ? (
                     <>
                       <Pause className="w-3.5 h-3.5" />
-                      <span>Pause Live</span>
+                      <span>Pause</span>
                     </>
                   ) : (
                     <>
                       <Play className="w-3.5 h-3.5" />
-                      <span>Start Live</span>
+                      <span>Resume</span>
                     </>
                   )}
                 </button>
@@ -799,7 +1024,7 @@ export default function ServiceManager() {
                 {/* Auto-Scroll Toggle Button */}
                 <button
                   onClick={() => setAutoScroll(!autoScroll)}
-                  className={`px-2.5 py-1 rounded-xl text-xs font-medium flex items-center space-x-1.5 border transition-all ${
+                  className={`px-2.5 py-1 rounded-xl text-xs font-medium flex items-center space-x-1.5 border transition-all cursor-pointer ${
                     autoScroll
                       ? 'bg-blue-600/20 border-blue-500/40 text-blue-300'
                       : 'bg-white/5 border-white/10 text-gray-400 hover:text-white'
@@ -830,7 +1055,7 @@ export default function ServiceManager() {
                 <button
                   onClick={() => handleViewLogs(selectedLogsService)}
                   disabled={isLogRefreshing}
-                  className="p-1.5 hover:bg-white/10 rounded-xl text-gray-400 hover:text-white transition-colors"
+                  className="p-1.5 hover:bg-white/10 rounded-xl text-gray-400 hover:text-white transition-colors cursor-pointer"
                   title="Reload Logs Now"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${isLogRefreshing ? 'animate-spin text-blue-400' : ''}`} />
@@ -843,15 +1068,24 @@ export default function ServiceManager() {
                     setActionNotice({ text: 'Logs copied to clipboard!', isError: false });
                     setTimeout(() => setActionNotice(null), 3000);
                   }}
-                  className="p-1.5 hover:bg-white/10 rounded-xl text-gray-400 hover:text-white transition-colors"
+                  className="p-1.5 hover:bg-white/10 rounded-xl text-gray-400 hover:text-white transition-colors cursor-pointer"
                   title="Copy to Clipboard"
                 >
                   <Copy className="w-3.5 h-3.5" />
                 </button>
 
+                {/* Download Logs */}
+                <button
+                  onClick={handleDownloadLogs}
+                  className="p-1.5 hover:bg-white/10 rounded-xl text-gray-400 hover:text-white transition-colors cursor-pointer"
+                  title="Download Log File (.log)"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                </button>
+
                 <button 
                   onClick={() => setSelectedLogsService(null)} 
-                  className="p-1.5 hover:bg-white/10 rounded-xl text-gray-400 hover:text-white"
+                  className="p-1.5 hover:bg-white/10 rounded-xl text-gray-400 hover:text-white cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -870,7 +1104,7 @@ export default function ServiceManager() {
                   className="bg-transparent text-xs text-white placeholder-gray-500 focus:outline-none w-full font-mono"
                 />
                 {logFilterQuery && (
-                  <button onClick={() => setLogFilterQuery('')} className="text-gray-500 hover:text-white text-xs">
+                  <button onClick={() => setLogFilterQuery('')} className="text-gray-500 hover:text-white text-xs cursor-pointer">
                     Clear
                   </button>
                 )}
@@ -880,7 +1114,7 @@ export default function ServiceManager() {
               <div className="flex items-center space-x-1 shrink-0 text-xs">
                 <button
                   onClick={() => setLogSeverityFilter('all')}
-                  className={`px-2 py-0.5 rounded-lg text-[10px] font-bold ${
+                  className={`px-2 py-0.5 rounded-lg text-[10px] font-bold cursor-pointer ${
                     logSeverityFilter === 'all' ? 'bg-white/20 text-white' : 'text-gray-400 hover:text-white'
                   }`}
                 >
@@ -888,7 +1122,7 @@ export default function ServiceManager() {
                 </button>
                 <button
                   onClick={() => setLogSeverityFilter('error')}
-                  className={`px-2 py-0.5 rounded-lg text-[10px] font-bold ${
+                  className={`px-2 py-0.5 rounded-lg text-[10px] font-bold cursor-pointer ${
                     logSeverityFilter === 'error' ? 'bg-rose-500/25 text-rose-300 border border-rose-500/40' : 'text-gray-400 hover:text-rose-300'
                   }`}
                 >
@@ -896,7 +1130,7 @@ export default function ServiceManager() {
                 </button>
                 <button
                   onClick={() => setLogSeverityFilter('warn')}
-                  className={`px-2 py-0.5 rounded-lg text-[10px] font-bold ${
+                  className={`px-2 py-0.5 rounded-lg text-[10px] font-bold cursor-pointer ${
                     logSeverityFilter === 'warn' ? 'bg-amber-500/25 text-amber-300 border border-amber-500/40' : 'text-gray-400 hover:text-amber-300'
                   }`}
                 >
@@ -905,7 +1139,7 @@ export default function ServiceManager() {
               </div>
             </div>
 
-            {/* Logs Body with Auto-Scroll ref */}
+            {/* Logs Body */}
             <div 
               ref={logsContainerRef}
               className="flex-1 p-4 bg-[#0d0f18] font-mono text-[11px] text-gray-300 overflow-y-auto whitespace-pre-wrap select-text leading-relaxed scrollbar-thin"
@@ -943,20 +1177,20 @@ export default function ServiceManager() {
                 })}
             </div>
 
-            {/* Logs Footer with Stream Live in Terminal action */}
+            {/* Logs Footer */}
             <div className="px-4 py-2.5 bg-[#121422] border-t border-white/[0.08] flex items-center justify-between text-xs text-gray-400 shrink-0">
               <div className="flex items-center space-x-2">
                 <button
                   onClick={() => handleOpenTerminalLogs(selectedLogsService)}
-                  className="px-3 py-1 bg-white/10 hover:bg-white/20 text-white rounded-xl flex items-center space-x-1.5 transition-colors border border-white/10"
+                  className="px-3 py-1 bg-white/10 hover:bg-white/20 text-white rounded-xl flex items-center space-x-1.5 transition-colors border border-white/10 cursor-pointer"
                   title="Open live journalctl in interactive terminal tab"
                 >
                   <Terminal className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>Stream Live in Terminal (journalctl -f)</span>
+                  <span>Stream Live in Terminal</span>
                 </button>
                 <button
                   onClick={() => handleEditServiceFile(selectedLogsService)}
-                  className="px-3 py-1 bg-white/5 hover:bg-white/15 text-cyan-300 rounded-xl flex items-center space-x-1.5 transition-colors border border-cyan-500/20"
+                  className="px-3 py-1 bg-white/5 hover:bg-white/15 text-cyan-300 rounded-xl flex items-center space-x-1.5 transition-colors border border-cyan-500/20 cursor-pointer"
                   title="Edit service unit configuration"
                 >
                   <FileCode className="w-3.5 h-3.5 text-cyan-400" />
@@ -966,7 +1200,7 @@ export default function ServiceManager() {
 
               <button
                 onClick={() => setSelectedLogsService(null)}
-                className="px-4 py-1 bg-blue-600 hover:bg-blue-500 text-white rounded-xl font-medium transition-all active:scale-95"
+                className="px-4 py-1 bg-blue-600 hover:bg-blue-500 text-white rounded-xl font-medium transition-all active:scale-95 cursor-pointer"
               >
                 Done
               </button>
@@ -975,14 +1209,14 @@ export default function ServiceManager() {
         </div>
       )}
 
-      {/* macOS Detailed Service Inspector Modal */}
+      {/* Detailed Service Inspector Modal */}
       {inspectService && (
         <div 
-          className="absolute inset-0 bg-black/60 backdrop-blur-md z-50 flex items-center justify-center p-2 sm:p-4 animate-in fade-in duration-150"
+          className="fixed inset-0 bg-black/60 backdrop-blur-md z-50 flex items-center justify-center p-2 sm:p-4 animate-in fade-in duration-150"
           onClick={() => setInspectService(null)}
         >
           <div 
-            className="bg-[#1c1d2e] border border-white/20 rounded-2xl w-full max-w-lg max-h-[calc(100%-1rem)] overflow-y-auto p-5 sm:p-6 shadow-2xl space-y-4 font-sans scrollbar-thin"
+            className="bg-[#1c1d2e] border border-white/20 rounded-2xl w-full max-w-xl max-h-[calc(100%-1rem)] overflow-y-auto p-5 sm:p-6 shadow-2xl space-y-4 font-sans scrollbar-thin"
             onClick={e => e.stopPropagation()}
           >
             {/* Header */}
@@ -998,61 +1232,90 @@ export default function ServiceManager() {
               </div>
               <button
                 onClick={() => setInspectService(null)}
-                className="p-1.5 hover:bg-white/10 rounded-xl text-gray-400 hover:text-white"
+                className="p-1.5 hover:bg-white/10 rounded-xl text-gray-400 hover:text-white cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            {/* Status Output Console */}
+            {/* Status Output Console with Copy */}
             <div className="space-y-1.5">
-              <div className="text-xs font-bold text-gray-300">systemctl status output:</div>
+              <div className="flex items-center justify-between text-xs font-bold text-gray-300">
+                <span>systemctl status output:</span>
+                <button
+                  onClick={() => {
+                    navigator.clipboard.writeText(serviceStatusOutput);
+                    setActionNotice({ text: 'Status output copied to clipboard!', isError: false });
+                    setTimeout(() => setActionNotice(null), 3000);
+                  }}
+                  className="text-gray-400 hover:text-white flex items-center space-x-1 cursor-pointer"
+                  title="Copy status output"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>Copy</span>
+                </button>
+              </div>
               <div className="bg-[#101018] p-3 rounded-2xl border border-white/10 font-mono text-[11px] text-gray-200 whitespace-pre-wrap max-h-56 overflow-y-auto select-text scrollbar-thin">
                 {serviceStatusOutput}
               </div>
             </div>
 
-            {/* Quick Actions inside Inspector */}
+            {/* Actions inside Inspector */}
             <div className="flex items-center justify-between pt-3 border-t border-white/10">
               <div className="flex items-center space-x-2">
                 <button
                   onClick={() => handleViewLogs(inspectService.name)}
-                  className="px-3 py-1.5 bg-white/10 hover:bg-white/20 text-white rounded-xl text-xs flex items-center space-x-1.5 transition-colors"
+                  className="px-3 py-1.5 bg-white/10 hover:bg-white/20 text-white rounded-xl text-xs flex items-center space-x-1.5 transition-colors cursor-pointer"
                 >
                   <ScrollText className="w-3.5 h-3.5 text-blue-400" />
                   <span>Logs</span>
                 </button>
                 <button
                   onClick={() => handleEditServiceFile(inspectService.name)}
-                  className="px-3 py-1.5 bg-cyan-600/20 hover:bg-cyan-600/30 text-cyan-300 border border-cyan-500/30 rounded-xl text-xs flex items-center space-x-1.5 transition-colors"
+                  className="px-3 py-1.5 bg-cyan-600/20 hover:bg-cyan-600/30 text-cyan-300 border border-cyan-500/30 rounded-xl text-xs flex items-center space-x-1.5 transition-colors cursor-pointer"
                 >
                   <FileCode className="w-3.5 h-3.5 text-cyan-400" />
-                  <span>Edit File</span>
+                  <span>Edit</span>
+                </button>
+                <button
+                  onClick={() => handleMaskToggle(inspectService)}
+                  className="px-2.5 py-1.5 bg-white/5 hover:bg-white/15 text-gray-300 rounded-xl text-xs flex items-center space-x-1 transition-colors cursor-pointer"
+                  title={inspectService.subState === 'masked' ? 'Unmask Service' : 'Mask Service'}
+                >
+                  <Ban className="w-3.5 h-3.5" />
+                  <span>{inspectService.subState === 'masked' ? 'Unmask' : 'Mask'}</span>
                 </button>
               </div>
 
               <div className="flex items-center space-x-2">
                 <button
                   onClick={() => handleAction(inspectService.name, 'restart')}
-                  className="px-3.5 py-1.5 bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-xs font-semibold shadow-sm active:scale-95 transition-all"
+                  className="px-3.5 py-1.5 bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-xs font-semibold shadow-sm active:scale-95 transition-all cursor-pointer"
                 >
-                  Restart Unit
+                  Restart
                 </button>
                 {inspectService.status === 'active' ? (
                   <button
                     onClick={() => handleAction(inspectService.name, 'stop')}
-                    className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-semibold shadow-sm active:scale-95 transition-all"
+                    className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-semibold shadow-sm active:scale-95 transition-all cursor-pointer"
                   >
-                    Stop Service
+                    Stop
                   </button>
                 ) : (
                   <button
                     onClick={() => handleAction(inspectService.name, 'start')}
-                    className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-semibold shadow-sm active:scale-95 transition-all"
+                    className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-semibold shadow-sm active:scale-95 transition-all cursor-pointer"
                   >
-                    Start Service
+                    Start
                   </button>
                 )}
+                <button
+                  onClick={() => setKillServiceTarget(inspectService)}
+                  className="p-1.5 bg-rose-600/20 hover:bg-rose-600/40 text-rose-300 rounded-xl text-xs transition-colors cursor-pointer"
+                  title="Force Kill (SIGKILL)"
+                >
+                  <Skull className="w-4 h-4" />
+                </button>
               </div>
             </div>
           </div>
@@ -1072,13 +1335,123 @@ export default function ServiceManager() {
         />
       )}
 
-      {/* macOS Right-Click Context Menu */}
+      {/* Create New Service Unit Modal */}
+      <CreateServiceModal
+        activeConnId={activeConnId}
+        isOpen={showCreateModal}
+        onClose={() => setShowCreateModal(false)}
+        onSuccess={(name) => {
+          setActionNotice({ text: `Service '${name}' created and loaded successfully.`, isError: false });
+          setTimeout(() => setActionNotice(null), 3500);
+          loadServices();
+        }}
+      />
+
+      {/* Force Kill Confirmation Modal */}
+      {killServiceTarget && (
+        <div 
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in"
+          onClick={() => setKillServiceTarget(null)}
+        >
+          <div 
+            className="bg-[#181825] border border-rose-500/30 rounded-3xl w-full max-w-md p-6 shadow-2xl space-y-4 text-gray-200"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="flex items-center space-x-3 border-b border-white/10 pb-3">
+              <div className="p-2 rounded-xl bg-rose-500/20 text-rose-400">
+                <Skull className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-semibold text-white">Force Terminate Service</h3>
+                <p className="text-xs text-gray-400">Send Unix Kill Signal to unit</p>
+              </div>
+            </div>
+
+            <p className="text-xs text-gray-300 leading-relaxed">
+              Are you sure you want to immediately terminate all running processes associated with <code className="text-white font-mono">{killServiceTarget.name}</code>?
+            </p>
+
+            <div className="flex items-center justify-end space-x-2 pt-2 border-t border-white/10">
+              <button
+                type="button"
+                onClick={() => setKillServiceTarget(null)}
+                className="px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 text-xs font-medium transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => handleKillService(killServiceTarget, 'SIGTERM')}
+                className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-medium transition-colors cursor-pointer"
+              >
+                SIGTERM (Graceful)
+              </button>
+              <button
+                type="button"
+                onClick={() => handleKillService(killServiceTarget, 'SIGKILL')}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold shadow-md transition-all cursor-pointer"
+              >
+                SIGKILL (Immediate)
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Service Confirmation Modal */}
+      {deleteServiceTarget && (
+        <div 
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in"
+          onClick={() => setDeleteServiceTarget(null)}
+        >
+          <div 
+            className="bg-[#181825] border border-rose-500/30 rounded-3xl w-full max-w-md p-6 shadow-2xl space-y-4 text-gray-200"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="flex items-center space-x-3 border-b border-white/10 pb-3">
+              <div className="p-2 rounded-xl bg-rose-500/20 text-rose-400">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-semibold text-white">Delete Service Unit</h3>
+                <p className="text-xs text-gray-400">Remove from /etc/systemd/system</p>
+              </div>
+            </div>
+
+            <p className="text-xs text-gray-300 leading-relaxed">
+              Are you sure you want to permanently delete <code className="text-white font-mono">{deleteServiceTarget.name}</code>? This will stop the service, disable boot autostart, delete its unit file, and reload the systemd daemon.
+            </p>
+
+            <div className="flex items-center justify-end space-x-2 pt-2 border-t border-white/10">
+              <button
+                type="button"
+                onClick={() => setDeleteServiceTarget(null)}
+                disabled={isDeletingService}
+                className="px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 text-xs font-medium transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDeleteService(deleteServiceTarget)}
+                disabled={isDeletingService}
+                className="px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold shadow-md transition-all cursor-pointer flex items-center space-x-1.5"
+              >
+                {isDeletingService ? <RotateCw className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+                <span>{isDeletingService ? 'Deleting...' : 'Delete Unit'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Right-Click Context Menu */}
       {contextMenu && (
         <PortalContextMenu
           x={contextMenu.x}
           y={contextMenu.y}
           onClose={() => setContextMenu(null)}
-          className="w-60 bg-[#1e1e2e]/95 backdrop-blur-2xl border border-white/15 rounded-2xl shadow-2xl py-1.5 text-xs text-gray-200 font-sans"
+          className="w-64 bg-[#1e1e2e]/95 backdrop-blur-2xl border border-white/15 rounded-2xl shadow-2xl py-1.5 text-xs text-gray-200 font-sans"
         >
           <div className="px-3.5 py-1 text-[11px] font-bold text-gray-400 border-b border-white/10 mb-1 truncate">
             {contextMenu.service.name}
@@ -1147,6 +1520,14 @@ export default function ServiceManager() {
           <div className="my-1 border-t border-white/10" />
 
           <div
+            onClick={() => handleMaskToggle(contextMenu.service)}
+            className="px-3.5 py-1.5 hover:bg-blue-600 hover:text-white flex items-center space-x-2 cursor-pointer"
+          >
+            <Ban className="w-3.5 h-3.5 text-purple-400" />
+            <span>{contextMenu.service.subState === 'masked' ? 'Unmask Service' : 'Mask Service'}</span>
+          </div>
+
+          <div
             onClick={() => handleAction(contextMenu.service.name, contextMenu.service.enabled ? 'disable' : 'enable')}
             className="px-3.5 py-1.5 hover:bg-blue-600 hover:text-white flex items-center space-x-2 cursor-pointer"
           >
@@ -1162,6 +1543,19 @@ export default function ServiceManager() {
               </>
             )}
           </div>
+
+          <div
+            onClick={() => {
+              setKillServiceTarget(contextMenu.service);
+              setContextMenu(null);
+            }}
+            className="px-3.5 py-1.5 hover:bg-rose-600 hover:text-white flex items-center space-x-2 cursor-pointer text-rose-300"
+          >
+            <Skull className="w-3.5 h-3.5 text-rose-400" />
+            <span>Force Terminate (Kill)...</span>
+          </div>
+
+          <div className="my-1 border-t border-white/10" />
 
           <div
             onClick={() => handleOpenTerminalLogs(contextMenu.service.name)}
@@ -1180,6 +1574,17 @@ export default function ServiceManager() {
           >
             <Copy className="w-3.5 h-3.5" />
             <span>Copy Unit Name</span>
+          </div>
+
+          <div
+            onClick={() => {
+              setDeleteServiceTarget(contextMenu.service);
+              setContextMenu(null);
+            }}
+            className="px-3.5 py-1.5 hover:bg-rose-600 hover:text-white flex items-center space-x-2 cursor-pointer text-rose-400"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>Delete Service Unit...</span>
           </div>
         </PortalContextMenu>
       )}

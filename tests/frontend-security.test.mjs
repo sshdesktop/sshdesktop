@@ -11,6 +11,15 @@ const outFile = path.join(tempOutDir, 'tauri-bridge.mjs');
 const secUtilsOutFile = path.join(tempOutDir, 'security-utils.mjs');
 const dockerSvcOutFile = path.join(tempOutDir, 'docker-service.mjs');
 const certbotOutFile = path.join(tempOutDir, 'certbot-service.mjs');
+const serviceUtilsOutFile = path.join(tempOutDir, 'service-utils.mjs');
+
+await build({
+  entryPoints: [path.resolve('src/apps/services/service-utils.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'browser',
+  outfile: serviceUtilsOutFile,
+});
 
 await build({
   entryPoints: [path.resolve('src/apps/ssl/certbot-service.ts')],
@@ -105,6 +114,7 @@ const bridge = await import(pathToFileURL(outFile).href);
 const secUtils = await import(pathToFileURL(secUtilsOutFile).href);
 const dockerSvc = await import(pathToFileURL(dockerSvcOutFile).href);
 const certbotSvc = await import(pathToFileURL(certbotOutFile).href);
+const serviceUtils = await import(pathToFileURL(serviceUtilsOutFile).href);
 
 test('getStoredSession scrubs legacy bearer tokens and expired sessions from storage', () => {
   mockLocalStorage.clear();
@@ -332,4 +342,36 @@ test('terminalResize debounces identical dimension updates', async () => {
   await bridge.terminalResize('term-test-1', 30, 100);
   assert.equal(invokeCount, 2);
   await bridge.terminalClose('term-test-1');
+});
+
+test('service-utils validates unit names, escapes POSIX arguments, and builds atomic unit commands', () => {
+  assert.equal(serviceUtils.isValidServiceName('nginx'), true);
+  assert.equal(serviceUtils.isValidServiceName('my-app.service'), true);
+  assert.equal(serviceUtils.isValidServiceName('user@1000.service'), true);
+  assert.equal(serviceUtils.isValidServiceName('bad;rm -rf /'), false);
+  assert.equal(serviceUtils.isValidServiceName('../path/traversal'), false);
+  assert.equal(serviceUtils.isValidServiceName('has space.service'), false);
+
+  assert.equal(serviceUtils.normalizeServiceName('nginx'), 'nginx.service');
+  assert.equal(serviceUtils.normalizeServiceName('nginx.service'), 'nginx.service');
+
+  const createCmd = serviceUtils.buildCreateServiceCommand({
+    serviceName: 'custom-worker',
+    unitContent: '[Unit]\nDescription=Test\n',
+    enable: true,
+    start: true,
+  });
+  assert.match(createCmd, /systemctl daemon-reload/);
+  assert.match(createCmd, /systemctl enable 'custom-worker\.service'/);
+  assert.match(createCmd, /systemctl start 'custom-worker\.service'/);
+
+  const killCmd = serviceUtils.buildKillServiceCommand('custom-worker', 'SIGKILL');
+  assert.equal(killCmd, "sudo systemctl kill -s SIGKILL 'custom-worker.service'");
+
+  const maskCmd = serviceUtils.buildMaskServiceCommand('custom-worker', true);
+  assert.equal(maskCmd, "sudo systemctl mask 'custom-worker.service'");
+
+  const deleteCmd = serviceUtils.buildDeleteServiceCommand('custom-worker');
+  assert.match(deleteCmd, /systemctl stop 'custom-worker\.service'/);
+  assert.match(deleteCmd, /systemctl daemon-reload/);
 });

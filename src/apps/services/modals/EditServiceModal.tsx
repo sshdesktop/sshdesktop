@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import Editor from '@monaco-editor/react';
 import { 
   FileCode, Save, RotateCw, Check, X, ExternalLink, AlertTriangle, 
   Copy, Undo2, Play, Sparkles, Terminal, CheckCircle2, ShieldCheck,
@@ -7,20 +8,7 @@ import {
 import { sshExec, serviceAction } from '../../../lib/tauri-bridge';
 import { useWindowManager } from '../../../lib/hooks/useWindowManager';
 import { useEditorStore } from '../../../lib/store';
-
-function toBase64Utf8(str: string): string {
-  try {
-    const bytes = new TextEncoder().encode(str);
-    let binary = '';
-    const len = bytes.byteLength;
-    for (let i = 0; i < len; i++) {
-      binary += String.fromCharCode(bytes[i]);
-    }
-    return btoa(binary);
-  } catch {
-    return btoa(unescape(encodeURIComponent(str)));
-  }
-}
+import { sq, buildSaveUnitCommand } from '../service-utils';
 
 interface EditServiceModalProps {
   serviceName: string;
@@ -50,9 +38,6 @@ export default function EditServiceModal({
   const [saveSuccess, setSaveSuccess] = useState<boolean>(false);
   const [isMaximized, setIsMaximized] = useState<boolean>(false);
 
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const lineNumbersRef = useRef<HTMLDivElement>(null);
-
   const { openApp } = useWindowManager();
   const { openFileInEditor } = useEditorStore();
 
@@ -66,9 +51,9 @@ export default function EditServiceModal({
       setStatusMessage(null);
       try {
         const queryScript = `
-          PATH_VAL=$(systemctl show -p FragmentPath --value "${serviceName}" 2>/dev/null)
+          PATH_VAL=$(systemctl show -p FragmentPath --value ${sq(serviceName)} 2>/dev/null)
           if [ -z "$PATH_VAL" ] || [ ! -f "$PATH_VAL" ]; then
-            CAT_PATH=$(systemctl cat "${serviceName}" 2>/dev/null | head -n 1 | sed 's/^# //')
+            CAT_PATH=$(systemctl cat ${sq(serviceName)} 2>/dev/null | head -n 1 | sed 's/^# //')
             if [ -n "$CAT_PATH" ] && [ -f "$CAT_PATH" ]; then
               PATH_VAL="$CAT_PATH"
             fi
@@ -88,7 +73,7 @@ export default function EditServiceModal({
           if [ -f "$PATH_VAL" ]; then
             cat "$PATH_VAL"
           else
-            systemctl cat "${serviceName}" 2>/dev/null || true
+            systemctl cat ${sq(serviceName)} 2>/dev/null || true
           fi
         `;
 
@@ -123,52 +108,8 @@ export default function EditServiceModal({
     return () => { isMounted = false; };
   }, [serviceName, activeConnId]);
 
-  // Sync scroll between textarea and line numbers
-  const handleScroll = () => {
-    if (textareaRef.current && lineNumbersRef.current) {
-      lineNumbersRef.current.scrollTop = textareaRef.current.scrollTop;
-    }
-  };
-
-  // Support Tab key indentation in textarea
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Tab') {
-      e.preventDefault();
-      const ta = e.currentTarget;
-      const start = ta.selectionStart;
-      const end = ta.selectionEnd;
-      const val = ta.value;
-
-      const updated = val.substring(0, start) + '    ' + val.substring(end);
-      setCode(updated);
-
-      requestAnimationFrame(() => {
-        if (textareaRef.current) {
-          textareaRef.current.selectionStart = textareaRef.current.selectionEnd = start + 4;
-        }
-      });
-    } else if (e.key === 's' && (e.ctrlKey || e.metaKey)) {
-      e.preventDefault();
-      handleSave();
-    }
-  };
-
   const handleInsertSnippet = (snippet: string) => {
-    if (!textareaRef.current) {
-      setCode(prev => prev + '\n' + snippet);
-      return;
-    }
-    const ta = textareaRef.current;
-    const start = ta.selectionStart;
-    const end = ta.selectionEnd;
-    const val = ta.value;
-
-    const updated = val.substring(0, start) + snippet + val.substring(end);
-    setCode(updated);
-    requestAnimationFrame(() => {
-      ta.focus();
-      ta.selectionStart = ta.selectionEnd = start + snippet.length;
-    });
+    setCode(prev => prev ? `${prev}\n${snippet}` : snippet);
   };
 
   const handleSave = async () => {
@@ -179,11 +120,7 @@ export default function EditServiceModal({
     setPermissionAlert(null);
 
     try {
-      // Encode UTF-8 content to base64 safely
-      const b64 = toBase64Utf8(code);
-      // Start command with "sudo " so backend routes directly to run_cmd_priv (handles root, sudo -n, and sudo -S)
-      const saveCmd = `sudo sh -c 'printf "%s" "${b64}" | base64 -d > "${filePath}" && systemctl daemon-reload'`;
-      
+      const saveCmd = buildSaveUnitCommand(filePath, code);
       const res = await sshExec(activeConnId, saveCmd);
       if (res.exit_code !== 0) {
         const rawErr = res.stdout || res.stderr || `Command exited with code ${res.exit_code}`;
@@ -259,7 +196,7 @@ export default function EditServiceModal({
 
   return (
     <div 
-      className="absolute inset-0 bg-black/75 backdrop-blur-md z-50 flex items-center justify-center p-2 sm:p-3 md:p-4 font-sans select-none overflow-hidden animate-in fade-in duration-150"
+      className="fixed inset-0 bg-black/75 backdrop-blur-md z-50 flex items-center justify-center p-2 sm:p-3 md:p-4 font-sans select-none overflow-hidden animate-in fade-in duration-150"
       onClick={onClose}
     >
       <div 
@@ -270,7 +207,7 @@ export default function EditServiceModal({
         }`}
         onClick={e => e.stopPropagation()}
       >
-        {/* macOS Title Bar */}
+        {/* Title Bar */}
         <div className="bg-[#121420] border-b border-white/[0.08] px-4 py-2.5 flex items-center justify-between shrink-0">
           <div className="flex items-center space-x-3">
             <div className="w-8 h-8 rounded-xl bg-blue-500/20 border border-blue-500/40 flex items-center justify-center text-blue-400">
@@ -296,7 +233,7 @@ export default function EditServiceModal({
             {/* Maximize / Restore Toggle */}
             <button
               onClick={() => setIsMaximized(!isMaximized)}
-              className="p-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-gray-300 hover:text-white flex items-center transition-colors"
+              className="p-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-gray-300 hover:text-white flex items-center transition-colors cursor-pointer"
               title={isMaximized ? "Restore Modal Size" : "Maximize Modal Size"}
             >
               {isMaximized ? (
@@ -306,11 +243,11 @@ export default function EditServiceModal({
               )}
             </button>
 
-            {/* Open in SSH Desktop Code Editor */}
+            {/* Open in Code Editor */}
             <button
               onClick={handleOpenInCodeEditor}
               disabled={!filePath || isLoading}
-              className="px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-gray-300 hover:text-white flex items-center space-x-1.5 transition-colors"
+              className="px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-gray-300 hover:text-white flex items-center space-x-1.5 transition-colors cursor-pointer"
               title="Open in Code Editor Application"
             >
               <ExternalLink className="w-3.5 h-3.5 text-blue-400" />
@@ -320,7 +257,7 @@ export default function EditServiceModal({
             {/* Close Button */}
             <button 
               onClick={onClose} 
-              className="p-1.5 hover:bg-white/10 rounded-xl text-gray-400 hover:text-white transition-colors"
+              className="p-1.5 hover:bg-white/10 rounded-xl text-gray-400 hover:text-white transition-colors cursor-pointer"
               title="Close (Esc)"
             >
               <X className="w-4 h-4" />
@@ -329,7 +266,7 @@ export default function EditServiceModal({
         </div>
 
         {/* Quick Snippets & Utility Bar */}
-        <div className="bg-[#141624] border-b border-white/[0.06] px-4 py-2 flex items-center justify-between text-xs overflow-x-auto shrink-0 gap-2">
+        <div className="bg-[#141624] border-b border-white/[0.06] px-4 py-2 flex items-center justify-between text-xs overflow-x-auto shrink-0 gap-2 scrollbar-thin">
           <div className="flex items-center space-x-1.5 shrink-0">
             <span className="text-[11px] text-gray-400 font-medium flex items-center space-x-1 mr-1">
               <Sparkles className="w-3 h-3 text-amber-400" />
@@ -337,28 +274,28 @@ export default function EditServiceModal({
             </span>
             <button
               onClick={() => handleInsertSnippet('Restart=always\nRestartSec=5s')}
-              className="px-2 py-0.5 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] font-mono text-gray-300 hover:text-white border border-white/5 transition-colors"
+              className="px-2 py-0.5 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] font-mono text-gray-300 hover:text-white border border-white/5 transition-colors cursor-pointer"
               title="Add automatic service recovery"
             >
               + Restart=always
             </button>
             <button
               onClick={() => handleInsertSnippet('LimitNOFILE=65535')}
-              className="px-2 py-0.5 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] font-mono text-gray-300 hover:text-white border border-white/5 transition-colors"
+              className="px-2 py-0.5 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] font-mono text-gray-300 hover:text-white border border-white/5 transition-colors cursor-pointer"
               title="Set high open file descriptors limit"
             >
               + LimitNOFILE=65535
             </button>
             <button
               onClick={() => handleInsertSnippet('Environment="NODE_ENV=production"')}
-              className="px-2 py-0.5 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] font-mono text-gray-300 hover:text-white border border-white/5 transition-colors"
+              className="px-2 py-0.5 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] font-mono text-gray-300 hover:text-white border border-white/5 transition-colors cursor-pointer"
               title="Set environment variable"
             >
               + Environment=
             </button>
             <button
               onClick={() => handleInsertSnippet('StandardOutput=journal\nStandardError=journal')}
-              className="px-2 py-0.5 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] font-mono text-gray-300 hover:text-white border border-white/5 transition-colors"
+              className="px-2 py-0.5 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] font-mono text-gray-300 hover:text-white border border-white/5 transition-colors cursor-pointer"
               title="Redirect stdout/stderr to journalctl"
             >
               + Journal Logging
@@ -368,7 +305,7 @@ export default function EditServiceModal({
           <div className="flex items-center space-x-2 shrink-0">
             <button
               onClick={() => setWordWrap(!wordWrap)}
-              className={`px-2 py-0.5 rounded-lg text-[11px] flex items-center space-x-1 border transition-colors ${
+              className={`px-2 py-0.5 rounded-lg text-[11px] flex items-center space-x-1 border transition-colors cursor-pointer ${
                 wordWrap 
                   ? 'bg-blue-600/20 border-blue-500/40 text-blue-300' 
                   : 'bg-white/5 border-white/10 text-gray-400 hover:text-white'
@@ -382,7 +319,7 @@ export default function EditServiceModal({
             {isDirty && (
               <button
                 onClick={() => setCode(originalCode)}
-                className="px-2 py-0.5 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] text-gray-400 hover:text-amber-300 flex items-center space-x-1 border border-white/10 transition-colors"
+                className="px-2 py-0.5 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] text-gray-400 hover:text-amber-300 flex items-center space-x-1 border border-white/10 transition-colors cursor-pointer"
                 title="Discard unwritten changes"
               >
                 <Undo2 className="w-3 h-3" />
@@ -407,45 +344,37 @@ export default function EditServiceModal({
               )}
               <span>{statusMessage.text}</span>
             </div>
-            <button onClick={() => setStatusMessage(null)} className="text-gray-400 hover:text-white">
+            <button onClick={() => setStatusMessage(null)} className="text-gray-400 hover:text-white cursor-pointer">
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
         )}
 
-        {/* Code Editor Body with Line Numbers */}
-        <div className="flex-1 min-h-0 min-w-0 bg-[#0d0f18] flex relative overflow-hidden font-mono text-xs select-text">
+        {/* Monaco Code Editor */}
+        <div className="flex-1 min-h-0 min-w-0 bg-[#0d0f18] relative overflow-hidden font-mono text-xs select-text">
           {isLoading ? (
             <div className="w-full h-full flex flex-col items-center justify-center space-y-3 text-gray-400">
               <RotateCw className="w-6 h-6 animate-spin text-blue-400" />
               <span className="font-sans text-xs">Loading unit file from {filePath || 'server'}...</span>
             </div>
           ) : (
-            <>
-              {/* Line Numbers Gutter */}
-              <div 
-                ref={lineNumbersRef}
-                className="w-12 bg-[#10121d] text-gray-600 select-none py-3 text-right pr-3 font-mono text-[11px] border-r border-white/[0.06] overflow-hidden shrink-0"
-              >
-                {lines.map((_, i) => (
-                  <div key={i} className="h-5 leading-5">{i + 1}</div>
-                ))}
-              </div>
-
-              {/* Editable Text Area */}
-              <textarea
-                ref={textareaRef}
-                value={code}
-                onChange={e => setCode(e.target.value)}
-                onScroll={handleScroll}
-                onKeyDown={handleKeyDown}
-                spellCheck={false}
-                className={`flex-1 min-h-0 min-w-0 bg-transparent p-3 text-[#cdd6f4] font-mono text-[11px] leading-5 resize-none focus:outline-none overflow-y-auto scrollbar-thin ${
-                  wordWrap ? 'whitespace-pre-wrap' : 'whitespace-pre overflow-x-auto'
-                }`}
-                placeholder="[Unit]&#10;Description=My Custom Service&#10;&#10;[Service]&#10;ExecStart=/usr/bin/my-app&#10;Restart=always&#10;&#10;[Install]&#10;WantedBy=multi-user.target"
-              />
-            </>
+            <Editor
+              height="100%"
+              language="ini"
+              theme="vs-dark"
+              value={code}
+              onChange={(val) => setCode(val || '')}
+              options={{
+                fontSize: 12,
+                fontFamily: "'JetBrains Mono', 'Fira Code', 'Menlo', 'Monaco', monospace",
+                minimap: { enabled: isMaximized },
+                scrollBeyondLastLine: false,
+                wordWrap: wordWrap ? 'on' : 'off',
+                automaticLayout: true,
+                lineNumbers: 'on',
+                padding: { top: 10, bottom: 10 },
+              }}
+            />
           )}
         </div>
 
@@ -470,7 +399,7 @@ export default function EditServiceModal({
           <div className="flex items-center space-x-2">
             <button
               onClick={onClose}
-              className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white font-medium transition-colors"
+              className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white font-medium transition-colors cursor-pointer"
             >
               Cancel
             </button>
@@ -478,7 +407,7 @@ export default function EditServiceModal({
             <button
               onClick={handleSave}
               disabled={isSaving || isLoading || !filePath}
-              className={`px-4 py-1.5 rounded-xl font-medium flex items-center space-x-1.5 shadow-lg transition-all active:scale-95 ${
+              className={`px-4 py-1.5 rounded-xl font-medium flex items-center space-x-1.5 shadow-lg transition-all active:scale-95 cursor-pointer ${
                 saveSuccess
                   ? 'bg-emerald-600 text-white'
                   : isDirty
