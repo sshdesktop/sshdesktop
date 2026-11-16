@@ -128,6 +128,7 @@ interface TabInstance {
   term: XTerm;
   fitAddon: FitAddon;
   disposed: boolean;
+  cleanup?: () => void;
 }
 
 interface GitFileStatus {
@@ -235,7 +236,7 @@ export default function CodeEditor() {
   const editorRef = useRef<any>(null);
   const monacoRef = useRef<any>(null);
   const handleSaveRef = useRef<() => Promise<void>>(() => Promise.resolve());
-  const handleSaveAllRef = useRef<() => Promise<void>>(() => Promise.resolve());
+  const handleSaveAllRef = useRef<() => Promise<boolean>>(() => Promise.resolve(true));
 
   // VS Code Language Mode Selector State
   const [isLanguagePickerOpen, setIsLanguagePickerOpen] = useState<boolean>(false);
@@ -358,8 +359,14 @@ export default function CodeEditor() {
   const [gitSection, setGitSection] = useState<'status' | 'history'>('status');
   const [gitDiffModal, setGitDiffModal] = useState<GitDiffState>({ visible: false, filePath: '', diff: '' });
 
-  // Image zoom preview state
+  // Image zoom preview state & drag flicker counter
   const [mediaZoom, setMediaZoom] = useState<number>(1);
+  const dragCounterRef = useRef(0);
+
+  // Reset image zoom whenever switching active file
+  useEffect(() => {
+    setMediaZoom(1);
+  }, [activeFileId]);
 
   // Recent Files
   const [recentFiles, setRecentFiles] = useState<string[]>(() => {
@@ -660,6 +667,7 @@ export default function CodeEditor() {
     return () => {
       tabInstances.current.forEach((inst, id) => {
         inst.disposed = true;
+        try { inst.cleanup?.(); } catch {}
         try { inst.term.dispose(); } catch {}
         terminalClose(id).catch(() => {});
       });
@@ -707,9 +715,6 @@ export default function CodeEditor() {
       try { fitAddon.fit(); } catch {}
     }, 60);
 
-    const instance: TabInstance = { term, fitAddon, disposed: false };
-    tabInstances.current.set(tabId, instance);
-
     // Terminal contextmenu listener on the mounted DOM element
     const onContextMenuHandler = (e: MouseEvent) => {
       e.preventDefault();
@@ -723,6 +728,134 @@ export default function CodeEditor() {
       });
     };
     el.addEventListener('contextmenu', onContextMenuHandler);
+
+    // Auto-fit terminal on drawer or window resize
+    const ro = new ResizeObserver(() => {
+      requestAnimationFrame(() => {
+        if (!instance.disposed && el.clientWidth > 0 && el.clientHeight > 0) {
+          try { fitAddon.fit(); } catch {}
+        }
+      });
+    });
+    ro.observe(el);
+
+    const instance: TabInstance = {
+      term,
+      fitAddon,
+      disposed: false,
+      cleanup: () => {
+        el.removeEventListener('contextmenu', onContextMenuHandler);
+        ro.disconnect();
+      }
+    };
+    tabInstances.current.set(tabId, instance);
+
+    // Keyboard Key Event Handler: Smart Copy/Paste, Curses-safe Arrow keys, Home, End, Delete
+    term.attachCustomKeyEventHandler((e: KeyboardEvent) => {
+      const isCmdOrCtrl = e.ctrlKey || e.metaKey;
+
+      // Smart Copy: Ctrl+C / Cmd+C copies selection when text is highlighted;
+      // If nothing is selected, let SIGINT (\x03) pass natively to remote process
+      if (isCmdOrCtrl && !e.shiftKey && (e.key === 'c' || e.key === 'C')) {
+        const sel = term.getSelection();
+        if (sel && sel.length > 0) {
+          if (e.type === 'keydown') {
+            navigator.clipboard.writeText(sel).then(() => {
+              setCopiedNotice(true);
+              setTimeout(() => setCopiedNotice(false), 2000);
+            }).catch(() => {});
+          }
+          return false;
+        }
+        return true;
+      }
+
+      // Direct Paste: Ctrl+V / Cmd+V / Ctrl+Shift+V writes clipboard text directly to terminal PTY
+      if (isCmdOrCtrl && (e.key === 'v' || e.key === 'V')) {
+        if (e.type === 'keydown') {
+          navigator.clipboard.readText().then(text => {
+            if (text) {
+              const bytes = Array.from(new TextEncoder().encode(text));
+              terminalWrite(tabId, bytes).catch(() => {});
+            }
+          }).catch(() => {});
+        }
+        return false;
+      }
+
+      // Select All: Ctrl+A / Cmd+A
+      if (isCmdOrCtrl && (e.key === 'a' || e.key === 'A')) {
+        if (e.type === 'keydown') {
+          term.selectAll();
+        }
+        return false;
+      }
+
+      // Home Key
+      if (e.key === 'Home' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad7')) {
+        if (e.type === 'keydown') {
+          const seq = e.ctrlKey ? '\x1b[1;5H' : e.shiftKey ? '\x1b[1;2H' : '\x1b[1~';
+          terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
+        }
+        return false;
+      }
+
+      // End Key
+      if (e.key === 'End' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad1')) {
+        if (e.type === 'keydown') {
+          const seq = e.ctrlKey ? '\x1b[1;5F' : e.shiftKey ? '\x1b[1;2F' : '\x1b[4~';
+          terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
+        }
+        return false;
+      }
+
+      // Modified Arrow keys (Alt for word hop, Ctrl for readline skip)
+      // Unmodified arrow keys pass through natively so curses applications (vim, nano, htop, less)
+      // receive DECCKM application cursor keys (\x1bOA..\x1bOD) without corruption!
+      if (e.altKey || e.ctrlKey || e.shiftKey) {
+        if (e.key === 'ArrowLeft' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad4')) {
+          if (e.type === 'keydown') {
+            const seq = e.altKey ? '\x1bb' : e.ctrlKey ? '\x1b[1;5D' : '\x1b[1;2D';
+            terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
+          }
+          return false;
+        }
+
+        if (e.key === 'ArrowRight' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad6')) {
+          if (e.type === 'keydown') {
+            const seq = e.altKey ? '\x1bf' : e.ctrlKey ? '\x1b[1;5C' : '\x1b[1;2C';
+            terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
+          }
+          return false;
+        }
+
+        if (e.key === 'ArrowUp' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad8')) {
+          if (e.type === 'keydown') {
+            const seq = e.ctrlKey ? '\x1b[1;5A' : '\x1b[1;2A';
+            terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
+          }
+          return false;
+        }
+
+        if (e.key === 'ArrowDown' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad2')) {
+          if (e.type === 'keydown') {
+            const seq = e.ctrlKey ? '\x1b[1;5B' : '\x1b[1;2B';
+            terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
+          }
+          return false;
+        }
+      }
+
+      // Delete Key
+      if (e.key === 'Delete' || (!e.getModifierState?.('NumLock') && e.code === 'NumpadDecimal')) {
+        if (e.type === 'keydown') {
+          terminalWrite(tabId, Array.from(new TextEncoder().encode('\x1b[3~'))).catch(() => {});
+        }
+        return false;
+      }
+
+      return true;
+    });
 
     term.onData(data => {
       const encoder = new TextEncoder();
@@ -739,9 +872,17 @@ export default function CodeEditor() {
       if (folder && folder !== '/') {
         const cdPayload = `cd '${folder.replace(/'/g, "'\\''")}' && clear\r\n`;
         const encoder = new TextEncoder();
-        setTimeout(() => {
-          terminalWrite(tabId, Array.from(encoder.encode(cdPayload))).catch(() => {});
-        }, 300);
+        const bytes = Array.from(encoder.encode(cdPayload));
+        setTimeout(async () => {
+          for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+              await terminalWrite(tabId, bytes);
+              break;
+            } catch {
+              await new Promise(r => setTimeout(r, 200));
+            }
+          }
+        }, 150);
       }
     } catch (err: any) {
       term.writeln(`\r\n\x1b[31m[Failed to connect bash PTY: ${err?.message || err}]\x1b[0m\r\n`);
@@ -855,6 +996,7 @@ export default function CodeEditor() {
     const inst = tabInstances.current.get(id);
     if (inst) {
       inst.disposed = true;
+      try { inst.cleanup?.(); } catch {}
       try { inst.term.dispose(); } catch {}
       tabInstances.current.delete(id);
     }
@@ -862,7 +1004,9 @@ export default function CodeEditor() {
     const remaining = terminals.filter(t => t.id !== id);
     setTerminals(remaining);
     if (activeTermId === id) {
-      setActiveTermId(remaining[remaining.length - 1].id);
+      const closingIdx = terminals.findIndex(t => t.id === id);
+      const nextIdx = closingIdx < remaining.length ? closingIdx : remaining.length - 1;
+      setActiveTermId(remaining[nextIdx].id);
     }
   }, [terminals, activeTermId]);
 
@@ -1129,9 +1273,9 @@ export default function CodeEditor() {
     handleSaveRef.current = handleSave;
   }, [handleSave]);
 
-  const handleSaveAll = useCallback(async () => {
+  const handleSaveAll = useCallback(async (): Promise<boolean> => {
     const modified = files.filter(f => f.isModified && !f.isMedia);
-    if (modified.length === 0) return;
+    if (modified.length === 0) return true;
     setLoading(true);
     setLoadingAction('Saving all modified files...');
     setError(null);
@@ -1170,6 +1314,7 @@ export default function CodeEditor() {
 
     setLoading(false);
     setLoadingAction(null);
+    return successfullySavedIds.size === modified.length;
   }, [activeConnId, files, saveFileWithElevatedFallback]);
 
   useEffect(() => {
@@ -1190,10 +1335,16 @@ export default function CodeEditor() {
   };
 
   const performCloseTab = (id: string) => {
+    const idx = files.findIndex(f => f.id === id);
     const remaining = files.filter(f => f.id !== id);
     setFiles(remaining);
     if (activeFileId === id) {
-      setActiveFileId(remaining.length > 0 ? remaining[remaining.length - 1].id : '');
+      if (remaining.length === 0) {
+        setActiveFileId('');
+      } else {
+        const nextIdx = idx < remaining.length ? idx : remaining.length - 1;
+        setActiveFileId(remaining[nextIdx].id);
+      }
     }
     if (splitActiveFileId === id) {
       setSplitActiveFileId(remaining.length > 0 ? remaining[0].id : '');
@@ -1204,16 +1355,7 @@ export default function CodeEditor() {
   const handleConfirmSaveAndClose = async () => {
     if (!closeConfirmTab) return;
     try {
-      try {
-        await sftpWriteTextFile(activeConnId, closeConfirmTab.remotePath, closeConfirmTab.content);
-      } catch (writeErr: any) {
-        const b64 = btoa(unescape(encodeURIComponent(closeConfirmTab.content)));
-        const privCmd = `sudo sh -c 'printf "%s" "${b64}" | base64 -d > "${closeConfirmTab.remotePath}"'`;
-        const res = await sshExec(activeConnId, privCmd);
-        if (res.exit_code !== 0) {
-          throw new Error(res.stdout || res.stderr || writeErr?.message || 'Permission denied');
-        }
-      }
+      await saveFileWithElevatedFallback(activeConnId, closeConfirmTab.remotePath, closeConfirmTab.content);
       performCloseTab(closeConfirmTab.id);
     } catch (err: any) {
       const errMsg = String(err?.message || err);
@@ -2095,12 +2237,24 @@ export default function CodeEditor() {
       const nextItem = visibleItems[nextIdx];
       setSelectedTreePath(nextItem.path);
       setSelectedTreePaths(new Set([nextItem.path]));
+      setTimeout(() => {
+        try {
+          const el = treeContainerRef.current?.querySelector(`[data-tree-path="${CSS.escape(nextItem.path)}"]`);
+          el?.scrollIntoView({ block: 'nearest' });
+        } catch {}
+      }, 10);
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       const prevIdx = currentIndex > 0 ? currentIndex - 1 : visibleItems.length - 1;
       const prevItem = visibleItems[prevIdx];
       setSelectedTreePath(prevItem.path);
       setSelectedTreePaths(new Set([prevItem.path]));
+      setTimeout(() => {
+        try {
+          const el = treeContainerRef.current?.querySelector(`[data-tree-path="${CSS.escape(prevItem.path)}"]`);
+          el?.scrollIntoView({ block: 'nearest' });
+        } catch {}
+      }, 10);
     } else if (e.key === 'Enter') {
       e.preventDefault();
       const current = visibleItems[currentIndex];
@@ -2166,6 +2320,7 @@ export default function CodeEditor() {
       return (
         <div key={item.path}>
           <div
+            data-tree-path={item.path}
             onClick={(e) => handleItemClick(item, e)}
             onContextMenu={(e) => handleTreeContextMenu(e, item)}
             style={{ paddingLeft: `${depth * 14 + 10}px` }}
@@ -2222,6 +2377,9 @@ export default function CodeEditor() {
     { title: 'File: Save All Modified Files', shortcut: 'Ctrl+Shift+S', action: () => handleSaveAll() },
     { title: 'File: New Untitled Document', shortcut: 'Ctrl+N', action: () => newUntitledFile() },
     { title: 'File: Close Active Editor', shortcut: 'Ctrl+W', action: () => activeFile?.id && requestCloseTab(activeFile.id) },
+    { title: 'Edit: Find in Document', shortcut: '⌘F / Ctrl+F', action: () => editorRef.current?.trigger('keyboard', 'actions.find', null) },
+    { title: 'Edit: Replace in Document', shortcut: '⌘H / Ctrl+H', action: () => editorRef.current?.trigger('keyboard', 'editor.action.startFindReplaceAction', null) },
+    { title: 'Edit: Go to Line...', shortcut: 'Ctrl+G', action: () => editorRef.current?.trigger('keyboard', 'editor.action.gotoLine', null) },
     { title: 'View: Toggle Word Wrap', shortcut: 'Alt+Z', action: () => setWordWrap(w => w === 'on' ? 'off' : 'on') },
     { title: 'View: Zoom In Font Size', shortcut: 'Ctrl++', action: () => setFontSize(s => Math.min(32, s + 1)) },
     { title: 'View: Zoom Out Font Size', shortcut: 'Ctrl+-', action: () => setFontSize(s => Math.max(9, s - 1)) },
@@ -2874,10 +3032,18 @@ export default function CodeEditor() {
         {/* Main Editor Canvas / Welcome Screen / Media Previewer */}
         <div
           className="flex-1 overflow-hidden relative flex"
-          onDragOver={(e) => { e.preventDefault(); setIsDragOver(true); }}
-          onDragLeave={() => setIsDragOver(false)}
+          onDragEnter={(e) => { e.preventDefault(); dragCounterRef.current++; setIsDragOver(true); }}
+          onDragOver={(e) => { e.preventDefault(); }}
+          onDragLeave={() => {
+            dragCounterRef.current--;
+            if (dragCounterRef.current <= 0) {
+              dragCounterRef.current = 0;
+              setIsDragOver(false);
+            }
+          }}
           onDrop={async (e) => {
             e.preventDefault();
+            dragCounterRef.current = 0;
             setIsDragOver(false);
             const rawText = e.dataTransfer.getData('text/plain') || e.dataTransfer.getData('application/sshdesktop-file') || e.dataTransfer.getData('application/clouddesk-file');
             if (rawText && rawText.startsWith('/')) {
@@ -3263,7 +3429,18 @@ export default function CodeEditor() {
             )}
           </div>
 
-          <div className="flex items-center space-x-4">
+          <div className="flex items-center space-x-3.5">
+            {activeFile?.fileSize !== undefined && activeFile.fileSize > 0 && (
+              <span title="File Size">
+                {activeFile.fileSize < 1024
+                  ? `${activeFile.fileSize} B`
+                  : activeFile.fileSize < 1024 * 1024
+                  ? `${(activeFile.fileSize / 1024).toFixed(1)} KB`
+                  : `${(activeFile.fileSize / (1024 * 1024)).toFixed(1)} MB`}
+              </span>
+            )}
+            <span title="Character Encoding">UTF-8</span>
+            <span title="End of Line Sequence">LF</span>
             <span>Ln {cursorPos.line}, Col {cursorPos.col}</span>
             <span>Spaces: {tabSize}</span>
             <span>Font: {fontSize}px</span>
@@ -3436,44 +3613,108 @@ export default function CodeEditor() {
           onClose={() => setTabContextMenu(prev => ({ ...prev, visible: false }))}
           className="w-48 bg-[#181825] border border-white/10 rounded-lg shadow-2xl py-1 text-xs font-sans text-gray-200 backdrop-blur-xl"
         >
-          <button
-            onClick={() => {
-              requestCloseTab(tabContextMenu.tabId);
-              setTabContextMenu(prev => ({ ...prev, visible: false }));
-            }}
-            className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-blue-600 hover:text-white text-left"
-          >
-            <span>Close Tab</span>
-            <kbd className="text-[10px] text-gray-400">Ctrl+W</kbd>
-          </button>
-          <button
-            onClick={() => {
-              handleCloseOtherTabs(tabContextMenu.tabId);
-              setTabContextMenu(prev => ({ ...prev, visible: false }));
-            }}
-            className="w-full px-3 py-1.5 hover:bg-blue-600 hover:text-white text-left"
-          >
-            Close Other Tabs
-          </button>
-          <button
-            onClick={() => {
-              handleCloseTabsToRight(tabContextMenu.tabId);
-              setTabContextMenu(prev => ({ ...prev, visible: false }));
-            }}
-            className="w-full px-3 py-1.5 hover:bg-blue-600 hover:text-white text-left"
-          >
-            Close Tabs to the Right
-          </button>
-          <div className="h-px bg-white/10 my-1" />
-          <button
-            onClick={() => {
-              handleCloseAllTabs();
-              setTabContextMenu(prev => ({ ...prev, visible: false }));
-            }}
-            className="w-full px-3 py-1.5 hover:bg-rose-600 hover:text-white text-rose-400 text-left"
-          >
-            Close All Tabs
-          </button>
+          {(() => {
+            const targetTab = files.find(f => f.id === tabContextMenu.tabId);
+            return (
+              <>
+                {targetTab && !targetTab.isMedia && (
+                  <button
+                    onClick={() => {
+                      if (activeFileId === targetTab.id) {
+                        handleSave();
+                      } else {
+                        setActiveFileId(targetTab.id);
+                        setTimeout(() => handleSave(), 50);
+                      }
+                      setTabContextMenu(prev => ({ ...prev, visible: false }));
+                    }}
+                    className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-blue-600 hover:text-white text-left"
+                  >
+                    <span>Save</span>
+                    <kbd className="text-[10px] text-gray-400">Ctrl+S</kbd>
+                  </button>
+                )}
+                {targetTab && (
+                  <>
+                    <button
+                      onClick={() => {
+                        navigator.clipboard.writeText(targetTab.remotePath);
+                        showEditorToast('Copied full path to clipboard');
+                        setTabContextMenu(prev => ({ ...prev, visible: false }));
+                      }}
+                      className="w-full px-3 py-1.5 hover:bg-blue-600 hover:text-white text-left"
+                    >
+                      Copy Path
+                    </button>
+                    <button
+                      onClick={() => {
+                        const rel = targetTab.remotePath.startsWith(projectRoot)
+                          ? targetTab.remotePath.slice(projectRoot.length).replace(/^\/+/, '')
+                          : targetTab.name;
+                        navigator.clipboard.writeText(rel);
+                        showEditorToast('Copied relative path to clipboard');
+                        setTabContextMenu(prev => ({ ...prev, visible: false }));
+                      }}
+                      className="w-full px-3 py-1.5 hover:bg-blue-600 hover:text-white text-left"
+                    >
+                      Copy Relative Path
+                    </button>
+                    <button
+                      onClick={() => {
+                        setSelectedTreePath(targetTab.remotePath);
+                        setSelectedTreePaths(new Set([targetTab.remotePath]));
+                        setActiveSidebarTab('explorer');
+                        setSidebarOpen(true);
+                        setTabContextMenu(prev => ({ ...prev, visible: false }));
+                      }}
+                      className="w-full px-3 py-1.5 hover:bg-blue-600 hover:text-white text-left"
+                    >
+                      Reveal in Explorer
+                    </button>
+                    <div className="h-px bg-white/10 my-1" />
+                  </>
+                )}
+                <button
+                  onClick={() => {
+                    requestCloseTab(tabContextMenu.tabId);
+                    setTabContextMenu(prev => ({ ...prev, visible: false }));
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-blue-600 hover:text-white text-left"
+                >
+                  <span>Close Tab</span>
+                  <kbd className="text-[10px] text-gray-400">Ctrl+W</kbd>
+                </button>
+                <button
+                  onClick={() => {
+                    handleCloseOtherTabs(tabContextMenu.tabId);
+                    setTabContextMenu(prev => ({ ...prev, visible: false }));
+                  }}
+                  className="w-full px-3 py-1.5 hover:bg-blue-600 hover:text-white text-left"
+                >
+                  Close Other Tabs
+                </button>
+                <button
+                  onClick={() => {
+                    handleCloseTabsToRight(tabContextMenu.tabId);
+                    setTabContextMenu(prev => ({ ...prev, visible: false }));
+                  }}
+                  className="w-full px-3 py-1.5 hover:bg-blue-600 hover:text-white text-left"
+                >
+                  Close Tabs to the Right
+                </button>
+                <div className="h-px bg-white/10 my-1" />
+                <button
+                  onClick={() => {
+                    handleCloseAllTabs();
+                    setTabContextMenu(prev => ({ ...prev, visible: false }));
+                  }}
+                  className="w-full px-3 py-1.5 hover:bg-rose-600 hover:text-white text-rose-400 text-left"
+                >
+                  Close All Tabs
+                </button>
+              </>
+            );
+          })()}
         </PortalContextMenu>
       )}
 
@@ -3535,13 +3776,15 @@ export default function CodeEditor() {
             <div className="flex flex-col sm:flex-row gap-2 justify-center">
               <button
                 onClick={async () => {
-                  await handleSaveAll();
-                  const editorWin = windows.find(w => w.appId === 'editor');
-                  if (editorWin) {
-                    unregisterCloseInterceptor(editorWin.id);
-                    closeWindow(editorWin.id);
+                  const allSaved = await handleSaveAll();
+                  if (allSaved) {
+                    const editorWin = windows.find(w => w.appId === 'editor');
+                    if (editorWin) {
+                      unregisterCloseInterceptor(editorWin.id);
+                      closeWindow(editorWin.id);
+                    }
+                    setShowAppCloseAlert(false);
                   }
-                  setShowAppCloseAlert(false);
                 }}
                 className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-md"
               >
@@ -3750,25 +3993,53 @@ export default function CodeEditor() {
               <span className="text-[10px] text-gray-500 font-mono">ESC</span>
             </div>
             <div className="max-h-64 overflow-y-auto pt-2 space-y-1">
-              {recentFiles
-                .filter(rf => rf.toLowerCase().includes(quickOpenFilter.toLowerCase()))
-                .map(rf => (
+              {(() => {
+                const map = new Map<string, { path: string; name: string; tag: string }>();
+                // 1. Open files
+                for (const f of files) {
+                  map.set(f.remotePath, { path: f.remotePath, name: f.name, tag: 'Open' });
+                }
+                // 2. Recent files
+                for (const rf of recentFiles) {
+                  if (!map.has(rf)) {
+                    map.set(rf, { path: rf, name: rf.split('/').filter(Boolean).pop() || rf, tag: 'Recent' });
+                  }
+                }
+                // 3. Workspace tree files
+                for (const it of visibleItems) {
+                  if (!it.isDir && !map.has(it.path)) {
+                    map.set(it.path, { path: it.path, name: it.name, tag: 'Workspace' });
+                  }
+                }
+                const q = quickOpenFilter.toLowerCase().trim();
+                const matched = Array.from(map.values()).filter(item =>
+                  !q || item.name.toLowerCase().includes(q) || item.path.toLowerCase().includes(q)
+                );
+
+                if (matched.length === 0) {
+                  return <div className="text-gray-500 text-center py-4 text-xs font-mono">No matching files found</div>;
+                }
+
+                return matched.map(item => (
                   <div
-                    key={rf}
-                    onClick={() => { openPathInEditor(rf); setShowQuickOpen(false); }}
-                    className="p-2 rounded bg-white/[0.03] hover:bg-blue-600/20 cursor-pointer flex items-center justify-between text-xs font-mono"
+                    key={item.path}
+                    onClick={() => { openPathInEditor(item.path); setShowQuickOpen(false); }}
+                    className="p-2 rounded bg-white/[0.03] hover:bg-blue-600/20 cursor-pointer flex items-center justify-between text-xs font-mono group"
                   >
                     <div className="flex items-center space-x-2 truncate">
                       <FileCode className="w-3.5 h-3.5 text-blue-400 shrink-0" />
-                      <span className="text-white font-semibold truncate">{rf.split('/').pop()}</span>
-                      <span className="text-[10px] text-gray-500 truncate">{rf}</span>
+                      <span className="text-white font-semibold truncate">{item.name}</span>
+                      <span className="text-[10px] text-gray-500 truncate">{item.path}</span>
                     </div>
-                    <ArrowRight className="w-3 h-3 text-gray-500 shrink-0" />
+                    <div className="flex items-center space-x-2 shrink-0">
+                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-white/5 text-gray-400 font-sans group-hover:text-white">
+                        {item.tag}
+                      </span>
+                      <ArrowRight className="w-3 h-3 text-gray-500 shrink-0" />
+                    </div>
                   </div>
-                ))}
-              {recentFiles.filter(rf => rf.toLowerCase().includes(quickOpenFilter.toLowerCase())).length === 0 && (
-                <div className="text-gray-500 text-center py-4 text-xs font-mono">No matching files found</div>
-              )}
+                ));
+              })()}
             </div>
           </div>
         </div>
