@@ -27,6 +27,15 @@ const securityAuditUtilsOutFile = path.join(tempOutDir, 'security-audit-utils.mj
 const settingsUtilsOutFile = path.join(tempOutDir, 'settings-utils.mjs');
 const desktopUtilsOutFile = path.join(tempOutDir, 'desktop-utils.mjs');
 const dbUtilsOutFile = path.join(tempOutDir, 'database-utils.mjs');
+const dockUtilsOutFile = path.join(tempOutDir, 'dock-utils.mjs');
+
+await build({
+  entryPoints: [path.resolve('src/shell/dock-utils.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'browser',
+  outfile: dockUtilsOutFile,
+});
 
 await build({
   entryPoints: [path.resolve('src/apps/database/database-utils.ts')],
@@ -281,6 +290,7 @@ const secAuditUtils = await import(pathToFileURL(securityAuditUtilsOutFile).href
 const settingsUtils = await import(pathToFileURL(settingsUtilsOutFile).href);
 const desktopUtils = await import(pathToFileURL(desktopUtilsOutFile).href);
 const dbUtils = await import(pathToFileURL(dbUtilsOutFile).href);
+const dockUtils = await import(pathToFileURL(dockUtilsOutFile).href);
 
 test('getStoredSession scrubs legacy bearer tokens and expired sessions from storage', () => {
   mockLocalStorage.clear();
@@ -2541,4 +2551,138 @@ test('Database Studio enterprise utilities: dialect identifier quoting, literal 
   assert.equal(dbUtils.formatDatabaseSize(1024), '1.0 KB');
   assert.equal(dbUtils.formatDatabaseSize(1048576 * 2.5), '2.5 MB');
   assert.equal(dbUtils.formatDatabaseSize(1073741824 * 10), '10.0 GB');
+});
+
+test('Start Bar, Dock & Taskbar shell utilities: app registry, dynamic running app resolution, magnification physics, auto-hide hysteresis, telemetry clamping, and Launchpad 2D navigation', async () => {
+  // 1. ALL_SHELL_APPS & SHELL_APPS_MAP - Central application registry integrity
+  assert.equal(dockUtils.ALL_SHELL_APPS.length, 24);
+  const ids = dockUtils.ALL_SHELL_APPS.map(a => a.id);
+  const uniqueIds = new Set(ids);
+  assert.equal(uniqueIds.size, 24);
+  assert.ok(uniqueIds.has('terminal'));
+  assert.ok(uniqueIds.has('notes'));
+  assert.ok(uniqueIds.has('settings'));
+  assert.ok(uniqueIds.has('automation'));
+  assert.ok(uniqueIds.has('database'));
+
+  for (const app of dockUtils.ALL_SHELL_APPS) {
+    assert.ok(app.id && typeof app.id === 'string');
+    assert.ok(app.label && typeof app.label === 'string');
+    assert.ok(app.category && typeof app.category === 'string');
+    assert.ok(app.tileBg && typeof app.tileBg === 'string');
+    assert.ok(dockUtils.SHELL_APPS_MAP[app.id] !== undefined);
+  }
+
+  // 2. validatePinnedDockApps - Schema validation, deduplication, unknown dropping
+  const validPinned = ['terminal', 'files', 'editor', 'notes'];
+  const res1 = dockUtils.validatePinnedDockApps(validPinned);
+  assert.equal(res1.valid, true);
+  assert.deepEqual(res1.pinned, validPinned);
+
+  // Duplicates and unknown IDs scrubbed
+  const dirtyPinned = ['terminal', 'TERMINAL', 'unknown_malicious_app', 'files', 'terminal', 'settings'];
+  const res2 = dockUtils.validatePinnedDockApps(dirtyPinned);
+  assert.equal(res2.valid, true);
+  assert.deepEqual(res2.pinned, ['terminal', 'files']);
+
+  // Invalid payload fallback
+  assert.equal(dockUtils.validatePinnedDockApps(null).valid, false);
+  assert.equal(dockUtils.validatePinnedDockApps([]).valid, false);
+  assert.equal(dockUtils.validatePinnedDockApps('not an array').valid, false);
+
+  // 3. resolveDockApps - Pinned apps + ephemeral running unpinned apps & window counts
+  const pinnedList = ['terminal', 'files'];
+  const mockWindows = [
+    { appId: 'terminal', focused: true, minimized: false },
+    { appId: 'terminal', focused: false, minimized: false },
+    { appId: 'notes', focused: false, minimized: true }, // unpinned running app!
+  ];
+  const resolved = dockUtils.resolveDockApps(pinnedList, mockWindows);
+  assert.equal(resolved.length, 3); // 2 pinned + 1 unpinned running
+  
+  // Terminal (pinned, 2 open windows, active)
+  const termItem = resolved.find(r => r.id === 'terminal');
+  assert.ok(termItem);
+  assert.equal(termItem.isPinned, true);
+  assert.equal(termItem.isOpen, true);
+  assert.equal(termItem.isActive, true);
+  assert.equal(termItem.openCount, 2);
+
+  // Files (pinned, 0 open windows)
+  const filesItem = resolved.find(r => r.id === 'files');
+  assert.ok(filesItem);
+  assert.equal(filesItem.isPinned, true);
+  assert.equal(filesItem.isOpen, false);
+  assert.equal(filesItem.openCount, 0);
+
+  // Notes (unpinned, 1 minimized window)
+  const notesItem = resolved.find(r => r.id === 'notes');
+  assert.ok(notesItem);
+  assert.equal(notesItem.isPinned, false);
+  assert.equal(notesItem.isOpen, true);
+  assert.equal(notesItem.hasMinimized, true);
+  assert.equal(notesItem.isActive, false);
+  assert.equal(notesItem.openCount, 1);
+
+  // 4. calculateDockMagnification - Fluid macOS cosine wave physics
+  assert.equal(dockUtils.calculateDockMagnification(5, null), 1.0);
+  assert.equal(dockUtils.calculateDockMagnification(5, -1), 1.0);
+
+  // Exact hovered item reaches max scale
+  const centerScale = dockUtils.calculateDockMagnification(5, 5, 1.32, 2);
+  assert.equal(centerScale, 1.32);
+
+  // Immediate neighbor smoothly magnified
+  const neighborScale = dockUtils.calculateDockMagnification(4, 5, 1.32, 2);
+  assert.ok(neighborScale > 1.15 && neighborScale < 1.32);
+
+  // Distant item outside spread returns unscaled 1.0
+  const distantScale = dockUtils.calculateDockMagnification(1, 5, 1.32, 2);
+  assert.equal(distantScale, 1.0);
+
+  // 5. clampAutoHideBoundary - Edge sensor hysteresis
+  const winHeight = 1080;
+  // Initially hidden: only triggers inside 12px from bottom
+  assert.equal(dockUtils.clampAutoHideBoundary(1075, winHeight, false, 12, 120), true);
+  assert.equal(dockUtils.clampAutoHideBoundary(1050, winHeight, false, 12, 120), false);
+
+  // Currently visible: stays visible inside 120px exit distance
+  assert.equal(dockUtils.clampAutoHideBoundary(1000, winHeight, true, 12, 120), true);
+  assert.equal(dockUtils.clampAutoHideBoundary(900, winHeight, true, 12, 120), false);
+
+  // Invalid boundary values safe
+  assert.equal(dockUtils.clampAutoHideBoundary(NaN, winHeight, false), false);
+  assert.equal(dockUtils.clampAutoHideBoundary(500, 0, false), false);
+
+  // 6. clampTelemetryMetric - Safe CPU/RAM metric display
+  assert.equal(dockUtils.clampTelemetryMetric(42), 42);
+  assert.equal(dockUtils.clampTelemetryMetric('88.7'), 89);
+  assert.equal(dockUtils.clampTelemetryMetric(150), 100);
+  assert.equal(dockUtils.clampTelemetryMetric(-15), 0);
+  assert.equal(dockUtils.clampTelemetryMetric(NaN), 0);
+  assert.equal(dockUtils.clampTelemetryMetric(null), 0);
+  assert.equal(dockUtils.clampTelemetryMetric('corrupt-str'), 0);
+
+  // 7. filterLauncherApps - Search and category filtering
+  const allApps = dockUtils.ALL_SHELL_APPS;
+  assert.equal(dockUtils.filterLauncherApps(allApps, '', 'All').length, 24);
+  
+  const devopsOnly = dockUtils.filterLauncherApps(allApps, '', 'DevOps');
+  assert.ok(devopsOnly.every(a => a.category === 'DevOps'));
+  assert.ok(devopsOnly.some(a => a.id === 'docker'));
+
+  const searchTerm = dockUtils.filterLauncherApps(allApps, 'cert', 'All');
+  assert.equal(searchTerm.length, 1);
+  assert.equal(searchTerm[0].id, 'ssl');
+
+  // 8. getAdjacentNavIndex - 2D grid navigation math
+  const total = 24;
+  const cols = 6;
+  assert.equal(dockUtils.getAdjacentNavIndex(0, 'right', total, cols), 1);
+  assert.equal(dockUtils.getAdjacentNavIndex(1, 'left', total, cols), 0);
+  assert.equal(dockUtils.getAdjacentNavIndex(0, 'down', total, cols), 6);
+  assert.equal(dockUtils.getAdjacentNavIndex(6, 'up', total, cols), 0);
+  // Boundary clamping
+  assert.equal(dockUtils.getAdjacentNavIndex(23, 'right', total, cols), 23);
+  assert.equal(dockUtils.getAdjacentNavIndex(0, 'up', total, cols), 0);
 });

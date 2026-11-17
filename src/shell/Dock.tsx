@@ -1,46 +1,19 @@
 import React, { useState, useEffect } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
+import { motion } from 'framer-motion';
 import {
-  Terminal, Folder, FileCode, Monitor, Activity, Settings,
-  Container, Server, ScrollText, Globe, Package, Users,
-  Clock, Database, Shield, HardDrive, Flame, Variable,
-  Rocket, KeyRound, Compass, Send, ShieldCheck, Workflow
+  Rocket, Settings, Pin, PinOff, Plus, Minus, X, Maximize2
 } from 'lucide-react';
 import { useWindowManager } from '../lib/hooks/useWindowManager';
 import { useSettingsStore, useWindowStore } from '../lib/store';
-
-interface DockAppConfig {
-  id: string;
-  icon: React.ElementType;
-  label: string;
-  tileBg: string;
-  iconColor: string;
-}
-
-const DOCK_APPS: DockAppConfig[] = [
-  { id: 'terminal', icon: Terminal, label: 'Terminal', tileBg: 'from-[#334155] via-[#1e293b] to-[#0f172a]', iconColor: '#4ade80' },
-  { id: 'automation', icon: Workflow, label: 'Fleet Automation', tileBg: 'from-[#4f46e5] via-[#3b82f6] to-[#06b6d4]', iconColor: '#ffffff' },
-  { id: 'files', icon: Folder, label: 'File Manager', tileBg: 'from-[#38bdf8] via-[#0284c7] to-[#0369a1]', iconColor: '#ffffff' },
-  { id: 'ssl', icon: ShieldCheck, label: 'SSL & Certbot', tileBg: 'from-[#059669] via-[#047857] to-[#064e3b]', iconColor: '#34d399' },
-  { id: 'editor', icon: FileCode, label: 'Code Editor', tileBg: 'from-[#6366f1] via-[#4f46e5] to-[#3730a3]', iconColor: '#ffffff' },
-  { id: 'monitor', icon: Monitor, label: 'Activity Monitor', tileBg: 'from-[#06b6d4] via-[#0891b2] to-[#0e7490]', iconColor: '#ffffff' },
-  { id: 'processes', icon: Activity, label: 'Process Manager', tileBg: 'from-[#ec4899] via-[#db2777] to-[#9d174d]', iconColor: '#ffffff' },
-  { id: 'services', icon: Server, label: 'Services', tileBg: 'from-[#a855f7] via-[#9333ea] to-[#6b21a8]', iconColor: '#ffffff' },
-  { id: 'docker', icon: Container, label: 'Docker Containers', tileBg: 'from-[#0284c7] via-[#0369a1] to-[#075985]', iconColor: '#38bdf8' },
-  { id: 'database', icon: Database, label: 'Database Studio', tileBg: 'from-[#06b6d4] via-[#0284c7] to-[#1d4ed8]', iconColor: '#ffffff' },
-  { id: 'ssh', icon: KeyRound, label: 'SSH Studio', tileBg: 'from-[#0ea5e9] via-[#2563eb] to-[#1e1b4b]', iconColor: '#38bdf8' },
-  { id: 'api', icon: Send, label: 'API Studio (SSH Tunnel)', tileBg: 'from-[#6366f1] via-[#8b5cf6] to-[#d946ef]', iconColor: '#ffffff' },
-  { id: 'browser', icon: Compass, label: 'Private Web Browser', tileBg: 'from-[#06b6d4] via-[#0284c7] to-[#1d4ed8]', iconColor: '#38bdf8' },
-  { id: 'env', icon: Variable, label: 'Environment Variables', tileBg: 'from-[#ec4899] via-[#8b5cf6] to-[#6366f1]', iconColor: '#ffffff' },
-  { id: 'logs', icon: ScrollText, label: 'Console Logs', tileBg: 'from-[#f97316] via-[#ea580c] to-[#c2410c]', iconColor: '#ffffff' },
-  { id: 'network', icon: Globe, label: 'Network', tileBg: 'from-[#14b8a6] via-[#0d9488] to-[#0f766e]', iconColor: '#ffffff' },
-  { id: 'firewall', icon: Flame, label: 'Firewall', tileBg: 'from-[#f97316] via-[#ea580c] to-[#dc2626]', iconColor: '#ffffff' },
-  { id: 'disks', icon: HardDrive, label: 'Disk Manager', tileBg: 'from-[#64748b] via-[#475569] to-[#334155]', iconColor: '#38bdf8' },
-  { id: 'packages', icon: Package, label: 'Packages', tileBg: 'from-[#f43f5e] via-[#e11d48] to-[#be123c]', iconColor: '#ffffff' },
-  { id: 'users', icon: Users, label: 'Users & Groups', tileBg: 'from-[#3b82f6] via-[#2563eb] to-[#1d4ed8]', iconColor: '#ffffff' },
-  { id: 'cron', icon: Clock, label: 'Cron Scheduler', tileBg: 'from-[#f59e0b] via-[#d97706] to-[#b45309]', iconColor: '#ffffff' },
-  { id: 'security', icon: Shield, label: 'Security Auditor', tileBg: 'from-[#10b981] via-[#059669] to-[#047857]', iconColor: '#ffffff' },
-];
+import {
+  DEFAULT_PINNED_DOCK_APPS,
+  resolveDockApps,
+  calculateDockMagnification,
+  clampAutoHideBoundary,
+  validatePinnedDockApps,
+  ResolvedDockItem
+} from './dock-utils';
+import { PortalContextMenu } from '../components/PortalContextMenu';
 
 export default function Dock({ 
   onToggleLauncher 
@@ -48,14 +21,51 @@ export default function Dock({
   onToggleLauncher: () => void; 
 }) {
   const { openApp, windows, launchingAppId } = useWindowManager();
-  const { minimizeWindow, restoreWindow, focusWindow, bringToFront } = useWindowStore();
+  const { minimizeWindow, restoreWindow, focusWindow, bringToFront, closeWindow } = useWindowStore();
   const { autoHideDock, theme } = useSettingsStore();
+  
   const [isHovered, setIsHovered] = useState(false);
+  const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
+
+  // Context Menu State
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    item: ResolvedDockItem;
+  } | null>(null);
+
+  // Pinned Apps Persistence
+  const [pinnedAppIds, setPinnedAppIds] = useState<string[]>(() => {
+    try {
+      const saved = localStorage.getItem('sshdesktop_pinned_dock_apps_v1');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        const validated = validatePinnedDockApps(parsed);
+        if (validated.valid) return validated.pinned;
+      }
+    } catch {}
+    return DEFAULT_PINNED_DOCK_APPS;
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('sshdesktop_pinned_dock_apps_v1', JSON.stringify(pinnedAppIds));
+    } catch {}
+  }, [pinnedAppIds]);
+
+  const togglePin = (appId: string) => {
+    setPinnedAppIds(prev => {
+      if (prev.includes(appId)) {
+        return prev.filter(id => id !== appId);
+      } else {
+        return [...prev, appId];
+      }
+    });
+  };
 
   const isLight = theme === 'light';
 
-  // Global mousemove detection for Auto-Hide Dock
-  // Automatically reveals the dock when the cursor moves to the bottom edge, even over full screen windows
+  // Hysteresis auto-hide detection to eliminate edge boundary flickering
   useEffect(() => {
     if (!autoHideDock) {
       setIsHovered(false);
@@ -63,10 +73,9 @@ export default function Dock({
     }
 
     const handleMouseMove = (e: MouseEvent) => {
-      if (e.clientY >= window.innerHeight - 10) {
-        setIsHovered(true);
-      } else if (isHovered && e.clientY < window.innerHeight - 120) {
-        setIsHovered(false);
+      const nextVisible = clampAutoHideBoundary(e.clientY, window.innerHeight, isHovered, 14, 110);
+      if (nextVisible !== isHovered) {
+        setIsHovered(nextVisible);
       }
     };
 
@@ -93,7 +102,20 @@ export default function Dock({
     }
   };
 
+  // Resolve full dock list: pinned apps + ephemeral running unpinned apps
+  const resolvedApps = resolveDockApps(pinnedAppIds, windows);
+
   const isDockVisible = !autoHideDock || isHovered;
+
+  // Total items in dock: Start (index 0) + resolvedApps (index 1..N) + Settings (index N+1)
+  const totalDockItems = resolvedApps.length + 2;
+  const settingsIndex = resolvedApps.length + 1;
+
+  const startScale = calculateDockMagnification(0, hoveredIndex, 1.28, 2);
+  const startYOffset = hoveredIndex !== null && startScale > 1.0 ? -(startScale - 1.0) * 22 : 0;
+
+  const settingsScale = calculateDockMagnification(settingsIndex, hoveredIndex, 1.28, 2);
+  const settingsYOffset = hoveredIndex !== null && settingsScale > 1.0 ? -(settingsScale - 1.0) * 22 : 0;
 
   return (
     <>
@@ -105,10 +127,11 @@ export default function Dock({
         />
       )}
 
-      {/* Dock Container - Exactly Centered with single translate property */}
+      {/* Dock Container - Centered */}
       <div 
         onMouseEnter={() => setIsHovered(true)}
         onMouseLeave={() => {
+          setHoveredIndex(null);
           if (autoHideDock) setIsHovered(false);
         }}
         className="fixed bottom-2 z-[999998] pointer-events-auto transition-transform duration-300 ease-out overflow-visible"
@@ -128,53 +151,211 @@ export default function Dock({
           }`}
         >
           {/* 1st: START / Launchpad Button */}
-          <DockSquircleItem
-            icon={Rocket}
-            label="Start / Launchpad"
-            tileBg="from-[#2563eb] via-[#3b82f6] to-[#6366f1]"
-            iconColor="#ffffff"
-            onClick={onToggleLauncher}
-            isLight={isLight}
-          />
-          
-          {/* Separator between 1st (Start) and 2nd (Software) */}
-          <div className={`w-px h-6 mx-0.5 self-center ${isLight ? 'bg-black/10' : 'bg-white/15'}`} />
-          
-          {/* 2nd: Software Applications */}
-          {DOCK_APPS.map((app) => (
+          <div
+            onMouseEnter={() => setHoveredIndex(0)}
+            className="flex flex-col items-center justify-end"
+          >
             <DockSquircleItem
-              key={app.id}
-              icon={app.icon}
-              label={app.label}
-              tileBg={app.tileBg}
-              iconColor={app.iconColor}
-              isActive={windows.some(w => w.appId === app.id && !w.minimized && w.focused)}
-              hasMinimized={windows.some(w => w.appId === app.id && w.minimized)}
-              isOpen={windows.some(w => w.appId === app.id)}
-              isLaunching={launchingAppId === app.id}
-              onClick={() => handleDockItemClick(app.id, app.label)}
+              icon={Rocket}
+              label="Start / Launchpad"
+              tileBg="from-[#2563eb] via-[#3b82f6] to-[#6366f1]"
+              iconColor="#ffffff"
+              scale={startScale}
+              yOffset={startYOffset}
+              onClick={onToggleLauncher}
               isLight={isLight}
             />
-          ))}
+          </div>
+          
+          {/* Separator between Start and Software */}
+          <div className={`w-px h-6 mx-0.5 self-center ${isLight ? 'bg-black/10' : 'bg-white/15'}`} />
+          
+          {/* 2nd: Software Applications (Pinned + Unpinned Running) */}
+          {resolvedApps.map((app, idx) => {
+            const itemIndex = idx + 1;
+            const scale = calculateDockMagnification(itemIndex, hoveredIndex, 1.28, 2);
+            const yOffset = hoveredIndex !== null && scale > 1.0 ? -(scale - 1.0) * 22 : 0;
+
+            return (
+              <div
+                key={app.id}
+                onMouseEnter={() => setHoveredIndex(itemIndex)}
+                className="flex flex-col items-center justify-end"
+              >
+                <DockSquircleItem
+                  icon={app.icon}
+                  label={app.label}
+                  tileBg={app.tileBg}
+                  iconColor={app.iconColor}
+                  scale={scale}
+                  yOffset={yOffset}
+                  isActive={app.isActive}
+                  hasMinimized={app.hasMinimized}
+                  isOpen={app.isOpen}
+                  openCount={app.openCount}
+                  isLaunching={launchingAppId === app.id}
+                  onClick={() => handleDockItemClick(app.id, app.label)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setContextMenu({
+                      x: e.clientX,
+                      y: e.clientY - 140,
+                      item: app,
+                    });
+                  }}
+                  isLight={isLight}
+                />
+              </div>
+            );
+          })}
 
           {/* Separator */}
           <div className={`w-px h-6 mx-0.5 self-center ${isLight ? 'bg-black/10' : 'bg-white/15'}`} />
 
           {/* System Settings */}
-          <DockSquircleItem
-            icon={Settings}
-            label="System Settings"
-            tileBg="from-[#94a3b8] via-[#64748b] to-[#475569]"
-            iconColor="#ffffff"
-            isActive={windows.some(w => w.appId === 'settings' && !w.minimized && w.focused)}
-            hasMinimized={windows.some(w => w.appId === 'settings' && w.minimized)}
-            isOpen={windows.some(w => w.appId === 'settings')}
-            isLaunching={launchingAppId === 'settings'}
-            onClick={() => handleDockItemClick('settings', 'System Settings')}
-            isLight={isLight}
-          />
+          <div
+            onMouseEnter={() => setHoveredIndex(settingsIndex)}
+            className="flex flex-col items-center justify-end"
+          >
+            <DockSquircleItem
+              icon={Settings}
+              label="System Settings"
+              tileBg="from-[#94a3b8] via-[#64748b] to-[#475569]"
+              iconColor="#ffffff"
+              scale={settingsScale}
+              yOffset={settingsYOffset}
+              isActive={windows.some(w => w.appId === 'settings' && !w.minimized && w.focused)}
+              hasMinimized={windows.some(w => w.appId === 'settings' && w.minimized)}
+              isOpen={windows.some(w => w.appId === 'settings')}
+              openCount={windows.filter(w => w.appId === 'settings').length}
+              isLaunching={launchingAppId === 'settings'}
+              onClick={() => handleDockItemClick('settings', 'System Settings')}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setContextMenu({
+                  x: e.clientX,
+                  y: e.clientY - 120,
+                  item: {
+                    id: 'settings',
+                    label: 'System Settings',
+                    tileBg: 'from-[#94a3b8] via-[#64748b] to-[#475569]',
+                    iconColor: '#ffffff',
+                    icon: Settings,
+                    isPinned: true,
+                    isOpen: windows.some(w => w.appId === 'settings'),
+                    isActive: windows.some(w => w.appId === 'settings' && !w.minimized && w.focused),
+                    hasMinimized: windows.some(w => w.appId === 'settings' && w.minimized),
+                    openCount: windows.filter(w => w.appId === 'settings').length,
+                  },
+                });
+              }}
+              isLight={isLight}
+            />
+          </div>
         </motion.div>
       </div>
+
+      {/* Dock Item Right-Click Context Menu */}
+      {contextMenu && (
+        <PortalContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          onClose={() => setContextMenu(null)}
+          className="w-48 bg-[#1e1e2e]/95 backdrop-blur-xl border border-white/15 rounded-xl shadow-2xl py-1.5 text-xs text-gray-200 select-none z-[999999]"
+        >
+          <div className="px-3 py-1 font-semibold text-white border-b border-white/10 mb-1 flex items-center justify-between">
+            <span className="truncate">{contextMenu.item.label}</span>
+            {contextMenu.item.openCount > 0 && (
+              <span className="text-[10px] text-blue-400 font-mono bg-blue-500/15 px-1.5 py-0.2 rounded-full border border-blue-500/30">
+                {contextMenu.item.openCount} open
+              </span>
+            )}
+          </div>
+
+          <button
+            onClick={() => {
+              openApp(contextMenu.item.id, contextMenu.item.label);
+              setContextMenu(null);
+            }}
+            className="w-full text-left px-3 py-1.5 hover:bg-blue-600 hover:text-white flex items-center gap-2 transition-colors cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Open New Window</span>
+          </button>
+
+          {contextMenu.item.isOpen && (
+            <>
+              {contextMenu.item.isActive ? (
+                <button
+                  onClick={() => {
+                    windows
+                      .filter(w => w.appId === contextMenu.item.id && !w.minimized)
+                      .forEach(w => minimizeWindow(w.id));
+                    setContextMenu(null);
+                  }}
+                  className="w-full text-left px-3 py-1.5 hover:bg-blue-600 hover:text-white flex items-center gap-2 transition-colors cursor-pointer"
+                >
+                  <Minus className="w-3.5 h-3.5" />
+                  <span>Minimize Window</span>
+                </button>
+              ) : (
+                <button
+                  onClick={() => {
+                    const wins = windows.filter(w => w.appId === contextMenu.item.id);
+                    wins.forEach(w => {
+                      if (w.minimized) restoreWindow(w.id);
+                      bringToFront(w.id);
+                      focusWindow(w.id);
+                    });
+                    setContextMenu(null);
+                  }}
+                  className="w-full text-left px-3 py-1.5 hover:bg-blue-600 hover:text-white flex items-center gap-2 transition-colors cursor-pointer"
+                >
+                  <Maximize2 className="w-3.5 h-3.5" />
+                  <span>Bring to Front</span>
+                </button>
+              )}
+            </>
+          )}
+
+          {contextMenu.item.id !== 'settings' && (
+            <button
+              onClick={() => {
+                togglePin(contextMenu.item.id);
+                setContextMenu(null);
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-blue-600 hover:text-white flex items-center gap-2 transition-colors border-t border-white/5 cursor-pointer"
+            >
+              {contextMenu.item.isPinned ? (
+                <>
+                  <PinOff className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Remove from Dock</span>
+                </>
+              ) : (
+                <>
+                  <Pin className="w-3.5 h-3.5 text-blue-400" />
+                  <span>Keep in Dock</span>
+                </>
+              )}
+            </button>
+          )}
+
+          {contextMenu.item.isOpen && (
+            <button
+              onClick={() => {
+                windows
+                  .filter(w => w.appId === contextMenu.item.id)
+                  .forEach(w => closeWindow(w.id));
+                setContextMenu(null);
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-red-600 hover:text-white text-red-300 flex items-center gap-2 transition-colors border-t border-white/5 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+              <span>Quit Application</span>
+            </button>
+          )}
+        </PortalContextMenu>
+      )}
     </>
   );
 }
@@ -184,37 +365,46 @@ function DockSquircleItem({
   label, 
   tileBg,
   iconColor = '#ffffff',
+  scale = 1.0,
+  yOffset = 0,
   isActive, 
-  hasMinimized,
-  isOpen,
-  isLaunching,
-  onClick,
-  isLight
+  hasMinimized, 
+  isOpen, 
+  openCount = 0,
+  isLaunching, 
+  onClick, 
+  onContextMenu,
+  isLight 
 }: { 
-  icon: React.ElementType;
-  label: string;
-  tileBg: string;
-  iconColor?: string;
-  isActive?: boolean;
-  hasMinimized?: boolean;
-  isOpen?: boolean;
-  isLaunching?: boolean;
-  onClick: () => void;
-  isLight?: boolean;
+  icon: React.ElementType; 
+  label: string; 
+  tileBg: string; 
+  iconColor?: string; 
+  scale?: number;
+  yOffset?: number;
+  isActive?: boolean; 
+  hasMinimized?: boolean; 
+  isOpen?: boolean; 
+  openCount?: number;
+  isLaunching?: boolean; 
+  onClick: () => void; 
+  onContextMenu?: (e: React.MouseEvent) => void;
+  isLight?: boolean; 
 }) {
   return (
     <div className="relative group flex flex-col items-center justify-end shrink-0 hover:z-30 z-10 origin-bottom">
       <motion.button
-        whileHover={{ scale: 1.28, y: -10 }}
+        animate={{ scale, y: yOffset }}
+        transition={{ type: 'spring', stiffness: 450, damping: 25 }}
         whileTap={{ scale: 0.92 }}
-        transition={{ type: 'spring', stiffness: 450, damping: 20 }}
         onClick={onClick}
+        onContextMenu={onContextMenu}
         aria-label={label}
         className={`relative p-0.5 rounded-xl flex flex-col items-center justify-center cursor-pointer select-none origin-bottom focus:outline-none ${
           isLaunching ? 'animate-dock-bounce' : ''
         }`}
       >
-        {/* Authentic macOS Squircle Tile - Sleek Compact Proportions */}
+        {/* Authentic macOS Squircle Tile */}
         <div 
           className={`w-10 h-10 rounded-[12px] bg-gradient-to-b ${tileBg} flex items-center justify-center shadow-md border border-white/20 relative overflow-hidden transition-all group-hover:shadow-[0_12px_24px_rgba(0,0,0,0.5)]`}
         >
@@ -223,6 +413,13 @@ function DockSquircleItem({
           
           <Icon className="w-4.5 h-4.5 drop-shadow-md relative z-10" style={{ color: iconColor }} />
         </div>
+
+        {/* Running Window Instance Badge if > 1 open */}
+        {openCount > 1 && (
+          <span className="absolute -top-1 -right-1 bg-blue-600 text-[9px] font-bold text-white rounded-full w-4 h-4 flex items-center justify-center border border-white/40 shadow-sm z-20">
+            {openCount}
+          </span>
+        )}
 
         {/* Tooltip */}
         <span className={`absolute -top-10 backdrop-blur-xl text-xs font-medium px-2.5 py-1 rounded-lg opacity-0 group-hover:opacity-100 whitespace-nowrap pointer-events-none transition-opacity duration-150 shadow-2xl font-sans z-50 ${

@@ -12,6 +12,7 @@ import { useWindowManager } from '../lib/hooks/useWindowManager';
 import { pickKeyFile } from '../lib/tauri-bridge';
 import { SshDesktopLogo } from '../components/SshDesktopLogo';
 import { MainWindowControls } from '../components/MainWindowControls';
+import { clampTelemetryMetric } from './dock-utils';
 
 const TASKBAR_ICONS: Record<string, React.ElementType> = {
   automation: Workflow,
@@ -74,6 +75,13 @@ export default function Taskbar({
   const [modalTab, setModalTab] = useState<'saved' | 'new'>('saved');
   const [isConnecting, setIsConnecting] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
+  const [confirmAction, setConfirmAction] = useState<{
+    isOpen: boolean;
+    title: string;
+    message: string;
+    confirmLabel: string;
+    onConfirm: () => void;
+  } | null>(null);
 
   // Search & Credential Prompt State
   const [serverSearchQuery, setServerSearchQuery] = useState('');
@@ -272,23 +280,34 @@ export default function Taskbar({
   };
 
   const handleDeleteProfile = (connId: string, profileName: string) => {
-    if (confirm(`Are you sure you want to delete profile "${profileName}"?`)) {
-      removeConnection(connId);
-    }
+    setConfirmAction({
+      isOpen: true,
+      title: 'Delete Connection Profile',
+      message: `Are you sure you want to delete profile "${profileName}"? Saved credentials will be removed.`,
+      confirmLabel: 'Delete Profile',
+      onConfirm: () => {
+        removeConnection(connId);
+        setConfirmAction(null);
+      },
+    });
   };
 
   const handleDisconnectServer = async (connId: string, connName: string) => {
-    if (!confirm(`Are you sure you want to disconnect from server "${connName}"?`)) {
-      return;
-    }
-    // Close only windows belonging to this server
-    windows.filter(w => w.serverId === connId).forEach(w => closeWindow(w.id));
-    await disconnect(connId);
-    // If there are other connected servers, select the first remaining one
-    const remaining = Array.from(connectedServers.keys()).filter(id => id !== connId);
-    if (remaining.length > 0) {
-      setActive(remaining[0]);
-    }
+    setConfirmAction({
+      isOpen: true,
+      title: 'Disconnect Server',
+      message: `Are you sure you want to disconnect from server "${connName}"? Open windows for this server will be closed.`,
+      confirmLabel: 'Disconnect Server',
+      onConfirm: async () => {
+        windows.filter(w => w.serverId === connId).forEach(w => closeWindow(w.id));
+        await disconnect(connId);
+        const remaining = Array.from(connectedServers.keys()).filter(id => id !== connId);
+        if (remaining.length > 0) {
+          setActive(remaining[0]);
+        }
+        setConfirmAction(null);
+      },
+    });
   };
 
   const isLight = theme === 'light';
@@ -377,11 +396,11 @@ export default function Taskbar({
         {/* Live Gauges */}
         <div className="flex items-center space-x-1 text-blue-400" title="Live CPU Utilization">
           <Cpu className="w-3 h-3" />
-          <span>{cpuUsage}%</span>
+          <span>{clampTelemetryMetric(cpuUsage)}%</span>
         </div>
         <div className="flex items-center space-x-1 text-purple-400" title="Live Memory Utilization">
           <MemoryStick className="w-3 h-3" />
-          <span>{ramUsage}%</span>
+          <span>{clampTelemetryMetric(ramUsage)}%</span>
         </div>
 
         {/* Theme Quick Toggle */}
@@ -894,6 +913,44 @@ export default function Taskbar({
                 </div>
               </form>
             )}
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* Non-Blocking Confirmation Modal */}
+      {confirmAction?.isOpen && typeof document !== 'undefined' && createPortal(
+        <div 
+          className="fixed inset-0 bg-black/70 backdrop-blur-md z-[9999999] flex items-center justify-center p-4 window-no-drag animate-in fade-in duration-150 select-none"
+          onClick={() => setConfirmAction(null)}
+        >
+          <div 
+            className="bg-[#1e1e2e]/98 border border-white/20 rounded-2xl w-full max-w-sm p-5 shadow-2xl space-y-4"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="flex items-center space-x-2.5 text-amber-400">
+              <Shield className="w-5 h-5" />
+              <h4 className="font-semibold text-sm text-white">{confirmAction.title}</h4>
+            </div>
+            <p className="text-xs text-gray-300 leading-relaxed">
+              {confirmAction.message}
+            </p>
+            <div className="flex items-center justify-end space-x-2 pt-2 border-t border-white/10">
+              <button
+                type="button"
+                onClick={() => setConfirmAction(null)}
+                className="px-3 py-1.5 rounded-lg text-xs text-gray-400 hover:text-white hover:bg-white/5 transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={confirmAction.onConfirm}
+                className="px-4 py-1.5 rounded-lg text-xs bg-red-600 hover:bg-red-500 text-white font-medium shadow-md shadow-red-600/30 transition-all cursor-pointer"
+              >
+                {confirmAction.confirmLabel}
+              </button>
+            </div>
           </div>
         </div>,
         document.body
