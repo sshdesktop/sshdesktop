@@ -1,7 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { 
-  Server, Globe, RefreshCw, Zap, Shield, Cpu, Container, 
-  ChevronRight, ExternalLink, Activity
+  Server, RefreshCw, ExternalLink, ChevronDown, ChevronRight, AlertCircle, Sparkles
 } from 'lucide-react';
 import { DiscoveredWebService } from '../types';
 import { sshExec } from '../../../lib/tauri-bridge';
@@ -9,18 +8,18 @@ import { sshExec } from '../../../lib/tauri-bridge';
 const COMMON_PORT_NAMES: Record<number, string> = {
   80: 'HTTP Web Server (Nginx/Apache)',
   443: 'HTTPS Web Server',
-  3000: 'Node.js / React / Dev Server',
-  3001: 'Grafana / Uptime Kuma',
-  5000: 'Flask / Python / Docker Registry',
+  3000: 'Node.js / React / Grafana',
+  3001: 'Uptime Kuma / Secondary Web',
+  5000: 'Flask / Python Registry',
   5173: 'Vite Dev Server',
-  8000: 'FastAPI / Django / PHP',
-  8080: 'Web Application / Tomcat / API',
+  8000: 'FastAPI / Django',
+  8080: 'Web Application / Tomcat',
   8081: 'Adminer / Microservice',
   8443: 'HTTPS Web Admin',
-  8888: 'Jupyter Notebook / Web GUI',
-  9000: 'Portainer Docker UI / PHP-FPM',
-  9090: 'Prometheus Metrics Server',
-  19999: 'Netdata Realtime Linux Dashboard',
+  8888: 'Jupyter Notebook',
+  9000: 'Portainer Docker UI',
+  9090: 'Prometheus Server',
+  19999: 'Netdata Linux Dashboard',
 };
 
 interface DiscoveredServicesBarProps {
@@ -32,15 +31,16 @@ interface DiscoveredServicesBarProps {
 export default function DiscoveredServicesBar({
   connId,
   onSelectService,
-  isLight = false,
 }: DiscoveredServicesBarProps) {
   const [services, setServices] = useState<DiscoveredWebService[]>([]);
   const [isLoading, setIsLoading] = useState(false);
-  const [isCollapsed, setIsCollapsed] = useState(false);
+  const [hasScanned, setHasScanned] = useState(false);
+  const [scanError, setScanError] = useState<string | null>(null);
 
-  const scanServices = async () => {
+  const scanServices = useCallback(async () => {
     if (!connId) return;
     setIsLoading(true);
+    setScanError(null);
 
     try {
       // ss command to list all listening TCP ports and process names
@@ -59,7 +59,7 @@ export default function DiscoveredServicesBar({
         if (portMatch) {
           const port = parseInt(portMatch[1], 10);
           // Filter out typical non-web system ports (22 ssh, 25 smtp, 53 dns)
-          if (port === 22 || port === 25 || port === 53 || port > 65535) return;
+          if (port === 22 || port === 25 || port === 53 || port <= 0 || port > 65535) return;
 
           // Try to extract process name: e.g. users:(("node",pid=1234,fd=20))
           let processName = '';
@@ -86,49 +86,61 @@ export default function DiscoveredServicesBar({
 
       const list = Array.from(foundPorts.values()).sort((a, b) => a.port - b.port);
       setServices(list);
-    } catch {
-      // Fallback: provide common defaults if scanning is restricted
-      setServices([
-        { port: 8080, protocol: 'http', name: 'Web Application (8080)', url: 'http://localhost:8080', isPrivate: true },
-        { port: 3000, protocol: 'http', name: 'Node / React Server (3000)', url: 'http://localhost:3000', isPrivate: true },
-        { port: 80, protocol: 'http', name: 'HTTP Web Server (80)', url: 'http://localhost', isPrivate: false },
-      ]);
+    } catch (err: any) {
+      setScanError(err?.message || 'Failed to scan listening ports');
+      setServices([]);
     } finally {
       setIsLoading(false);
+      setHasScanned(true);
     }
-  };
+  }, [connId]);
 
   useEffect(() => {
     scanServices();
-  }, [connId]);
+  }, [scanServices]);
 
-  if (services.length === 0 && !isLoading) return null;
+  if (!connId) return null;
+  if (!isLoading && hasScanned && services.length === 0 && !scanError) return null;
 
   return (
     <div className="px-3 py-1.5 bg-[#181825] border-b border-white/[0.06] flex items-center justify-between text-xs text-gray-300 select-none font-sans shrink-0">
       <div className="flex items-center space-x-2 overflow-x-auto no-scrollbar py-0.5">
-        <div className="flex items-center space-x-1 text-cyan-400 font-semibold text-[11px] shrink-0 mr-1">
+        <div className="flex items-center space-x-1.5 text-cyan-400 font-semibold text-[11px] shrink-0 mr-1">
           <Server className="w-3.5 h-3.5" />
-          <span>Server Apps:</span>
+          <span>Listening Services:</span>
         </div>
 
-        {services.map(s => (
-          <button
-            key={s.port}
-            onClick={() => onSelectService(s.url)}
-            className="flex items-center space-x-1.5 px-2.5 py-1 rounded-xl bg-white/5 hover:bg-blue-600/20 hover:border-blue-500/40 text-gray-200 hover:text-white border border-white/10 text-[11px] transition-all cursor-pointer shrink-0 group"
-            title={`Access private ${s.name} on remote server`}
-          >
-            <span className={`w-1.5 h-1.5 rounded-full ${s.isPrivate ? 'bg-emerald-400 animate-pulse' : 'bg-cyan-400'}`} />
-            <span className="font-mono font-semibold text-white">:{s.port}</span>
-            <span className="text-gray-400 group-hover:text-gray-200 truncate max-w-[120px]">{s.name.split(' ')[0]}</span>
-            <ExternalLink className="w-2.5 h-2.5 opacity-0 group-hover:opacity-100 text-blue-400" />
-          </button>
-        ))}
+        {isLoading ? (
+          <div className="flex items-center space-x-1.5 text-gray-400 text-[11px] italic">
+            <RefreshCw className="w-3 h-3 animate-spin text-blue-400" />
+            <span>Scanning server ports...</span>
+          </div>
+        ) : scanError ? (
+          <div className="flex items-center space-x-1.5 text-amber-400 text-[11px]">
+            <AlertCircle className="w-3 h-3" />
+            <span className="truncate max-w-[200px]">{scanError}</span>
+          </div>
+        ) : (
+          services.map(s => (
+            <button
+              key={s.port}
+              type="button"
+              onClick={() => onSelectService(s.url)}
+              className="flex items-center space-x-1.5 px-2.5 py-1 rounded-xl bg-white/5 hover:bg-blue-600/20 hover:border-blue-500/40 text-gray-200 hover:text-white border border-white/10 text-[11px] transition-all cursor-pointer shrink-0 group"
+              title={`Access ${s.name} (Port ${s.port}) on remote server`}
+            >
+              <span className={`w-1.5 h-1.5 rounded-full ${s.isPrivate ? 'bg-emerald-400 animate-pulse' : 'bg-cyan-400'}`} />
+              <span className="font-mono font-semibold text-white">:{s.port}</span>
+              <span className="text-gray-400 group-hover:text-gray-200 truncate max-w-[120px]">{s.name.split(' ')[0]}</span>
+              <ExternalLink className="w-2.5 h-2.5 opacity-0 group-hover:opacity-100 text-blue-400" />
+            </button>
+          ))
+        )}
       </div>
 
       <div className="flex items-center space-x-1 shrink-0 ml-2">
         <button
+          type="button"
           onClick={scanServices}
           className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-white transition-colors cursor-pointer"
           title="Rescan server listening ports"

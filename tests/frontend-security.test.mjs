@@ -15,6 +15,31 @@ const serviceUtilsOutFile = path.join(tempOutDir, 'service-utils.mjs');
 const monitorUtilsOutFile = path.join(tempOutDir, 'monitor-utils.mjs');
 const processUtilsOutFile = path.join(tempOutDir, 'process-utils.mjs');
 const apiUtilsOutFile = path.join(tempOutDir, 'api-utils.mjs');
+const browserGatewayOutFile = path.join(tempOutDir, 'browser-gateway.mjs');
+
+await build({
+  entryPoints: [path.resolve('src/apps/browser/utils/sshHttpGateway.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'browser',
+  outfile: browserGatewayOutFile,
+  external: ['@tauri-apps/*'],
+  plugins: [
+    {
+      name: 'stub-tauri',
+      setup(b) {
+        b.onResolve({ filter: /^@tauri-apps\// }, (args) => ({
+          path: args.path,
+          namespace: 'tauri-stub',
+        }));
+        b.onLoad({ filter: /.*/, namespace: 'tauri-stub' }, () => ({
+          contents: 'export const invoke = async () => ({ exit_code: 0, stdout: "", stderr: "" });',
+          loader: 'js',
+        }));
+      },
+    },
+  ],
+});
 
 await build({
   entryPoints: [path.resolve('src/apps/api/api-utils.ts')],
@@ -145,6 +170,7 @@ const serviceUtils = await import(pathToFileURL(serviceUtilsOutFile).href);
 const monitorUtils = await import(pathToFileURL(monitorUtilsOutFile).href);
 const processUtils = await import(pathToFileURL(processUtilsOutFile).href);
 const apiUtils = await import(pathToFileURL(apiUtilsOutFile).href);
+const browserGateway = await import(pathToFileURL(browserGatewayOutFile).href);
 
 test('getStoredSession scrubs legacy bearer tokens and expired sessions from storage', () => {
   mockLocalStorage.clear();
@@ -859,4 +885,74 @@ test('api-utils parses cURL commands, synchronizes query parameters, generates s
   // 9. importCollectionsFromJson invalid input
   assert.throws(() => apiUtils.importCollectionsFromJson('{ invalid json }'), /Invalid JSON format/);
   assert.throws(() => apiUtils.importCollectionsFromJson('{"some":"unknown format"}'), /Unrecognized API collection file format/);
+});
+
+test('sshHttpGateway normalizes URLs, disarms dangerous schemes, builds safe cURL commands, and parses responses', () => {
+  // 1. normalizeTargetUrl - Dangerous schemes disarmed
+  assert.equal(browserGateway.normalizeTargetUrl('javascript:alert(1)'), 'about:blank');
+  assert.equal(browserGateway.normalizeTargetUrl('vbscript:msgbox(1)'), 'about:blank');
+  assert.equal(browserGateway.normalizeTargetUrl('data:text/html,<h1>evil</h1>'), 'about:blank');
+  assert.equal(browserGateway.normalizeTargetUrl('file:///etc/passwd'), 'about:blank');
+  assert.equal(browserGateway.normalizeTargetUrl('blob:http://evil.com'), 'about:blank');
+  assert.equal(browserGateway.normalizeTargetUrl('ms-msdt:/id DEV_DIAG'), 'about:blank');
+  assert.equal(browserGateway.normalizeTargetUrl('view-source:https://google.com'), 'about:blank');
+
+  // 2. normalizeTargetUrl - Special URLs
+  assert.equal(browserGateway.normalizeTargetUrl('about:newtab'), 'about:newtab');
+  assert.equal(browserGateway.normalizeTargetUrl('about:blank'), 'about:blank');
+  assert.equal(browserGateway.normalizeTargetUrl(''), '');
+
+  // 3. normalizeTargetUrl - Port shortcuts
+  assert.equal(browserGateway.normalizeTargetUrl(':8080'), 'http://127.0.0.1:8080');
+  assert.equal(browserGateway.normalizeTargetUrl('3000'), 'http://127.0.0.1:3000');
+  assert.equal(browserGateway.normalizeTargetUrl(':999999'), 'https://:999999'); // invalid port falls through
+
+  // 4. normalizeTargetUrl - IP & Localhost targets
+  assert.equal(browserGateway.normalizeTargetUrl('192.168.1.100:8080'), 'http://192.168.1.100:8080');
+  assert.equal(browserGateway.normalizeTargetUrl('localhost:5173/dashboard'), 'http://localhost:5173/dashboard');
+  assert.equal(browserGateway.normalizeTargetUrl('127.0.0.1:9000'), 'http://127.0.0.1:9000');
+
+  // 5. normalizeTargetUrl - Multi-word search query
+  assert.equal(browserGateway.normalizeTargetUrl('docker port forward guide'), 'https://www.google.com/search?q=docker%20port%20forward%20guide');
+
+  // 6. normalizeTargetUrl - Standard domain
+  assert.equal(browserGateway.normalizeTargetUrl('grafana.internal.net'), 'https://grafana.internal.net');
+  assert.equal(browserGateway.normalizeTargetUrl('http://insecure.site.org'), 'http://insecure.site.org');
+
+  // 7. buildSafeCurlCommand - Method validation & header sanitization
+  const safeCmd = browserGateway.buildSafeCurlCommand('http://127.0.0.1:8080/api/items', 'POST', {
+    'Authorization': 'Bearer sec-token-123',
+    'X-Custom-Header': 'clean-value',
+    'Bad-Header\'; rm -rf / #': 'injection-attempt',
+  }, '{"query":"all"}', 25);
+
+  assert.match(safeCmd, /-X POST/);
+  assert.match(safeCmd, /-H 'Authorization: Bearer sec-token-123'/);
+  assert.match(safeCmd, /-H 'X-Custom-Header: clean-value'/);
+  assert.doesNotMatch(safeCmd, /Bad-Header/);
+  assert.doesNotMatch(safeCmd, /rm -rf/);
+  assert.match(safeCmd, /--data '\{"query":"all"\}'/);
+  assert.match(safeCmd, /--max-time 25/);
+
+  // Invalid method fallback
+  const invalidMethodCmd = browserGateway.buildSafeCurlCommand('http://127.0.0.1:8080', 'INVALID_METHOD');
+  assert.match(invalidMethodCmd, /-X GET/);
+
+  // 8. parseRawCurlResponse - Multi-hop headers and body preservation
+  const rawCurlOut = `HTTP/1.1 302 Found\r\nLocation: /dashboard\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\nServer: nginx/1.24\r\n\r\n{"status":"healthy","uptime":3600}`;
+  const parsedResp = browserGateway.parseRawCurlResponse(rawCurlOut, 'http://localhost:8080', 42, 'curl ...');
+  assert.equal(parsedResp.statusCode, 200);
+  assert.equal(parsedResp.statusText, 'OK');
+  assert.equal(parsedResp.headers['content-type'], 'application/json');
+  assert.equal(parsedResp.headers['server'], 'nginx/1.24');
+  assert.equal(parsedResp.isJson, true);
+  assert.equal(parsedResp.isHtml, false);
+  assert.match(parsedResp.body, /"status":"healthy"/);
+
+  // 9. prepareHtmlForSandbox - Injects base tag and strips frame-busting CSP
+  const rawHtml = `<html><head><meta http-equiv="Content-Security-Policy" content="frame-ancestors 'none'"></head><body><h1>Dashboard</h1><a href="/metrics">Metrics</a></body></html>`;
+  const preparedHtml = browserGateway.prepareHtmlForSandbox(rawHtml, 'http://192.168.1.50:3000/app/home');
+  assert.match(preparedHtml, /<base href="http:\/\/192\.168\.1\.50:3000\/app\/">/);
+  assert.doesNotMatch(preparedHtml, /Content-Security-Policy/);
+  assert.match(preparedHtml, /sshdesktop-browser-navigate/);
 });
