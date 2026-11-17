@@ -1403,6 +1403,105 @@ test('package-utils validates package names, detects locks, resolves multi-distr
   assert.match(scriptExport, /#!\/usr\/bin\/env bash/);
   assert.match(scriptExport, /set -euo pipefail/);
   assert.match(scriptExport, /apt-get install -y nginx git/);
+
+  // 7. validateBatchPackages - Batch validation, deduplication, and flag injection rejection
+  const validBatch = packageUtils.validateBatchPackages(['nginx', 'git', 'nginx', 'htop']);
+  assert.equal(validBatch.valid, true);
+  assert.equal(validBatch.validPackages.length, 3); // Deduplicated nginx
+  assert.deepEqual(validBatch.validPackages, ['nginx', 'git', 'htop']);
+
+  const invalidBatch = packageUtils.validateBatchPackages(['nginx', '-y', 'pkg; rm -rf /', '--force-yes']);
+  assert.equal(invalidBatch.valid, false);
+  assert.equal(invalidBatch.validPackages.length, 1);
+  assert.equal(invalidBatch.invalidPackages.length, 3);
+  assert.ok(invalidBatch.invalidPackages.some(p => p.name === '-y'));
+
+  // 8. parsePackageSizeBytes & formatPackageSizeBytes
+  assert.equal(packageUtils.parsePackageSizeBytes('1024 B'), 1024);
+  assert.equal(packageUtils.parsePackageSizeBytes('450 KB'), 460800);
+  assert.equal(packageUtils.parsePackageSizeBytes('2.4 MB'), 2516582);
+  assert.equal(packageUtils.parsePackageSizeBytes('1.5 GB'), 1610612736);
+  assert.equal(packageUtils.parsePackageSizeBytes('—'), 0);
+  assert.equal(packageUtils.parsePackageSizeBytes(undefined), 0);
+
+  assert.equal(packageUtils.formatPackageSizeBytes(0), '—');
+  assert.equal(packageUtils.formatPackageSizeBytes(500), '500 B');
+  assert.equal(packageUtils.formatPackageSizeBytes(460800), '450 KB');
+  assert.equal(packageUtils.formatPackageSizeBytes(2516582), '2.4 MB');
+  assert.equal(packageUtils.formatPackageSizeBytes(1610612736), '1.5 GB');
+
+  // 9. calculatePackageInventoryStats
+  const testInventory = [
+    { name: 'nginx', version: '1.24.0', size: '2.4 MB', upgradable: true, description: 'regular upgrade' },
+    { name: 'libssl3', version: '3.0.2', size: '1.2 MB', upgradable: true, description: 'cve security patch' },
+    { name: 'git', version: '2.43.0', size: '15.1 MB', upgradable: false, description: 'installed tool' }
+  ];
+  const stats = packageUtils.calculatePackageInventoryStats(testInventory);
+  assert.equal(stats.totalPackages, 3);
+  assert.equal(stats.upgradableCount, 2);
+  assert.equal(stats.securityCount, 1);
+  assert.ok(stats.totalSizeBytes > 18 * 1024 * 1024);
+  assert.match(stats.formattedTotalSize, /MB/);
+
+  // 10. sortPackages - Mathematical byte size sorting, semver versioning, and status
+  const sortedByNameAsc = packageUtils.sortPackages(testInventory, 'name', 'asc');
+  assert.equal(sortedByNameAsc[0].name, 'git');
+  assert.equal(sortedByNameAsc[2].name, 'nginx');
+
+  const sortedBySizeDesc = packageUtils.sortPackages(testInventory, 'size', 'desc');
+  assert.equal(sortedBySizeDesc[0].name, 'git'); // 15.1 MB
+  assert.equal(sortedBySizeDesc[1].name, 'nginx'); // 2.4 MB
+  assert.equal(sortedBySizeDesc[2].name, 'libssl3'); // 1.2 MB
+
+  const sortedByStatus = packageUtils.sortPackages(testInventory, 'status', 'asc');
+  assert.equal(sortedByStatus[0].name, 'libssl3'); // Security upgrade prioritized
+  assert.equal(sortedByStatus[1].name, 'nginx'); // Regular upgrade
+  assert.equal(sortedByStatus[2].name, 'git'); // Installed
+
+  // 11. Cross-Distro Command Builders (apt, dnf, pacman, zypper, apk)
+  assert.match(packageUtils.buildInstallCommand('apt', 'nginx'), /apt-get install -y 'nginx'/);
+  assert.match(packageUtils.buildInstallCommand('dnf', 'nginx'), /dnf install -y 'nginx'/);
+  assert.match(packageUtils.buildInstallCommand('pacman', 'nginx'), /pacman -S --noconfirm 'nginx'/);
+  assert.match(packageUtils.buildInstallCommand('zypper', 'nginx'), /zypper --non-interactive in 'nginx'/);
+  assert.match(packageUtils.buildInstallCommand('apk', 'nginx'), /apk add --no-cache 'nginx'/);
+
+  assert.match(packageUtils.buildUpgradeCommand('apt', 'all'), /apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y/);
+  assert.match(packageUtils.buildUpgradeCommand('dnf', 'all'), /dnf upgrade -y/);
+  assert.match(packageUtils.buildUpgradeCommand('pacman', 'all'), /pacman -Syu --noconfirm/);
+  assert.match(packageUtils.buildUpgradeCommand('apk', 'all'), /apk upgrade --update/);
+
+  assert.match(packageUtils.buildUpgradeCommand('apt', 'nginx'), /apt-get install --only-upgrade -y 'nginx'/);
+  assert.match(packageUtils.buildUpgradeCommand('dnf', 'nginx'), /dnf upgrade -y 'nginx'/);
+
+  assert.match(packageUtils.buildUninstallCommand('apt', 'nginx', true), /apt-get purge -y 'nginx'/);
+  assert.match(packageUtils.buildUninstallCommand('dnf', 'nginx'), /dnf remove -y 'nginx'/);
+  assert.match(packageUtils.buildUninstallCommand('pacman', 'nginx'), /pacman -Rns --noconfirm 'nginx'/);
+
+  // 12. Package Hold / Version Pinning
+  assert.match(packageUtils.buildHoldCommand('apt', 'postgresql'), /apt-mark hold 'postgresql'/);
+  assert.match(packageUtils.buildUnholdCommand('apt', 'postgresql'), /apt-mark unhold 'postgresql'/);
+  assert.match(packageUtils.buildHoldCommand('dnf', 'postgresql'), /dnf versionlock add 'postgresql'/);
+  assert.match(packageUtils.buildUnholdCommand('dnf', 'postgresql'), /dnf versionlock delete 'postgresql'/);
+  assert.match(packageUtils.buildListHeldCommand('apt'), /apt-mark showhold/);
+  assert.match(packageUtils.buildListHeldCommand('dnf'), /dnf versionlock list/);
+
+  // 13. CSV Formula Injection Defense & Exporters
+  assert.equal(packageUtils.sanitizeCsvCell('=1+1'), `"'=1+1"`);
+  assert.equal(packageUtils.sanitizeCsvCell('+cmd'), ` "'+cmd"`.trim());
+  assert.equal(packageUtils.sanitizeCsvCell('-5'), `"'-5"`);
+  assert.equal(packageUtils.sanitizeCsvCell('@SUM(A1)'), `"'@SUM(A1)"`);
+  assert.equal(packageUtils.sanitizeCsvCell('normal-pkg'), `"normal-pkg"`);
+
+  const csvExport = packageUtils.exportPackagesToCsv(testInventory, 'bastion-host');
+  assert.match(csvExport, /Package Name,Installed Version,Architecture,Size,Status/);
+  assert.match(csvExport, /"nginx","1.24.0"/);
+  assert.match(csvExport, /"SECURITY_UPGRADE"/);
+
+  const mdExport = packageUtils.exportPackagesToMarkdown(testInventory, 'bastion-host', 'apt');
+  assert.match(mdExport, /# Linux Package Inventory Report/);
+  assert.match(mdExport, /Total Packages/);
+  assert.match(mdExport, /\| Package Name \| Version \| Arch \| Size \| Status \| Description \|/);
+  assert.match(mdExport, /`nginx`/);
 });
 
 test('Network Manager utility suite: host/port validation, route parsing, traceroute generator, socket leak detection, and inventory export', async () => {

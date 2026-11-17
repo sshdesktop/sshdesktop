@@ -2,11 +2,12 @@ import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { 
   Package, Search, Download, Trash2, ArrowUpCircle, CheckCircle, 
   RefreshCw, Plus, X, AlertCircle, ShieldCheck, Terminal, Layers, 
-  ExternalLink, Check, Sparkles, Server, Database, Globe, Cpu, 
-  FileCode, Play, Eye, RotateCw, ArrowRight, HardDrive, Shield,
-  Cloud, TerminalSquare, Copy, CheckCircle2, AlertTriangle, Filter,
-  Box, Key, Zap, CheckCheck, Loader2, Lock, Unlock, FileDown,
-  Wrench, ShieldAlert, CheckSquare, Square
+  Sparkles, Server, Database, Globe, Cpu, 
+  FileCode, Play, Eye, RotateCw, HardDrive, Shield,
+  Cloud, TerminalSquare, Copy, CheckCircle2, AlertTriangle,
+  Box, Key, Zap, Loader2, Lock, FileDown,
+  Wrench, ShieldAlert, CheckSquare, ArrowUp, ArrowDown, ArrowUpDown,
+  Pin, PinOff, FileSpreadsheet, Ban, Check
 } from 'lucide-react';
 import { 
   packageList, packageUpgradable, packageInstall, packageRemove, packagePreview,
@@ -22,15 +23,28 @@ import PermissionAlertModal from '../../components/PermissionAlertModal';
 import { PortalContextMenu } from '../../components/PortalContextMenu';
 import {
   validatePackageName,
+  validateBatchPackages,
   buildCheckLockScript,
   parseLockStatus,
   generateCleanCommand,
   isSecurityRelatedUpdate,
+  sortPackages,
+  calculatePackageInventoryStats,
+  buildInstallCommand,
+  buildUpgradeCommand,
+  buildUninstallCommand,
+  buildHoldCommand,
+  buildUnholdCommand,
+  buildListHeldCommand,
   resolveCuratedPackageForDistro,
   exportPackagesToJson,
+  exportPackagesToCsv,
+  exportPackagesToMarkdown,
   exportPackagesToText,
   exportPackagesToScript,
   SupportedPackageManager,
+  PackageSortField,
+  SortDirection,
   LockStatusResult,
   PackageItemLike
 } from './package-utils';
@@ -44,6 +58,7 @@ export interface PackageItem extends PackageItemLike {
   upgradable?: boolean;
   newVersion?: string;
   section?: string;
+  held?: boolean;
 }
 
 export interface CuratedApp {
@@ -145,21 +160,17 @@ export const CURATED_APPS: CuratedApp[] = [
   { name: 'htop', aptPackage: 'htop', dnfPackage: 'htop', category: 'Monitoring', description: 'Interactive, real-time process viewer and system monitor', icon: Cpu, iconBg: 'from-cyan-500 to-teal-700' },
   { name: 'btop', aptPackage: 'btop', dnfPackage: 'btop', category: 'Monitoring', description: 'Modern resource monitor showing CPU, memory, disks, and network', icon: Cpu, iconBg: 'from-purple-500 to-pink-700' },
   { name: 'Glances', aptPackage: 'glances', dnfPackage: 'glances', category: 'Monitoring', description: 'Curses-based system monitoring tool with optional web interface', icon: Eye, iconBg: 'from-blue-500 to-sky-700' },
-  { name: 'Netdata', aptPackage: 'netdata', dnfPackage: 'netdata', category: 'Monitoring', description: 'Real-time performance and health monitoring dashboards', icon: ActivityIcon, iconBg: 'from-emerald-500 to-green-700' },
+  { name: 'Netdata', aptPackage: 'netdata', dnfPackage: 'netdata', category: 'Monitoring', description: 'Real-time performance and health monitoring dashboards', icon: Cpu, iconBg: 'from-emerald-500 to-green-700' },
   { name: 'Tmux', aptPackage: 'tmux', dnfPackage: 'tmux', category: 'Monitoring', description: 'Terminal multiplexer to keep background sessions alive', icon: Terminal, iconBg: 'from-purple-500 to-indigo-700' },
   { name: 'Ncdu', aptPackage: 'ncdu', dnfPackage: 'ncdu', category: 'Monitoring', description: 'Disk usage analyzer with an interactive ncurses interface', icon: HardDrive, iconBg: 'from-yellow-600 to-amber-800' },
   { name: 'Iperf3', aptPackage: 'iperf3', dnfPackage: 'iperf3', category: 'Monitoring', description: 'Active measurement tool for maximum achievable IP network bandwidth', icon: Globe, iconBg: 'from-indigo-500 to-blue-700' },
   { name: 'Speedtest CLI', aptPackage: 'speedtest-cli', dnfPackage: 'speedtest-cli', category: 'Monitoring', description: 'Command-line internet download/upload speed test utility', icon: Zap, iconBg: 'from-orange-500 to-amber-700' },
 ];
 
-function ActivityIcon(props: any) {
-  return <Cpu {...props} />;
-}
-
 interface ExecutionModalState {
   isOpen: boolean;
   packageName: string;
-  operationType: 'install' | 'remove' | 'update' | 'upgrade-all' | 'clean' | 'batch';
+  operationType: 'install' | 'remove' | 'update' | 'upgrade-all' | 'clean' | 'batch' | 'hold' | 'unhold';
   status: 'running' | 'success' | 'failed';
   title: string;
   command: string;
@@ -178,6 +189,10 @@ export default function PackageManager() {
   const [selectedPkgName, setSelectedPkgName] = useState<string | null>(null);
   const [pkgManager, setPkgManager] = useState<string>('apt');
 
+  // Sorting
+  const [sortField, setSortField] = useState<PackageSortField>('name');
+  const [sortDirection, setSortDirection] = useState<SortDirection>('asc');
+
   // Search Online Repo
   const [onlineQuery, setOnlineQuery] = useState('');
   const [onlineResults, setOnlineResults] = useState<PackageItem[]>([]);
@@ -188,6 +203,7 @@ export default function PackageManager() {
 
   // Execution Modal state
   const [execModal, setExecModal] = useState<ExecutionModalState | null>(null);
+  const batchAbortRef = useRef<boolean>(false);
 
   // Notice Toast
   const [actionNotice, setActionNotice] = useState<{ text: string; isError: boolean } | null>(null);
@@ -242,6 +258,67 @@ export default function PackageManager() {
     }).catch(() => {});
   }, [activeConnId]);
 
+  // Load packages
+  const loadPackages = useCallback(async () => {
+    setLoading(true);
+    try {
+      const batch = await runCancellable(async () => {
+        const [allPkgs, upPkgs] = await Promise.all([
+          packageList(activeConnId),
+          packageUpgradable(activeConnId)
+        ]);
+        return { allPkgs, upPkgs };
+      });
+      if (!batch) return;
+      const { allPkgs, upPkgs } = batch;
+
+      // Query held packages in background non-destructively
+      const heldCmd = buildListHeldCommand(pkgManager as SupportedPackageManager);
+      const heldSet = new Set<string>();
+      try {
+        const heldRes = await sshExec(activeConnId, heldCmd);
+        if (heldRes?.stdout) {
+          heldRes.stdout.split('\n').forEach((l: string) => {
+            const trimmed = l.trim();
+            if (trimmed && !trimmed.startsWith('#') && !trimmed.startsWith('==')) {
+              heldSet.add(trimmed.toLowerCase());
+            }
+          });
+        }
+      } catch {
+        // Safe to ignore if unsupported
+      }
+
+      const upMap = new Map<string, string>();
+      if (upPkgs && Array.isArray(upPkgs)) {
+        upPkgs.forEach((p: any) => upMap.set(p.name, p.version));
+      }
+
+      if (allPkgs && Array.isArray(allPkgs)) {
+        setPackages(allPkgs.map((p: any) => ({
+          name: p.name,
+          version: p.version,
+          arch: p.arch || 'amd64',
+          size: typeof p.size === 'number' ? `${(p.size / 1024).toFixed(0)} KB` : (p.size || '—'),
+          description: p.description || '',
+          upgradable: upMap.has(p.name),
+          newVersion: upMap.get(p.name),
+          held: heldSet.has(p.name.toLowerCase())
+        })));
+      } else {
+        setPackages([]);
+      }
+    } catch (err) {
+      console.warn('Failed to load packages:', err);
+    } finally {
+      setLoading(false);
+    }
+  }, [activeConnId, pkgManager, runCancellable]);
+
+  useEffect(() => {
+    loadPackages();
+  }, [loadPackages]);
+
   // Global Keyboard Shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -280,7 +357,7 @@ export default function PackageManager() {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('mousedown', handleOutsideClick);
     };
-  }, []);
+  }, [loadPackages]);
 
   // Auto-scroll terminal log in execution modal
   useEffect(() => {
@@ -288,49 +365,6 @@ export default function PackageManager() {
       terminalLogRef.current.scrollTop = terminalLogRef.current.scrollHeight;
     }
   }, [execModal?.output]);
-
-  // Load packages
-  const loadPackages = useCallback(async () => {
-    setLoading(true);
-    try {
-      const batch = await runCancellable(async () => {
-        const [allPkgs, upPkgs] = await Promise.all([
-          packageList(activeConnId),
-          packageUpgradable(activeConnId)
-        ]);
-        return { allPkgs, upPkgs };
-      });
-      if (!batch) return;
-      const { allPkgs, upPkgs } = batch;
-
-      const upMap = new Map<string, string>();
-      if (upPkgs && Array.isArray(upPkgs)) {
-        upPkgs.forEach((p: any) => upMap.set(p.name, p.version));
-      }
-
-      if (allPkgs && Array.isArray(allPkgs)) {
-        setPackages(allPkgs.map((p: any) => ({
-          name: p.name,
-          version: p.version,
-          arch: p.arch || 'amd64',
-          size: typeof p.size === 'number' ? `${(p.size / 1024).toFixed(0)} KB` : (p.size || '—'),
-          description: p.description || '',
-          upgradable: upMap.has(p.name),
-          newVersion: upMap.get(p.name)
-        })));
-      } else {
-        setPackages([]);
-      }
-    } catch (err) {
-      console.warn('Failed to load packages:', err);
-    } finally {
-      setLoading(false);
-    }
-  }, [activeConnId, runCancellable]);
-
-  useEffect(() => {
-    loadPackages();
-  }, [loadPackages]);
 
   // Check Package Locks
   const handleCheckLocks = async () => {
@@ -357,6 +391,8 @@ export default function PackageManager() {
   const securityUpgrades = useMemo(() => {
     return upgrades.filter(p => isSecurityRelatedUpdate(p));
   }, [upgrades]);
+
+  const stats = useMemo(() => calculatePackageInventoryStats(packages), [packages]);
 
   const installedMap = useMemo(() => {
     const set = new Set<string>();
@@ -489,6 +525,17 @@ export default function PackageManager() {
     }
   }, [installedMap]);
 
+  // Curated category installed statistics
+  const categoryStats = useMemo(() => {
+    const map: Record<string, { total: number; installed: number }> = {};
+    CURATED_CATEGORIES.forEach(cat => {
+      const apps = cat === 'All' ? CURATED_APPS : CURATED_APPS.filter(a => a.category === cat);
+      const installed = apps.filter(a => isAppInstalled(a)).length;
+      map[cat] = { total: apps.length, installed };
+    });
+    return map;
+  }, [isAppInstalled]);
+
   // Dependency preview
   const handlePreviewDependencies = async (pkgName: string, action: 'install' | 'remove') => {
     const clean = pkgName.trim();
@@ -498,6 +545,7 @@ export default function PackageManager() {
       setDepPreview({ pkg: clean, action, output: `Validation Error: ${val.error}`, loading: false });
       return;
     }
+
     setDepPreview({ pkg: clean, action, output: '', loading: true });
     try {
       const out = await packagePreview(activeConnId, clean, action);
@@ -518,13 +566,7 @@ export default function PackageManager() {
       return;
     }
     setActionInProgress('all');
-    const cmdStr = pkgManager === 'dnf' 
-      ? 'dnf upgrade -y' 
-      : pkgManager === 'pacman'
-      ? 'pacman -Syu --noconfirm'
-      : pkgManager === 'apk'
-      ? 'apk upgrade --update'
-      : 'apt-get update && apt-get upgrade -y';
+    const cmdStr = buildUpgradeCommand(pkgManager as SupportedPackageManager, 'all');
 
     setExecModal({
       isOpen: true,
@@ -577,7 +619,7 @@ export default function PackageManager() {
     }
 
     setActionInProgress(name);
-    const cmdStr = pkgManager === 'dnf' ? `dnf upgrade -y '${name}'` : `apt-get install --only-upgrade -y '${name}'`;
+    const cmdStr = buildUpgradeCommand(pkgManager as SupportedPackageManager, name);
     setExecModal({
       isOpen: true,
       packageName: name,
@@ -636,13 +678,7 @@ export default function PackageManager() {
     setActionInProgress(name);
     setShowInstallModal(false);
     setContextMenu(null);
-    const cmdStr = pkgManager === 'dnf' 
-      ? `dnf install -y '${name}'` 
-      : pkgManager === 'pacman'
-      ? `pacman -S --noconfirm '${name}'`
-      : pkgManager === 'apk'
-      ? `apk add --no-cache '${name}'`
-      : `DEBIAN_FRONTEND=noninteractive apt-get install -y '${name}'`;
+    const cmdStr = buildInstallCommand(pkgManager as SupportedPackageManager, name);
 
     setExecModal({
       isOpen: true,
@@ -701,7 +737,7 @@ export default function PackageManager() {
     }
 
     setActionInProgress(name);
-    const cmdStr = pkgManager === 'dnf' ? `dnf remove -y '${name}'` : `apt-get remove -y '${name}'`;
+    const cmdStr = buildUninstallCommand(pkgManager as SupportedPackageManager, name);
     setExecModal({
       isOpen: true,
       packageName: name,
@@ -747,7 +783,58 @@ export default function PackageManager() {
     }
   };
 
-  // 5. System Cleanup & Autoremove
+  // 5. Hold / Version Pinning
+  const handleHoldPackage = async (name: string) => {
+    if (!hasSudo && !isRoot) {
+      setRestrictedAction(`Hold Package '${name}'`);
+      return;
+    }
+    const val = validatePackageName(name);
+    if (!val.valid) {
+      setActionNotice({ text: `Cannot hold package: ${val.error}`, isError: true });
+      return;
+    }
+
+    const cmdStr = buildHoldCommand(pkgManager as SupportedPackageManager, name);
+    try {
+      const res = await sshExec(activeConnId, cmdStr);
+      if (res.exit_code === 0) {
+        setActionNotice({ text: `Package '${name}' locked at current version (held).`, isError: false });
+        await loadPackages();
+      } else {
+        setActionNotice({ text: `Failed to hold package '${name}': ${res.stderr || res.stdout}`, isError: true });
+      }
+    } catch (err: any) {
+      setActionNotice({ text: `Error holding package '${name}': ${err?.message || err}`, isError: true });
+    }
+  };
+
+  const handleUnholdPackage = async (name: string) => {
+    if (!hasSudo && !isRoot) {
+      setRestrictedAction(`Unhold Package '${name}'`);
+      return;
+    }
+    const val = validatePackageName(name);
+    if (!val.valid) {
+      setActionNotice({ text: `Cannot unhold package: ${val.error}`, isError: true });
+      return;
+    }
+
+    const cmdStr = buildUnholdCommand(pkgManager as SupportedPackageManager, name);
+    try {
+      const res = await sshExec(activeConnId, cmdStr);
+      if (res.exit_code === 0) {
+        setActionNotice({ text: `Package '${name}' unheld successfully.`, isError: false });
+        await loadPackages();
+      } else {
+        setActionNotice({ text: `Failed to unhold package '${name}': ${res.stderr || res.stdout}`, isError: true });
+      }
+    } catch (err: any) {
+      setActionNotice({ text: `Error unholding package '${name}': ${err?.message || err}`, isError: true });
+    }
+  };
+
+  // 6. System Cleanup & Autoremove
   const handleCleanCaches = async () => {
     if (!hasSudo && !isRoot) {
       setRestrictedAction('Clean Package Caches & Autoremove');
@@ -790,15 +877,26 @@ export default function PackageManager() {
     }
   };
 
-  // 6. Batch Operations
+  // 7. Batch Operations with Stop Queue support
   const handleBatchUpgrade = async () => {
     if (!hasSudo && !isRoot) {
       setRestrictedAction(`Batch Upgrade ${selectedPackages.size} Packages`);
       return;
     }
-    const list = Array.from(selectedPackages);
-    if (list.length === 0) return;
+    const rawList = Array.from(selectedPackages);
+    if (rawList.length === 0) return;
 
+    const validation = validateBatchPackages(rawList);
+    if (!validation.valid) {
+      setActionNotice({
+        text: `Batch contains invalid package names: ${validation.invalidPackages.map(p => p.name).join(', ')}`,
+        isError: true
+      });
+      return;
+    }
+
+    const list = validation.validPackages;
+    batchAbortRef.current = false;
     setActionInProgress('batch-upgrade');
     setExecModal({
       isOpen: true,
@@ -814,6 +912,14 @@ export default function PackageManager() {
     let failedCount = 0;
 
     for (let i = 0; i < list.length; i++) {
+      if (batchAbortRef.current) {
+        setExecModal(prev => prev ? {
+          ...prev,
+          output: prev.output + `\r\n[STOPPED] Batch upgrade aborted by operator after ${i} packages.\r\n`
+        } : null);
+        break;
+      }
+
       const pkg = list[i];
       setExecModal(prev => prev ? {
         ...prev,
@@ -821,7 +927,7 @@ export default function PackageManager() {
       } : null);
 
       try {
-        const out = await packageInstall(activeConnId, pkg);
+        await packageInstall(activeConnId, pkg);
         successCount++;
         setExecModal(prev => prev ? {
           ...prev,
@@ -854,9 +960,20 @@ export default function PackageManager() {
       setRestrictedAction(`Batch Uninstall ${selectedPackages.size} Packages`);
       return;
     }
-    const list = Array.from(selectedPackages);
-    if (list.length === 0) return;
+    const rawList = Array.from(selectedPackages);
+    if (rawList.length === 0) return;
 
+    const validation = validateBatchPackages(rawList);
+    if (!validation.valid) {
+      setActionNotice({
+        text: `Batch contains invalid package names: ${validation.invalidPackages.map(p => p.name).join(', ')}`,
+        isError: true
+      });
+      return;
+    }
+
+    const list = validation.validPackages;
+    batchAbortRef.current = false;
     setActionInProgress('batch-remove');
     setExecModal({
       isOpen: true,
@@ -872,6 +989,14 @@ export default function PackageManager() {
     let failedCount = 0;
 
     for (let i = 0; i < list.length; i++) {
+      if (batchAbortRef.current) {
+        setExecModal(prev => prev ? {
+          ...prev,
+          output: prev.output + `\r\n[STOPPED] Batch removal aborted by operator after ${i} packages.\r\n`
+        } : null);
+        break;
+      }
+
       const pkg = list[i];
       setExecModal(prev => prev ? {
         ...prev,
@@ -906,7 +1031,7 @@ export default function PackageManager() {
     await loadPackages();
   };
 
-  // 7. Export Helpers
+  // 8. Export Helpers
   const triggerDownload = (content: string, filename: string, mime: string) => {
     const blob = new Blob([content], { type: mime });
     const url = URL.createObjectURL(blob);
@@ -921,6 +1046,16 @@ export default function PackageManager() {
   const handleExportJson = () => {
     const jsonStr = exportPackagesToJson(packages, activeConnId, pkgManager);
     triggerDownload(jsonStr, `packages-${activeConnId}-${Date.now()}.json`, 'application/json');
+  };
+
+  const handleExportCsv = () => {
+    const csvStr = exportPackagesToCsv(packages, activeConnId);
+    triggerDownload(csvStr, `packages-${activeConnId}-${Date.now()}.csv`, 'text/csv');
+  };
+
+  const handleExportMarkdown = () => {
+    const mdStr = exportPackagesToMarkdown(packages, activeConnId, pkgManager);
+    triggerDownload(mdStr, `packages-audit-${activeConnId}-${Date.now()}.md`, 'text/markdown');
   };
 
   const handleExportText = () => {
@@ -958,9 +1093,9 @@ export default function PackageManager() {
     }
   };
 
-  // Filtered packages for Installed / Upgrades tab
+  // Filtered and Sorted packages for Installed / Upgrades tab
   const filteredInstalled = useMemo(() => {
-    return packages.filter(p => {
+    const list = packages.filter(p => {
       if (tab === 'upgrades') {
         if (!p.upgradable) return false;
         if (securityOnly && !isSecurityRelatedUpdate(p)) return false;
@@ -969,7 +1104,9 @@ export default function PackageManager() {
       return p.name.toLowerCase().includes(search.toLowerCase()) || 
              p.description.toLowerCase().includes(search.toLowerCase());
     });
-  }, [packages, tab, search, securityOnly]);
+
+    return sortPackages(list, sortField, sortDirection);
+  }, [packages, tab, search, securityOnly, sortField, sortDirection]);
 
   const {
     visibleItems: windowedInstalled,
@@ -978,7 +1115,17 @@ export default function PackageManager() {
     totalCount: totalPkgCount,
     loadMore: loadMorePackages,
     showAll: showAllPackages,
-  } = useWindowedList(filteredInstalled, 200, 200, `${activeConnId}:${tab}:${search}:${securityOnly}`);
+  } = useWindowedList(filteredInstalled, 200, 200, `${activeConnId}:${tab}:${search}:${securityOnly}:${sortField}:${sortDirection}`);
+
+  // Table Column Sort Click Handler
+  const handleSort = (field: PackageSortField) => {
+    if (sortField === field) {
+      setSortDirection(prev => prev === 'asc' ? 'desc' : 'asc');
+    } else {
+      setSortField(field);
+      setSortDirection('asc');
+    }
+  };
 
   // Filtered Curated App Store
   const filteredCuratedApps = useMemo(() => {
@@ -1104,7 +1251,7 @@ export default function PackageManager() {
             <span className="hidden md:inline">Clean</span>
           </button>
 
-          {/* Export Dropdown */}
+          {/* Multi-Format Export Dropdown */}
           <div className="relative" ref={exportDropdownRef}>
             <button
               onClick={() => setShowExportDropdown(!showExportDropdown)}
@@ -1115,13 +1262,27 @@ export default function PackageManager() {
               <span>Export</span>
             </button>
             {showExportDropdown && (
-              <div className="absolute right-0 mt-1 w-52 bg-[#1e2030] border border-white/15 rounded-2xl shadow-2xl py-1.5 z-40 text-xs font-sans">
+              <div className="absolute right-0 mt-1 w-56 bg-[#1e2030] border border-white/15 rounded-2xl shadow-2xl py-1.5 z-40 text-xs font-sans">
                 <button
                   onClick={() => { handleExportJson(); setShowExportDropdown(false); }}
                   className="w-full text-left px-3 py-2 hover:bg-blue-600/20 text-gray-200 hover:text-white flex items-center space-x-2"
                 >
                   <FileCode className="w-3.5 h-3.5 text-emerald-400" />
                   <span>Export JSON Inventory (.json)</span>
+                </button>
+                <button
+                  onClick={() => { handleExportCsv(); setShowExportDropdown(false); }}
+                  className="w-full text-left px-3 py-2 hover:bg-blue-600/20 text-gray-200 hover:text-white flex items-center space-x-2"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5 text-teal-400" />
+                  <span>Export CSV Inventory (.csv)</span>
+                </button>
+                <button
+                  onClick={() => { handleExportMarkdown(); setShowExportDropdown(false); }}
+                  className="w-full text-left px-3 py-2 hover:bg-blue-600/20 text-gray-200 hover:text-white flex items-center space-x-2"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-purple-400" />
+                  <span>Export Markdown Audit (.md)</span>
                 </button>
                 <button
                   onClick={() => { handleExportText(); setShowExportDropdown(false); }}
@@ -1153,7 +1314,7 @@ export default function PackageManager() {
           )}
 
           <button
-            onClick={() => { setManualPkgInput(''); setInputValidationErr(null); setShowInstallModal(true); }}
+            onClick={() => { setManualPkgInput(''); setInputValidationErr(null); setDepPreview(null); setShowInstallModal(true); }}
             className="mac-btn mac-btn-primary mac-btn-sheen flex items-center space-x-1.5 active:scale-95 text-xs"
             title="Install custom Linux package (Ctrl+N)"
           >
@@ -1244,17 +1405,25 @@ export default function PackageManager() {
               <div className="flex items-center space-x-1.5 overflow-x-auto scrollbar-none py-0.5 max-w-full">
                 {CURATED_CATEGORIES.map(cat => {
                   const isActive = curatedCategory === cat;
+                  const cStat = categoryStats[cat];
                   return (
                     <button
                       key={cat}
                       onClick={() => setCuratedCategory(cat)}
-                      className={`px-3 py-1 rounded-xl text-xs font-medium transition-all shrink-0 cursor-pointer active:scale-95 ${
+                      className={`px-3 py-1 rounded-xl text-xs font-medium transition-all shrink-0 cursor-pointer active:scale-95 flex items-center space-x-1.5 ${
                         isActive 
                           ? 'bg-blue-600 text-white font-semibold shadow-md shadow-blue-500/20 border border-blue-400/40' 
                           : 'bg-white/5 text-gray-400 hover:text-white hover:bg-white/10 border border-white/5'
                       }`}
                     >
-                      {cat}
+                      <span>{cat}</span>
+                      {cStat && (
+                        <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${
+                          isActive ? 'bg-white/20 text-white' : 'bg-black/30 text-gray-400'
+                        }`}>
+                          {cStat.installed}/{cStat.total}
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -1341,7 +1510,7 @@ export default function PackageManager() {
                                 <button
                                   onClick={() => handleInstallPackage(effectivePkg)}
                                   disabled={isBusy}
-                                  className="p-1 rounded-lg bg-white/5 hover:bg-white/10 text-gray-400 hover:text-white transition-all active:scale-95"
+                                  className="p-1 rounded-lg bg-white/5 hover:bg-white/10 text-gray-400 hover:text-white transition-all active:scale-95 cursor-pointer"
                                   title="Reinstall / Reconfigure"
                                 >
                                   {isBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-400" /> : <RotateCw className="w-3.5 h-3.5" />}
@@ -1349,7 +1518,7 @@ export default function PackageManager() {
                                 <button
                                   onClick={() => handleRequestUninstall(effectivePkg)}
                                   disabled={isBusy}
-                                  className="p-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 hover:text-rose-300 transition-all active:scale-95"
+                                  className="p-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 hover:text-rose-300 transition-all active:scale-95 cursor-pointer"
                                   title="Uninstall"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
@@ -1390,14 +1559,35 @@ export default function PackageManager() {
         {/* ──────────────────────────────────────────────────────────────────────────── */}
         {['installed', 'upgrades'].includes(tab) && (
           <div className="flex-1 flex flex-col min-h-0 overflow-hidden relative">
-            {/* Upgrades Filter Bar: All vs Security Patches */}
-            {tab === 'upgrades' && (
-              <div className="bg-[#12121c] border-b border-white/[0.06] px-4 py-2 flex items-center justify-between text-xs shrink-0">
+            {/* Quick Inventory Stats Banner */}
+            <div className="bg-[#12121c] border-b border-white/[0.06] px-4 py-1.5 flex items-center justify-between text-xs shrink-0 font-sans">
+              <div className="flex items-center space-x-4 text-gray-400">
+                <span className="flex items-center space-x-1.5">
+                  <Package className="w-3.5 h-3.5 text-blue-400" />
+                  <span>Packages: <strong className="text-white font-mono">{stats.totalPackages}</strong></span>
+                </span>
+                <span className="flex items-center space-x-1.5">
+                  <HardDrive className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Total Footprint: <strong className="text-white font-mono">{stats.formattedTotalSize}</strong></span>
+                </span>
+                <span className="flex items-center space-x-1.5">
+                  <ArrowUpCircle className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Upgrades: <strong className="text-amber-300 font-mono">{stats.upgradableCount}</strong></span>
+                </span>
+                {stats.securityCount > 0 && (
+                  <span className="flex items-center space-x-1.5 text-rose-300">
+                    <ShieldAlert className="w-3.5 h-3.5 text-rose-400" />
+                    <span>Security Advisories: <strong className="text-rose-200 font-mono">{stats.securityCount}</strong></span>
+                  </span>
+                )}
+              </div>
+
+              {tab === 'upgrades' && (
                 <div className="flex items-center space-x-2">
                   <span className="text-gray-400 text-xs">Filter:</span>
                   <button
                     onClick={() => setSecurityOnly(false)}
-                    className={`px-2.5 py-1 rounded-lg font-medium text-xs transition-all ${
+                    className={`px-2.5 py-0.5 rounded-lg font-medium text-xs transition-all cursor-pointer ${
                       !securityOnly ? 'bg-blue-600 text-white shadow-sm' : 'bg-white/5 text-gray-400 hover:text-white'
                     }`}
                   >
@@ -1405,7 +1595,7 @@ export default function PackageManager() {
                   </button>
                   <button
                     onClick={() => setSecurityOnly(true)}
-                    className={`px-2.5 py-1 rounded-lg font-medium text-xs flex items-center space-x-1 transition-all ${
+                    className={`px-2.5 py-0.5 rounded-lg font-medium text-xs flex items-center space-x-1 transition-all cursor-pointer ${
                       securityOnly ? 'bg-amber-600 text-white shadow-sm' : 'bg-white/5 text-gray-400 hover:text-white'
                     }`}
                   >
@@ -1413,14 +1603,8 @@ export default function PackageManager() {
                     <span>Security Patches ({securityUpgrades.length})</span>
                   </button>
                 </div>
-
-                {selectedPackages.size > 0 && (
-                  <span className="text-gray-400 text-xs font-mono">
-                    {selectedPackages.size} selected
-                  </span>
-                )}
-              </div>
-            )}
+              )}
+            </div>
 
             {/* Table Container */}
             <div className="flex-1 overflow-y-auto overflow-x-auto scrollbar-thin">
@@ -1436,10 +1620,58 @@ export default function PackageManager() {
                         title="Select All"
                       />
                     </th>
-                    <th className="py-2.5 px-3">Package Name</th>
-                    <th className="py-2.5 px-3 w-44">Installed Version</th>
-                    <th className="py-2.5 px-3 w-24">Arch</th>
-                    <th className="py-2.5 px-3 w-28">Size</th>
+                    <th 
+                      className="py-2.5 px-3 cursor-pointer hover:text-white transition-colors"
+                      onClick={() => handleSort('name')}
+                    >
+                      <div className="flex items-center space-x-1">
+                        <span>Package Name</span>
+                        {sortField === 'name' ? (
+                          sortDirection === 'asc' ? <ArrowUp className="w-3 h-3 text-blue-400" /> : <ArrowDown className="w-3 h-3 text-blue-400" />
+                        ) : (
+                          <ArrowUpDown className="w-3 h-3 opacity-30" />
+                        )}
+                      </div>
+                    </th>
+                    <th 
+                      className="py-2.5 px-3 w-48 cursor-pointer hover:text-white transition-colors"
+                      onClick={() => handleSort('version')}
+                    >
+                      <div className="flex items-center space-x-1">
+                        <span>Installed Version</span>
+                        {sortField === 'version' ? (
+                          sortDirection === 'asc' ? <ArrowUp className="w-3 h-3 text-blue-400" /> : <ArrowDown className="w-3 h-3 text-blue-400" />
+                        ) : (
+                          <ArrowUpDown className="w-3 h-3 opacity-30" />
+                        )}
+                      </div>
+                    </th>
+                    <th 
+                      className="py-2.5 px-3 w-24 cursor-pointer hover:text-white transition-colors"
+                      onClick={() => handleSort('arch')}
+                    >
+                      <div className="flex items-center space-x-1">
+                        <span>Arch</span>
+                        {sortField === 'arch' ? (
+                          sortDirection === 'asc' ? <ArrowUp className="w-3 h-3 text-blue-400" /> : <ArrowDown className="w-3 h-3 text-blue-400" />
+                        ) : (
+                          <ArrowUpDown className="w-3 h-3 opacity-30" />
+                        )}
+                      </div>
+                    </th>
+                    <th 
+                      className="py-2.5 px-3 w-28 cursor-pointer hover:text-white transition-colors"
+                      onClick={() => handleSort('size')}
+                    >
+                      <div className="flex items-center space-x-1">
+                        <span>Size</span>
+                        {sortField === 'size' ? (
+                          sortDirection === 'asc' ? <ArrowUp className="w-3 h-3 text-blue-400" /> : <ArrowDown className="w-3 h-3 text-blue-400" />
+                        ) : (
+                          <ArrowUpDown className="w-3 h-3 opacity-30" />
+                        )}
+                      </div>
+                    </th>
                     <th className="py-2.5 px-3">Description</th>
                     <th className="py-2.5 px-3 text-right w-36">Actions</th>
                   </tr>
@@ -1497,6 +1729,12 @@ export default function PackageManager() {
                           <td className="py-2 px-3 font-mono font-bold text-white flex items-center space-x-2">
                             <Package className="w-3.5 h-3.5 text-blue-400 shrink-0" />
                             <span className="truncate max-w-xs">{pkg.name}</span>
+                            {pkg.held && (
+                              <span className="px-1.5 py-0.2 rounded text-[9px] bg-purple-500/20 text-purple-300 font-sans font-bold border border-purple-500/30 flex items-center space-x-0.5">
+                                <Pin className="w-2.5 h-2.5 inline" />
+                                <span>HELD</span>
+                              </span>
+                            )}
                             {isSecurity && (
                               <span className="px-1.5 py-0.2 rounded text-[9px] bg-amber-500/20 text-amber-300 font-sans font-bold border border-amber-500/30">
                                 SECURITY
@@ -1526,7 +1764,7 @@ export default function PackageManager() {
                                   handleUpgradeSingle(pkg.name);
                                 }}
                                 disabled={isBusy}
-                                className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 text-[11px] font-semibold transition-all active:scale-95 disabled:opacity-50"
+                                className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 text-[11px] font-semibold transition-all active:scale-95 disabled:opacity-50 cursor-pointer"
                                 title="Update this package specifically"
                               >
                                 {isBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : 'Update'}
@@ -1538,7 +1776,7 @@ export default function PackageManager() {
                                 handleRequestUninstall(pkg.name);
                               }}
                               disabled={isBusy}
-                              className="p-1 rounded-lg hover:bg-rose-500/20 text-gray-400 hover:text-rose-400 transition-colors disabled:opacity-50"
+                              className="p-1 rounded-lg hover:bg-rose-500/20 text-gray-400 hover:text-rose-400 transition-colors disabled:opacity-50 cursor-pointer"
                               title="Uninstall Package"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
@@ -1584,7 +1822,7 @@ export default function PackageManager() {
                     <button
                       onClick={handleBatchUpgrade}
                       disabled={!!actionInProgress}
-                      className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-semibold text-xs transition-all active:scale-95 disabled:opacity-50 flex items-center space-x-1"
+                      className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-semibold text-xs transition-all active:scale-95 disabled:opacity-50 flex items-center space-x-1 cursor-pointer"
                     >
                       <ArrowUpCircle className="w-3.5 h-3.5" />
                       <span>Upgrade Selected ({selectedPackages.size})</span>
@@ -1594,7 +1832,7 @@ export default function PackageManager() {
                   <button
                     onClick={() => setBatchUninstallModal(true)}
                     disabled={!!actionInProgress}
-                    className="px-3 py-1.5 rounded-xl bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/30 font-semibold text-xs transition-all active:scale-95 disabled:opacity-50 flex items-center space-x-1"
+                    className="px-3 py-1.5 rounded-xl bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/30 font-semibold text-xs transition-all active:scale-95 disabled:opacity-50 flex items-center space-x-1 cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                     <span>Uninstall Selected ({selectedPackages.size})</span>
@@ -1602,7 +1840,7 @@ export default function PackageManager() {
 
                   <button
                     onClick={() => setSelectedPackages(new Set())}
-                    className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white text-xs transition-colors"
+                    className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white text-xs transition-colors cursor-pointer"
                   >
                     Deselect All
                   </button>
@@ -1634,7 +1872,7 @@ export default function PackageManager() {
                 <button
                   type="submit"
                   disabled={searchingOnline || !onlineQuery.trim()}
-                  className="px-4 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold transition-all active:scale-95 flex items-center space-x-1.5"
+                  className="px-4 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold transition-all active:scale-95 flex items-center space-x-1.5 cursor-pointer"
                 >
                   {searchingOnline ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
                   <span>{searchingOnline ? 'Searching...' : 'Search'}</span>
@@ -1689,7 +1927,7 @@ export default function PackageManager() {
                             <button
                               onClick={() => handleRequestUninstall(p.name)}
                               disabled={isBusy}
-                              className="text-gray-500 hover:text-rose-400 p-1"
+                              className="text-gray-500 hover:text-rose-400 p-1 cursor-pointer"
                               title="Uninstall"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
@@ -1781,6 +2019,31 @@ export default function PackageManager() {
             <span>Inspect in Terminal</span>
           </button>
 
+          {/* Hold / Unhold Version Lock */}
+          {contextMenu.pkg.held ? (
+            <button
+              onClick={() => {
+                handleUnholdPackage(contextMenu.pkg.name);
+                setContextMenu(null);
+              }}
+              className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-purple-600/30 text-purple-300 hover:text-purple-200 flex items-center space-x-2 transition-colors cursor-pointer"
+            >
+              <PinOff className="w-3.5 h-3.5 text-purple-400" />
+              <span>Release Hold (Allow Upgrades)</span>
+            </button>
+          ) : (
+            <button
+              onClick={() => {
+                handleHoldPackage(contextMenu.pkg.name);
+                setContextMenu(null);
+              }}
+              className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-purple-600/30 text-purple-300 hover:text-purple-200 flex items-center space-x-2 transition-colors cursor-pointer"
+            >
+              <Pin className="w-3.5 h-3.5 text-purple-400" />
+              <span>Hold Package (Lock Version)</span>
+            </button>
+          )}
+
           <div className="my-1 border-t border-white/10" />
 
           {contextMenu.pkg.upgradable ? (
@@ -1832,11 +2095,18 @@ export default function PackageManager() {
                   <Package className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="font-bold text-base text-white">{inspectPkg.name}</h3>
+                  <div className="flex items-center space-x-2">
+                    <h3 className="font-bold text-base text-white">{inspectPkg.name}</h3>
+                    {inspectPkg.held && (
+                      <span className="px-1.5 py-0.2 rounded text-[9px] bg-purple-500/20 text-purple-300 font-sans font-bold border border-purple-500/30">
+                        HELD
+                      </span>
+                    )}
+                  </div>
                   <span className="text-xs text-gray-400 font-mono">v{inspectPkg.version} ({inspectPkg.arch})</span>
                 </div>
               </div>
-              <button onClick={() => setInspectPkg(null)} className="p-1 hover:bg-white/10 rounded-lg text-gray-400 hover:text-white">
+              <button onClick={() => { setInspectPkg(null); setDepPreview(null); }} className="p-1 hover:bg-white/10 rounded-lg text-gray-400 hover:text-white cursor-pointer">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -1859,6 +2129,18 @@ export default function PackageManager() {
                   <span className="text-gray-200 font-semibold">{inspectPkg.arch}</span>
                 </div>
               </div>
+
+              {depPreview && depPreview.pkg === inspectPkg.name && depPreview.action === 'remove' && (
+                <div>
+                  <label className="text-amber-300 block font-medium mb-1 flex items-center space-x-1">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Dependency Removal Simulation</span>
+                  </label>
+                  <div className="bg-black/50 border border-amber-500/30 rounded-xl p-3 max-h-36 overflow-y-auto font-mono text-[11px] text-amber-100 whitespace-pre-wrap">
+                    {depPreview.loading ? 'Simulating dependency removal...' : depPreview.output}
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="flex justify-between items-center pt-3 border-t border-white/10">
@@ -1875,7 +2157,7 @@ export default function PackageManager() {
                   openApp('terminal', 'Terminal');
                   setInspectPkg(null);
                 }}
-                className="px-3.5 py-2 rounded-xl text-xs bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white flex items-center space-x-1.5"
+                className="px-3.5 py-2 rounded-xl text-xs bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white flex items-center space-x-1.5 cursor-pointer"
               >
                 <Terminal className="w-3.5 h-3.5" />
                 <span>Open in Terminal</span>
@@ -1896,7 +2178,7 @@ export default function PackageManager() {
                   Uninstall
                 </button>
                 <button
-                  onClick={() => setInspectPkg(null)}
+                  onClick={() => { setInspectPkg(null); setDepPreview(null); }}
                   className="px-4 py-2 rounded-xl text-xs bg-blue-600 hover:bg-blue-500 text-white font-semibold shadow-md cursor-pointer"
                 >
                   Close
@@ -1923,6 +2205,7 @@ export default function PackageManager() {
               handleInstallPackage(manualPkgInput.trim());
               setManualPkgInput('');
               setInputValidationErr(null);
+              setDepPreview(null);
             }}
             className="bg-[#181a2c] border border-white/15 rounded-3xl w-full max-w-md p-6 shadow-2xl space-y-4"
           >
@@ -1931,7 +2214,7 @@ export default function PackageManager() {
                 <Package className="w-4 h-4 text-blue-400" />
                 <span>Install Custom Linux Package</span>
               </div>
-              <button type="button" onClick={() => { setShowInstallModal(false); setInputValidationErr(null); }} className="p-1 hover:bg-white/10 rounded-lg text-gray-400 hover:text-white">
+              <button type="button" onClick={() => { setShowInstallModal(false); setInputValidationErr(null); setDepPreview(null); }} className="p-1 hover:bg-white/10 rounded-lg text-gray-400 hover:text-white cursor-pointer">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -1958,13 +2241,13 @@ export default function PackageManager() {
                   <span>{inputValidationErr}</span>
                 </span>
               ) : (
-                <span className="text-[10px] text-gray-500 mt-1 block">
-                  Will execute native package installer ({pkgManager === 'dnf' ? 'dnf install -y' : pkgManager === 'pacman' ? 'pacman -S' : pkgManager === 'apk' ? 'apk add' : 'apt-get install -y'})
+                <span className="text-[10px] text-gray-500 mt-1 block font-mono">
+                  Synthesizes: {buildInstallCommand(pkgManager as SupportedPackageManager, manualPkgInput.trim() || 'package')}
                 </span>
               )}
             </div>
 
-            {depPreview && (
+            {depPreview && depPreview.pkg === manualPkgInput.trim() && depPreview.action === 'install' && (
               <div className="bg-black/50 border border-amber-500/30 rounded-xl p-3 max-h-44 overflow-y-auto font-mono text-[11px] text-amber-100 whitespace-pre-wrap">
                 {depPreview.loading ? 'Simulating dependency resolution...' : depPreview.output}
               </div>
@@ -2173,7 +2456,7 @@ export default function PackageManager() {
 
                 <button 
                   onClick={handleCloseExecModal} 
-                  className="p-1 hover:bg-white/10 rounded-lg text-gray-400 hover:text-white transition-colors"
+                  className="p-1 hover:bg-white/10 rounded-lg text-gray-400 hover:text-white transition-colors cursor-pointer"
                   title="Close Window"
                 >
                   <X className="w-4 h-4" />
@@ -2245,6 +2528,19 @@ export default function PackageManager() {
               </div>
 
               <div className="flex items-center space-x-2">
+                {execModal.status === 'running' && execModal.operationType === 'batch' && (
+                  <button
+                    onClick={() => {
+                      batchAbortRef.current = true;
+                      setActionNotice({ text: 'Stopping batch queue after current item completes...', isError: false });
+                    }}
+                    className="px-3.5 py-1.5 bg-rose-600/80 hover:bg-rose-600 text-white rounded-xl text-xs font-semibold flex items-center space-x-1 cursor-pointer transition-all active:scale-95 shadow-md"
+                  >
+                    <Ban className="w-3.5 h-3.5" />
+                    <span>Stop Queue</span>
+                  </button>
+                )}
+
                 {execModal.status === 'failed' && (
                   <button
                     onClick={() => {

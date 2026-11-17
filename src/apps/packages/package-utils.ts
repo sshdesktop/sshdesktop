@@ -2,7 +2,8 @@
  * Package Manager - Enterprise Utility Suite
  * 
  * Provides robust Linux package name validation, multi-distro lock detection,
- * batch queue execution, export to JSON/Text/Bash, and system cleanup command synthesis.
+ * batch queue execution, export to JSON/CSV/Markdown/Text/Bash, column sorting,
+ * byte size parsing, inventory statistics, and system maintenance synthesis.
  */
 
 export interface ValidationResult {
@@ -19,9 +20,12 @@ export interface PackageItemLike {
   upgradable?: boolean;
   newVersion?: string;
   section?: string;
+  held?: boolean;
 }
 
 export type SupportedPackageManager = 'apt' | 'dnf' | 'yum' | 'pacman' | 'zypper' | 'apk' | 'unknown';
+export type PackageSortField = 'name' | 'version' | 'arch' | 'size' | 'status';
+export type SortDirection = 'asc' | 'desc';
 
 /**
  * Validates a package name against standard POSIX/Debian/RPM/Arch/Alpine naming conventions.
@@ -52,6 +56,41 @@ export function validatePackageName(name: string): ValidationResult {
   }
 
   return { valid: true };
+}
+
+/**
+ * Validates and deduplicates a batch array of package names.
+ */
+export interface BatchPackageValidation {
+  valid: boolean;
+  validPackages: string[];
+  invalidPackages: { name: string; error: string }[];
+}
+
+export function validateBatchPackages(packages: string[]): BatchPackageValidation {
+  const seen = new Set<string>();
+  const validPackages: string[] = [];
+  const invalidPackages: { name: string; error: string }[] = [];
+
+  for (const raw of packages) {
+    const s = (raw || '').trim();
+    if (!s) continue;
+    if (seen.has(s)) continue;
+    seen.add(s);
+
+    const res = validatePackageName(s);
+    if (res.valid) {
+      validPackages.push(s);
+    } else {
+      invalidPackages.push({ name: s, error: res.error || 'Invalid package name' });
+    }
+  }
+
+  return {
+    valid: invalidPackages.length === 0,
+    validPackages,
+    invalidPackages
+  };
 }
 
 /**
@@ -195,6 +234,280 @@ export function isSecurityRelatedUpdate(pkg: PackageItemLike): boolean {
     combined.includes('esm') ||
     combined.includes('patch')
   );
+}
+
+/**
+ * Parses human-readable package size strings into absolute numeric bytes.
+ * Handles "14.2 MB", "450 KB", "1.2 GB", "512 B", etc.
+ */
+export function parsePackageSizeBytes(sizeStr?: string): number {
+  if (!sizeStr) return 0;
+  const s = String(sizeStr).trim().toLowerCase();
+  if (s === '—' || s === '-' || s === 'unknown' || s === '0' || s === '') return 0;
+
+  const match = s.match(/^([\d.]+)\s*(gb|mb|kb|k|m|g|b|bytes)?$/);
+  if (!match) {
+    const fallback = parseFloat(s);
+    return isNaN(fallback) ? 0 : fallback;
+  }
+
+  const val = parseFloat(match[1]);
+  if (isNaN(val) || val <= 0) return 0;
+  const unit = match[2] || 'b';
+
+  switch (unit) {
+    case 'gb':
+    case 'g':
+      return Math.round(val * 1024 * 1024 * 1024);
+    case 'mb':
+    case 'm':
+      return Math.round(val * 1024 * 1024);
+    case 'kb':
+    case 'k':
+      return Math.round(val * 1024);
+    case 'b':
+    case 'bytes':
+    default:
+      return Math.round(val);
+  }
+}
+
+/**
+ * Formats numeric byte values into human-readable size notation.
+ */
+export function formatPackageSizeBytes(bytes: number): string {
+  if (isNaN(bytes) || bytes <= 0) return '—';
+  if (bytes >= 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+  }
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toFixed(0)} KB`;
+  }
+  return `${bytes} B`;
+}
+
+/**
+ * Compares two package version strings naturally with numeric sub-segment awareness.
+ */
+export function comparePackageVersions(vA: string = '', vB: string = ''): number {
+  return vA.localeCompare(vB, undefined, { numeric: true, sensitivity: 'base' });
+}
+
+/**
+ * Sorts package lists deterministically across names, versions, arch, size, and status.
+ */
+export function sortPackages<T extends PackageItemLike>(
+  packages: T[],
+  field: PackageSortField,
+  direction: SortDirection = 'asc'
+): T[] {
+  const factor = direction === 'asc' ? 1 : -1;
+  const clone = [...packages];
+
+  return clone.sort((a, b) => {
+    switch (field) {
+      case 'name':
+        return factor * a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+      case 'version':
+        return factor * comparePackageVersions(a.version, b.version);
+      case 'arch': {
+        const archA = (a.arch || '').toLowerCase();
+        const archB = (b.arch || '').toLowerCase();
+        return factor * archA.localeCompare(archB);
+      }
+      case 'size': {
+        const sizeA = parsePackageSizeBytes(a.size);
+        const sizeB = parsePackageSizeBytes(b.size);
+        if (sizeA !== sizeB) return factor * (sizeA - sizeB);
+        return a.name.localeCompare(b.name);
+      }
+      case 'status': {
+        const weightA = a.upgradable ? (isSecurityRelatedUpdate(a) ? 2 : 1) : 0;
+        const weightB = b.upgradable ? (isSecurityRelatedUpdate(b) ? 2 : 1) : 0;
+        if (weightA !== weightB) return factor * (weightB - weightA);
+        return a.name.localeCompare(b.name);
+      }
+      default:
+        return 0;
+    }
+  });
+}
+
+/**
+ * Calculates aggregate inventory statistics including total disk footprint and pending CVE patches.
+ */
+export interface PackageInventoryStats {
+  totalPackages: number;
+  upgradableCount: number;
+  securityCount: number;
+  totalSizeBytes: number;
+  formattedTotalSize: string;
+}
+
+export function calculatePackageInventoryStats(packages: PackageItemLike[]): PackageInventoryStats {
+  let upgradableCount = 0;
+  let securityCount = 0;
+  let totalSizeBytes = 0;
+
+  for (const p of packages) {
+    if (p.upgradable) {
+      upgradableCount++;
+      if (isSecurityRelatedUpdate(p)) {
+        securityCount++;
+      }
+    }
+    totalSizeBytes += parsePackageSizeBytes(p.size);
+  }
+
+  return {
+    totalPackages: packages.length,
+    upgradableCount,
+    securityCount,
+    totalSizeBytes,
+    formattedTotalSize: formatPackageSizeBytes(totalSizeBytes)
+  };
+}
+
+/**
+ * Synthesizes cross-distro package install commands.
+ */
+export function buildInstallCommand(pm: SupportedPackageManager, pkg: string): string {
+  const safePkg = pkg.replace(/'/g, "'\\''");
+  switch (pm) {
+    case 'dnf':
+      return `dnf install -y '${safePkg}'`;
+    case 'yum':
+      return `yum install -y '${safePkg}'`;
+    case 'pacman':
+      return `pacman -S --noconfirm '${safePkg}'`;
+    case 'zypper':
+      return `zypper --non-interactive in '${safePkg}'`;
+    case 'apk':
+      return `apk add --no-cache '${safePkg}'`;
+    case 'apt':
+    default:
+      return `DEBIAN_FRONTEND=noninteractive apt-get install -y '${safePkg}'`;
+  }
+}
+
+/**
+ * Synthesizes cross-distro single package upgrade or full-system upgrade commands.
+ */
+export function buildUpgradeCommand(pm: SupportedPackageManager, pkg?: string): string {
+  if (!pkg || pkg === 'all') {
+    switch (pm) {
+      case 'dnf':
+        return 'dnf upgrade -y';
+      case 'yum':
+        return 'yum update -y';
+      case 'pacman':
+        return 'pacman -Syu --noconfirm';
+      case 'zypper':
+        return 'zypper --non-interactive dup';
+      case 'apk':
+        return 'apk upgrade --update';
+      case 'apt':
+      default:
+        return 'DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y';
+    }
+  }
+
+  const safePkg = pkg.replace(/'/g, "'\\''");
+  switch (pm) {
+    case 'dnf':
+      return `dnf upgrade -y '${safePkg}'`;
+    case 'yum':
+      return `yum update -y '${safePkg}'`;
+    case 'pacman':
+      return `pacman -S --noconfirm '${safePkg}'`;
+    case 'zypper':
+      return `zypper --non-interactive update '${safePkg}'`;
+    case 'apk':
+      return `apk upgrade '${safePkg}'`;
+    case 'apt':
+    default:
+      return `DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y '${safePkg}'`;
+  }
+}
+
+/**
+ * Synthesizes cross-distro package removal commands.
+ */
+export function buildUninstallCommand(pm: SupportedPackageManager, pkg: string, purge: boolean = false): string {
+  const safePkg = pkg.replace(/'/g, "'\\''");
+  switch (pm) {
+    case 'dnf':
+      return `dnf remove -y '${safePkg}'`;
+    case 'yum':
+      return `yum remove -y '${safePkg}'`;
+    case 'pacman':
+      return `pacman -Rns --noconfirm '${safePkg}'`;
+    case 'zypper':
+      return `zypper --non-interactive rm '${safePkg}'`;
+    case 'apk':
+      return `apk del '${safePkg}'`;
+    case 'apt':
+    default:
+      return purge
+        ? `DEBIAN_FRONTEND=noninteractive apt-get purge -y '${safePkg}'`
+        : `DEBIAN_FRONTEND=noninteractive apt-get remove -y '${safePkg}'`;
+  }
+}
+
+/**
+ * Synthesizes package hold (version pinning) commands to lock package versions from unintended upgrades.
+ */
+export function buildHoldCommand(pm: SupportedPackageManager, pkg: string): string {
+  const safePkg = pkg.replace(/'/g, "'\\''");
+  switch (pm) {
+    case 'dnf':
+      return `dnf versionlock add '${safePkg}'`;
+    case 'yum':
+      return `yum versionlock add '${safePkg}'`;
+    case 'zypper':
+      return `zypper addlock '${safePkg}'`;
+    case 'apt':
+    default:
+      return `apt-mark hold '${safePkg}'`;
+  }
+}
+
+/**
+ * Synthesizes package unhold commands to release version locks.
+ */
+export function buildUnholdCommand(pm: SupportedPackageManager, pkg: string): string {
+  const safePkg = pkg.replace(/'/g, "'\\''");
+  switch (pm) {
+    case 'dnf':
+      return `dnf versionlock delete '${safePkg}'`;
+    case 'yum':
+      return `yum versionlock delete '${safePkg}'`;
+    case 'zypper':
+      return `zypper removelock '${safePkg}'`;
+    case 'apt':
+    default:
+      return `apt-mark unhold '${safePkg}'`;
+  }
+}
+
+/**
+ * Generates inspection script to list held/locked packages.
+ */
+export function buildListHeldCommand(pm: SupportedPackageManager): string {
+  switch (pm) {
+    case 'dnf':
+      return 'dnf versionlock list 2>/dev/null || true';
+    case 'yum':
+      return 'yum versionlock list 2>/dev/null || true';
+    case 'zypper':
+      return 'zypper locks 2>/dev/null || true';
+    case 'apt':
+    default:
+      return 'apt-mark showhold 2>/dev/null || true';
+  }
 }
 
 /**
@@ -371,6 +684,78 @@ export function resolveCuratedPackageForDistro(
 }
 
 /**
+ * Sanitizes CSV field values against Spreadsheet Formula Injection (CSV DDE attacks).
+ * Prefixes cells starting with '=', '+', '-', '@', '\t', '\r' with a neutralizing single-quote.
+ */
+export function sanitizeCsvCell(val: any): string {
+  if (val === null || val === undefined) return '""';
+  let str = String(val);
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  return `"${str.replace(/"/g, '""')}"`;
+}
+
+/**
+ * Exports installed packages to RFC 4180 CSV format with Formula Injection protection.
+ */
+export function exportPackagesToCsv(packages: PackageItemLike[], host: string = 'remote-host'): string {
+  const headers = ['Package Name', 'Installed Version', 'Architecture', 'Size', 'Status', 'New Version', 'Description', 'Host'];
+  const rows: string[] = [headers.join(',')];
+
+  for (const p of packages) {
+    const status = p.upgradable ? (isSecurityRelatedUpdate(p) ? 'SECURITY_UPGRADE' : 'UPGRADABLE') : 'INSTALLED';
+    const row = [
+      sanitizeCsvCell(p.name),
+      sanitizeCsvCell(p.version),
+      sanitizeCsvCell(p.arch || 'unknown'),
+      sanitizeCsvCell(p.size || '—'),
+      sanitizeCsvCell(status),
+      sanitizeCsvCell(p.newVersion || ''),
+      sanitizeCsvCell(p.description || ''),
+      sanitizeCsvCell(host),
+    ];
+    rows.push(row.join(','));
+  }
+
+  return rows.join('\r\n');
+}
+
+/**
+ * Exports installed packages to Markdown table format for audits.
+ */
+export function exportPackagesToMarkdown(
+  packages: PackageItemLike[],
+  host: string = 'remote-host',
+  pm: string = 'apt'
+): string {
+  const stats = calculatePackageInventoryStats(packages);
+  const lines: string[] = [
+    `# Linux Package Inventory Report`,
+    ``,
+    `- **Host**: \`${host}\``,
+    `- **Package Manager**: \`${pm.toUpperCase()}\``,
+    `- **Exported At**: ${new Date().toISOString()}`,
+    `- **Total Packages**: ${stats.totalPackages}`,
+    `- **Total Disk Footprint**: ${stats.formattedTotalSize}`,
+    `- **Pending Upgrades**: ${stats.upgradableCount} (${stats.securityCount} security advisories)`,
+    ``,
+    `| Package Name | Version | Arch | Size | Status | Description |`,
+    `| :--- | :--- | :---: | :---: | :---: | :--- |`
+  ];
+
+  for (const p of packages) {
+    const status = p.upgradable 
+      ? (isSecurityRelatedUpdate(p) ? '⚠️ Security' : '⬆️ Upgradable')
+      : '✅ Installed';
+    const cleanDesc = (p.description || '—').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+    lines.push(`| \`${p.name}\` | ${p.version} | ${p.arch || '—'} | ${p.size || '—'} | ${status} | ${cleanDesc} |`);
+  }
+
+  return lines.join('\n');
+}
+
+/**
  * Exports installed packages list to formatted JSON.
  */
 export function exportPackagesToJson(
@@ -391,6 +776,7 @@ export function exportPackagesToJson(
       description: p.description || '',
       upgradable: !!p.upgradable,
       newVersion: p.newVersion || null,
+      held: !!p.held
     }))
   };
 
@@ -411,7 +797,7 @@ export function exportPackagesToScript(
   packages: PackageItemLike[],
   pm: SupportedPackageManager
 ): string {
-  const names = packages.map(p => p.name).filter(Boolean);
+  const names = packages.map(p => (p.name || '').trim()).filter(Boolean);
   const lines: string[] = [
     '#!/usr/bin/env bash',
     '# SSH Desktop - Automated Package Restore Script',
@@ -423,19 +809,26 @@ export function exportPackagesToScript(
     'echo "==> Restoring system packages..."',
   ];
 
+  if (names.length === 0) {
+    lines.push('echo "No packages to install."');
+    return lines.join('\n');
+  }
+
+  const packageListStr = names.join(' ');
+
   if (pm === 'dnf') {
-    lines.push(`sudo dnf install -y ${names.join(' ')}`);
+    lines.push(`sudo dnf install -y ${packageListStr}`);
   } else if (pm === 'yum') {
-    lines.push(`sudo yum install -y ${names.join(' ')}`);
+    lines.push(`sudo yum install -y ${packageListStr}`);
   } else if (pm === 'pacman') {
-    lines.push(`sudo pacman -S --noconfirm ${names.join(' ')}`);
+    lines.push(`sudo pacman -S --noconfirm ${packageListStr}`);
   } else if (pm === 'zypper') {
-    lines.push(`sudo zypper --non-interactive in ${names.join(' ')}`);
+    lines.push(`sudo zypper --non-interactive in ${packageListStr}`);
   } else if (pm === 'apk') {
-    lines.push(`sudo apk add --no-cache ${names.join(' ')}`);
+    lines.push(`sudo apk add --no-cache ${packageListStr}`);
   } else {
     lines.push(`sudo DEBIAN_FRONTEND=noninteractive apt-get update`);
-    lines.push(`sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ${names.join(' ')}`);
+    lines.push(`sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ${packageListStr}`);
   }
 
   lines.push('');
