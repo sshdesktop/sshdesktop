@@ -12,6 +12,15 @@ const secUtilsOutFile = path.join(tempOutDir, 'security-utils.mjs');
 const dockerSvcOutFile = path.join(tempOutDir, 'docker-service.mjs');
 const certbotOutFile = path.join(tempOutDir, 'certbot-service.mjs');
 const serviceUtilsOutFile = path.join(tempOutDir, 'service-utils.mjs');
+const monitorUtilsOutFile = path.join(tempOutDir, 'monitor-utils.mjs');
+
+await build({
+  entryPoints: [path.resolve('src/apps/monitor/monitor-utils.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'browser',
+  outfile: monitorUtilsOutFile,
+});
 
 await build({
   entryPoints: [path.resolve('src/apps/services/service-utils.ts')],
@@ -115,6 +124,7 @@ const secUtils = await import(pathToFileURL(secUtilsOutFile).href);
 const dockerSvc = await import(pathToFileURL(dockerSvcOutFile).href);
 const certbotSvc = await import(pathToFileURL(certbotOutFile).href);
 const serviceUtils = await import(pathToFileURL(serviceUtilsOutFile).href);
+const monitorUtils = await import(pathToFileURL(monitorUtilsOutFile).href);
 
 test('getStoredSession scrubs legacy bearer tokens and expired sessions from storage', () => {
   mockLocalStorage.clear();
@@ -374,4 +384,137 @@ test('service-utils validates unit names, escapes POSIX arguments, and builds at
   const deleteCmd = serviceUtils.buildDeleteServiceCommand('custom-worker');
   assert.match(deleteCmd, /systemctl stop 'custom-worker\.service'/);
   assert.match(deleteCmd, /systemctl daemon-reload/);
+});
+
+test('monitor-utils validates signals, protects critical system processes, computes hierarchy, and exports data', () => {
+  // 1. Signal validation
+  assert.equal(monitorUtils.isValidSignal('SIGTERM'), true);
+  assert.equal(monitorUtils.isValidSignal('sigkill'), true);
+  assert.equal(monitorUtils.isValidSignal('SIGSTOP'), true);
+  assert.equal(monitorUtils.isValidSignal('SIGCONT'), true);
+  assert.equal(monitorUtils.isValidSignal('SIGHUP'), true);
+  assert.equal(monitorUtils.isValidSignal('INVALID_SIG'), false);
+  assert.equal(monitorUtils.isValidSignal('; rm -rf /'), false);
+
+  // 2. Critical process protection
+  assert.equal(monitorUtils.isCriticalSystemProcess(1, 'systemd'), true);
+  assert.equal(monitorUtils.isCriticalSystemProcess(2, 'kthreadd'), true);
+  assert.equal(monitorUtils.isCriticalSystemProcess(1045, 'sshd'), true);
+  assert.equal(monitorUtils.isCriticalSystemProcess(9999, 'nginx'), false);
+  assert.equal(monitorUtils.isCriticalSystemProcess(8888, 'node'), false);
+
+  // 3. Process fixtures
+  const procs = [
+    {
+      pid: 1,
+      ppid: 0,
+      name: 'systemd',
+      user: 'root',
+      cpu: 0.2,
+      mem: 0.5,
+      vsz: '160 MB',
+      rss: '12 MB',
+      status: 'S',
+      command: '/sbin/init',
+      cpuTime: '00:01:23',
+      threads: 1,
+      energyImpact: 0.3,
+      diskRead: 0,
+      diskWrite: 0,
+      netSent: 0,
+      netRcvd: 0,
+    },
+    {
+      pid: 100,
+      ppid: 1,
+      name: 'docker',
+      user: 'root',
+      cpu: 6.5,
+      mem: 8.0,
+      vsz: '800 MB',
+      rss: '120 MB',
+      status: 'S',
+      command: '/usr/bin/dockerd',
+      cpuTime: '00:05:40',
+      threads: 14,
+      energyImpact: 9.7,
+      diskRead: 1.2,
+      diskWrite: 0.8,
+      netSent: 0.2,
+      netRcvd: 0.5,
+    },
+    {
+      pid: 200,
+      ppid: 100,
+      name: 'node-worker',
+      user: 'nodeapp',
+      cpu: 1.5,
+      mem: 2.5,
+      vsz: '400 MB',
+      rss: '60 MB',
+      status: 'R',
+      command: 'node /app/server.js',
+      cpuTime: '00:02:10',
+      threads: 8,
+      energyImpact: 2.2,
+      diskRead: 0.4,
+      diskWrite: 0.2,
+      netSent: 0.1,
+      netRcvd: 0.3,
+    },
+  ];
+
+  // 4. Category filtering
+  const allFiltered = monitorUtils.filterProcesses(procs, '', 'all');
+  assert.equal(allFiltered.length, 3);
+
+  const rootFiltered = monitorUtils.filterProcesses(procs, '', 'root');
+  assert.equal(rootFiltered.length, 2);
+
+  const highCpuFiltered = monitorUtils.filterProcesses(procs, '', 'high-cpu');
+  assert.equal(highCpuFiltered.length, 1);
+  assert.equal(highCpuFiltered[0].pid, 100);
+
+  const searchFiltered = monitorUtils.filterProcesses(procs, 'worker', 'all');
+  assert.equal(searchFiltered.length, 1);
+  assert.equal(searchFiltered[0].pid, 200);
+
+  // 5. Hierarchy tree building
+  const expanded = new Set([1, 100]);
+  const tree = monitorUtils.buildProcessTree(procs, expanded, '');
+  assert.equal(tree.length, 3);
+  assert.equal(tree[0].pid, 1);
+  assert.equal(tree[0].depth, 0);
+  assert.equal(tree[1].pid, 100);
+  assert.equal(tree[1].depth, 1);
+  assert.equal(tree[2].pid, 200);
+  assert.equal(tree[2].depth, 2);
+  // Aggregate subtree CPU on root: 0.2 + 6.5 + 1.5 = 8.2
+  assert.equal(tree[0].totalSubtreeCpu, 8.2);
+
+  // When parent (100) is collapsed, child (200) should be hidden
+  const collapsedTree = monitorUtils.buildProcessTree(procs, new Set([1]), '');
+  assert.equal(collapsedTree.length, 2);
+
+  // 6. CSV & JSON snapshot export
+  const csv = monitorUtils.exportProcessesCsv(procs, 'prod-web-01');
+  assert.match(csv, /# SSH Desktop Activity Monitor Export/);
+  assert.match(csv, /PID,PPID,Name,User,CPU_Percent/);
+  assert.match(csv, /100,1,"?docker"?,"?root"?,6\.5/);
+
+  const jsonStr = monitorUtils.exportSystemSnapshotJson(
+    { hostname: 'prod-01', cpuPercent: 12, ramPercent: 45, uptime: '3d 4h' },
+    procs,
+    [{ mount_point: '/', filesystem: 'ext4', total: 1000, used: 400, available: 600, percent: 40 }],
+    [{ name: 'eth0', ip: '10.0.0.1', mac: '00:11:22', rx_bytes: 5000, tx_bytes: 2000 }]
+  );
+  const parsed = JSON.parse(jsonStr);
+  assert.equal(parsed.system.hostname, 'prod-01');
+  assert.equal(parsed.topProcesses.length, 3);
+
+  // 7. Throughput formatting
+  assert.equal(monitorUtils.formatThroughput(0), '0 KB/s');
+  assert.equal(monitorUtils.formatThroughput(512), '512 KB/s');
+  assert.equal(monitorUtils.formatThroughput(2048), '2.0 MB/s');
+  assert.equal(monitorUtils.formatThroughput(2097152), '2.00 GB/s');
 });

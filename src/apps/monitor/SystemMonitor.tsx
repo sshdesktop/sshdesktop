@@ -1,22 +1,35 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { 
-  AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, BarChart, Bar, Cell 
+  AreaChart, Area, YAxis, Tooltip, ResponsiveContainer, BarChart, Bar, Cell, XAxis 
 } from 'recharts';
 import { 
-  Cpu, MemoryStick, HardDrive, Wifi, Server, Clock, Activity, 
-  Search, RefreshCw, Layers, ArrowDown, ArrowUp, Zap, Database,
-  Info, X, AlertTriangle, Shield, Check, Flame, Battery, Terminal,
-  Sliders, ChevronUp, ChevronDown, CheckCircle2, RotateCcw,
-  Copy, Play, Pause, Square, AlertOctagon, ExternalLink, HardDriveDownload,
-  HardDriveUpload, Loader2, ListFilter
+  Cpu, MemoryStick, HardDrive, Wifi, Server, Activity, 
+  Search, RefreshCw, ArrowDown, ArrowUp, Zap,
+  Info, X, AlertTriangle, Flame, Terminal,
+  Sliders, ChevronUp, ChevronDown, CheckCircle2,
+  Copy, Play, Pause, AlertOctagon,
+  Loader2, FolderTree, List, Download,
+  FileSpreadsheet, FileJson, ChevronRight, Filter, PlayCircle, PauseCircle
 } from 'lucide-react';
 import { useConnectionStore, useEditorStore } from '../../lib/store';
 import { useWindowManager } from '../../lib/hooks/useWindowManager';
 import { 
   systemGetStats, systemGetDisks, systemGetNetwork, 
-  processList, processKill, processRenice, sshExec 
+  processList, processKill, processRenice 
 } from '../../lib/tauri-bridge';
 import { PortalContextMenu } from '../../components/PortalContextMenu';
+import {
+  ProcessItem,
+  ProcessTreeNode,
+  ProcessCategoryFilter,
+  SUPPORTED_SIGNALS,
+  isCriticalSystemProcess,
+  filterProcesses,
+  buildProcessTree,
+  exportProcessesCsv,
+  exportSystemSnapshotJson,
+  formatThroughput,
+} from './monitor-utils';
 
 interface HistoryPoint {
   time: string;
@@ -73,33 +86,13 @@ interface NetInterface {
   tx_bytes: number;
 }
 
-interface ProcessItem {
-  pid: number;
-  ppid: number;
-  name: string;
-  user: string;
-  cpu: number;
-  mem: number;
-  vsz: string;
-  rss: string;
-  status: string;
-  command: string;
-  cpuTime: string;
-  threads: number;
-  energyImpact: number;
-  diskRead: number;
-  diskWrite: number;
-  netSent: number;
-  netRcvd: number;
-}
-
 interface ContextMenuState {
   x: number;
   y: number;
   process: ProcessItem;
 }
 
-// Generate realistic initial seed history points with visible wave curves so charts render immediately
+// Generate initial seed history points with visible wave curves so charts render immediately
 const generateInitialHistory = (): HistoryPoint[] => {
   const points: HistoryPoint[] = [];
   const now = Date.now();
@@ -145,15 +138,23 @@ export default function SystemMonitor() {
   const [processes, setProcesses] = useState<ProcessItem[]>([]);
   const [selectedPid, setSelectedPid] = useState<number | null>(null);
   const [search, setSearch] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState<ProcessCategoryFilter>('all');
+  const [viewMode, setViewMode] = useState<'flat' | 'tree'>('flat');
+  const [expandedPids, setExpandedPids] = useState<Set<number>>(() => new Set([1]));
   const [refreshInterval, setRefreshInterval] = useState<number>(5000);
+  const lastIntervalRef = useRef<number>(5000);
   const [isLoading, setIsLoading] = useState(false);
   const [sortKey, setSortKey] = useState<string>('cpu');
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('desc');
+  const [showExportMenu, setShowExportMenu] = useState(false);
   const isFetchingRef = useRef(false);
+  const isMountedRef = useRef(true);
 
   // Modals & Interactive Actions
   const [inspectProc, setInspectProc] = useState<ProcessItem | null>(null);
   const [quitTarget, setQuitTarget] = useState<ProcessItem | null>(null);
+  const [selectedSignal, setSelectedSignal] = useState<string>('SIGTERM');
+  const [criticalConfirmed, setCriticalConfirmed] = useState<boolean>(false);
   const [reniceTarget, setReniceTarget] = useState<ProcessItem | null>(null);
   const [reniceValue, setReniceValue] = useState<number>(0);
   const [showSysInfo, setShowSysInfo] = useState(false);
@@ -198,30 +199,32 @@ export default function SystemMonitor() {
   const { openApp } = useWindowManager();
   const { runTerminalCommand } = useEditorStore();
 
-  // Close context menu on outside click or escape
+  // Lifecycle & unmount protection
   useEffect(() => {
-    const handleCloseMenu = () => setContextMenu(null);
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setContextMenu(null);
-        setQuitTarget(null);
-        setInspectProc(null);
-        setReniceTarget(null);
-        setKillErrorModal(null);
-      }
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  // Close context menu on outside click
+  useEffect(() => {
+    const handleCloseMenu = () => {
+      setContextMenu(null);
+      setShowExportMenu(false);
     };
     window.addEventListener('click', handleCloseMenu);
-    window.addEventListener('keydown', handleKeyDown);
     return () => {
       window.removeEventListener('click', handleCloseMenu);
-      window.removeEventListener('keydown', handleKeyDown);
     };
   }, []);
 
   // Auto-dismiss action notice
   useEffect(() => {
     if (actionNotice) {
-      const timer = setTimeout(() => setActionNotice(null), 3500);
+      const timer = setTimeout(() => {
+        if (isMountedRef.current) setActionNotice(null);
+      }, 3500);
       return () => clearTimeout(timer);
     }
   }, [actionNotice]);
@@ -238,6 +241,8 @@ export default function SystemMonitor() {
         systemGetNetwork(activeConnId),
         processList(activeConnId)
       ]);
+
+      if (!isMountedRef.current) return;
 
       let avgCpu = 0;
       let userCpu = 0;
@@ -291,7 +296,6 @@ export default function SystemMonitor() {
         const ramUsed = stats.ram_used > 0 ? stats.ram_used : Math.round(ramTotal * 0.35);
         const ramCached = stats.ram_cached || Math.round(ramTotal * 0.15);
         const ramFree = stats.ram_free || Math.max(0, ramTotal - ramUsed - ramCached);
-        // Precise RAM percentage with 2 decimals
         const ramPct = parseFloat(((ramUsed / ramTotal) * 100).toFixed(2));
 
         const days = Math.floor((stats.uptime_seconds || 0) / 86400);
@@ -378,7 +382,6 @@ export default function SystemMonitor() {
         }
         prevNetRef.current = { rx: totalRx, tx: totalTx, time: now };
 
-        // Deterministic activity proxies computed from observed CPU & network counters (no synthetic randomness)
         const estimatedDiskRead = Math.round(avgCpu * 0.4);
         const estimatedDiskWrite = Math.round(avgCpu * 0.2);
         const energyScore = parseFloat(((avgCpu * 1.35) + ((rxRate + txRate) * 0.04)).toFixed(1));
@@ -422,7 +425,7 @@ export default function SystemMonitor() {
         }));
       }
 
-      // Map Processes with REAL CPU Time and Threads
+      // Map Processes
       if (rawProcList && Array.isArray(rawProcList)) {
         setProcesses(rawProcList.map((p: any) => {
           const cpuVal = typeof p.cpu_percent === 'number' ? p.cpu_percent : parseFloat(p.cpu_percent) || 0;
@@ -457,11 +460,14 @@ export default function SystemMonitor() {
     } catch (err) {
       console.warn('Activity monitor fetch error:', err);
     } finally {
-      setIsLoading(false);
-      isFetchingRef.current = false;
+      if (isMountedRef.current) {
+        setIsLoading(false);
+        isFetchingRef.current = false;
+      }
     }
   }, [activeConnId, activeServer]);
 
+  // Polling loop
   useEffect(() => {
     fetchData();
     if (refreshInterval > 0) {
@@ -470,17 +476,42 @@ export default function SystemMonitor() {
     }
   }, [fetchData, refreshInterval]);
 
-  // Handle Quit / Kill Process with Sudo Elevation & Error Handling
+  // Immediate refresh on visibility change (re-focusing window/tab)
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (!document.hidden && refreshInterval > 0) {
+        fetchData();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
+  }, [fetchData, refreshInterval]);
+
+  // One-click Pause / Resume Live Polling
+  const togglePolling = useCallback(() => {
+    if (refreshInterval === 0) {
+      const nextInterval = lastIntervalRef.current || 5000;
+      setRefreshInterval(nextInterval);
+      setActionNotice({ text: `Live sampling resumed (${nextInterval / 1000}s).`, isError: false });
+    } else {
+      lastIntervalRef.current = refreshInterval;
+      setRefreshInterval(0);
+      setActionNotice({ text: 'Live metric sampling paused.', isError: false });
+    }
+  }, [refreshInterval]);
+
+  // Handle Signal Dispatch with expectedName verification against PID recycling
   const handleKill = async (signal: string, forceTarget?: ProcessItem) => {
     const target = forceTarget || quitTarget;
     if (!target) return;
     setIsKilling(true);
     try {
-      await processKill(activeConnId, target.pid, signal);
+      await processKill(activeConnId, target.pid, signal, target.name);
       setQuitTarget(null);
       setKillErrorModal(null);
+      setCriticalConfirmed(false);
       setActionNotice({
-        text: `Process "${target.name}" (PID ${target.pid}) terminated successfully.`,
+        text: `Signal ${signal} sent to "${target.name}" (PID ${target.pid}) successfully.`,
         isError: false,
       });
       await fetchData();
@@ -488,11 +519,13 @@ export default function SystemMonitor() {
       const errMsg = err?.message || String(err);
       setKillErrorModal({ proc: target, error: errMsg });
       setActionNotice({
-        text: `Failed to terminate "${target.name}" (PID ${target.pid}): ${errMsg}`,
+        text: `Failed to signal "${target.name}" (PID ${target.pid}): ${errMsg}`,
         isError: true,
       });
     } finally {
-      setIsKilling(false);
+      if (isMountedRef.current) {
+        setIsKilling(false);
+      }
     }
   };
 
@@ -514,7 +547,9 @@ export default function SystemMonitor() {
         isError: true,
       });
     } finally {
-      setIsRenicing(false);
+      if (isMountedRef.current) {
+        setIsRenicing(false);
+      }
     }
   };
 
@@ -523,8 +558,8 @@ export default function SystemMonitor() {
     e.preventDefault();
     e.stopPropagation();
     setSelectedPid(p.pid);
-    const menuWidth = 220;
-    const menuHeight = 280;
+    const menuWidth = 240;
+    const menuHeight = 340;
     const x = Math.min(window.innerWidth - menuWidth, Math.max(10, e.clientX));
     const y = Math.min(window.innerHeight - menuHeight, Math.max(10, e.clientY));
     setContextMenu({ x, y, process: p });
@@ -540,28 +575,164 @@ export default function SystemMonitor() {
     }
   };
 
-  // Filtered & Sorted Processes
-  const processedList = useMemo(() => {
-    return processes
-      .filter(p => 
-        p.name.toLowerCase().includes(search.toLowerCase()) ||
-        p.user.toLowerCase().includes(search.toLowerCase()) ||
-        String(p.pid).includes(search) ||
-        p.command.toLowerCase().includes(search.toLowerCase())
-      )
+  // Flat Sorted Processes
+  const flatProcessedList = useMemo(() => {
+    return filterProcesses(processes, search, categoryFilter, activeServer?.username)
       .sort((a, b) => {
         let valA: any = (a as any)[sortKey];
         let valB: any = (b as any)[sortKey];
         if (typeof valA === 'string') {
           return sortOrder === 'asc' ? valA.localeCompare(valB) : valB.localeCompare(valA);
         }
-        return sortOrder === 'asc' ? valA - valB : valB - valA;
+        return sortOrder === 'asc' ? (valA || 0) - (valB || 0) : (valB || 0) - (valA || 0);
       });
-  }, [processes, search, sortKey, sortOrder]);
+  }, [processes, search, categoryFilter, activeServer?.username, sortKey, sortOrder]);
+
+  // Hierarchical Process Tree
+  const treeProcessedList = useMemo(() => {
+    return buildProcessTree(processes, expandedPids, search, categoryFilter);
+  }, [processes, expandedPids, search, categoryFilter]);
+
+  const displayList: (ProcessItem | ProcessTreeNode)[] = viewMode === 'tree' ? treeProcessedList : flatProcessedList;
 
   const selectedProcess = processes.find(p => p.pid === selectedPid) || null;
 
-  // Calculate Memory Pressure Status (macOS Activity Monitor hallmark)
+  // Toggle tree node expansion
+  const toggleNodeExpansion = (pid: number, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setExpandedPids(prev => {
+      const next = new Set(prev);
+      if (next.has(pid)) {
+        next.delete(pid);
+      } else {
+        next.add(pid);
+      }
+      return next;
+    });
+  };
+
+  const handleExpandAll = () => {
+    const parentPids = new Set<number>();
+    processes.forEach(p => {
+      if (processes.some(child => child.ppid === p.pid)) {
+        parentPids.add(p.pid);
+      }
+    });
+    setExpandedPids(parentPids);
+  };
+
+  const handleCollapseAll = () => {
+    setExpandedPids(new Set());
+  };
+
+  // Export CSV
+  const handleExportCsv = () => {
+    setShowExportMenu(false);
+    try {
+      const csvData = exportProcessesCsv(displayList, liveInfo.hostname || 'server');
+      const blob = new Blob([csvData], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.setAttribute('download', `activity-monitor-processes-${Date.now()}.csv`);
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setActionNotice({ text: 'Process list snapshot exported as CSV.', isError: false });
+    } catch (err: any) {
+      setActionNotice({ text: `Failed to export CSV: ${err.message}`, isError: true });
+    }
+  };
+
+  // Export JSON
+  const handleExportJson = () => {
+    setShowExportMenu(false);
+    try {
+      const jsonData = exportSystemSnapshotJson(liveInfo, processes, disks, netInterfaces);
+      const blob = new Blob([jsonData], { type: 'application/json;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.setAttribute('download', `activity-monitor-snapshot-${Date.now()}.json`);
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setActionNotice({ text: 'System report snapshot exported as JSON.', isError: false });
+    } catch (err: any) {
+      setActionNotice({ text: `Failed to export JSON: ${err.message}`, isError: true });
+    }
+  };
+
+  // Keyboard navigation
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement;
+      const isInput = target && (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA');
+
+      if (e.key === 'Escape') {
+        setContextMenu(null);
+        setQuitTarget(null);
+        setInspectProc(null);
+        setReniceTarget(null);
+        setKillErrorModal(null);
+        setShowSysInfo(false);
+        setShowExportMenu(false);
+        return;
+      }
+
+      if (isInput) return;
+
+      // Spacebar: Pause / resume live sampling
+      if (e.code === 'Space') {
+        e.preventDefault();
+        togglePolling();
+        return;
+      }
+
+      // Arrow Down: Next process
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (displayList.length === 0) return;
+        const currIdx = displayList.findIndex(p => p.pid === selectedPid);
+        const nextIdx = currIdx < displayList.length - 1 ? currIdx + 1 : 0;
+        setSelectedPid(displayList[nextIdx].pid);
+        return;
+      }
+
+      // Arrow Up: Previous process
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (displayList.length === 0) return;
+        const currIdx = displayList.findIndex(p => p.pid === selectedPid);
+        const prevIdx = currIdx > 0 ? currIdx - 1 : displayList.length - 1;
+        setSelectedPid(displayList[prevIdx].pid);
+        return;
+      }
+
+      // Enter: Inspect process
+      if (e.key === 'Enter' && selectedProcess) {
+        e.preventDefault();
+        setInspectProc(selectedProcess);
+        return;
+      }
+
+      // Delete / Backspace: Quit process
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedProcess) {
+        e.preventDefault();
+        setQuitTarget(selectedProcess);
+        setSelectedSignal('SIGTERM');
+        setCriticalConfirmed(false);
+        return;
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [displayList, selectedPid, selectedProcess, togglePolling]);
+
+  // Memory Pressure Status
   const memoryPressureStatus = useMemo(() => {
     const pct = liveInfo.ramPercent;
     if (pct < 65) return { label: 'Normal', color: 'text-emerald-400', bar: 'bg-emerald-500' };
@@ -589,11 +760,10 @@ export default function SystemMonitor() {
     };
   }, [disks]);
 
-  // Dynamic Y-Axis Domains to auto-scale charts when values are low (preventing straight flat line at 0)
+  // Dynamic Y-Axis Domains
   const cpuYDomain = useMemo<[number, number]>(() => {
     if (!history || history.length === 0) return [0, 100];
     const maxVal = Math.max(...history.map(h => Math.max(h.cpu || 0, h.userCpu || 0)));
-    // If CPU is low (e.g. 1% - 15%), scale upper limit so waveforms occupy 40-70% of chart height
     const upper = Math.max(12, Math.min(100, Math.ceil(maxVal * 1.35)));
     return [0, upper];
   }, [history]);
@@ -604,7 +774,6 @@ export default function SystemMonitor() {
     const minVal = Math.min(...mems);
     const maxVal = Math.max(...mems);
     const span = maxVal - minVal;
-    // If RAM stays within a narrow band (e.g. 34.2% to 35.5%), auto-scale so minor memory shifts create visible hills and valleys
     if (span < 12) {
       const lower = Math.max(0, parseFloat((minVal - 2.5).toFixed(1)));
       const upper = Math.min(100, parseFloat((maxVal + 2.5).toFixed(1)));
@@ -632,10 +801,10 @@ export default function SystemMonitor() {
     return [0, Math.max(50, Math.ceil(maxVal * 1.3))];
   }, [history]);
 
-  const focusedDisk = disks[selectedDiskIndex] || disks[0] || null;
+  const isQuitTargetCritical = quitTarget ? isCriticalSystemProcess(quitTarget.pid, quitTarget.name) : false;
 
   return (
-    <div className={`flex flex-col h-full bg-[#181825] text-[#cdd6f4] select-none overflow-hidden font-sans relative ${isKilling || isRenicing ? 'cursor-mac-wait' : ''}`}>
+    <div className={`flex flex-col h-full bg-[#181825] text-[#cdd6f4] select-none overflow-hidden font-sans relative ${isKilling || isRenicing ? 'cursor-wait' : ''}`}>
       
       {/* Top Animated Loading Glow Bar */}
       {isLoading && (
@@ -665,14 +834,19 @@ export default function SystemMonitor() {
           {/* Quit Process Button */}
           <button
             onClick={() => {
-              if (selectedProcess) setQuitTarget(selectedProcess);
-              else setActionNotice({ text: 'Please select a process row first.', isError: true });
+              if (selectedProcess) {
+                setQuitTarget(selectedProcess);
+                setSelectedSignal('SIGTERM');
+                setCriticalConfirmed(false);
+              } else {
+                setActionNotice({ text: 'Please select a process row first.', isError: true });
+              }
             }}
             disabled={!selectedProcess || isKilling}
             className={`mac-btn mac-btn-danger mac-btn-sheen flex items-center space-x-1.5 ${
               !selectedProcess ? 'opacity-40 cursor-not-allowed' : ''
             }`}
-            title="Quit Selected Process (SIGTERM / SIGKILL)"
+            title="Quit or Signal Selected Process (Delete)"
           >
             {isKilling ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -692,7 +866,7 @@ export default function SystemMonitor() {
             className={`mac-btn mac-btn-secondary mac-btn-sheen flex items-center space-x-1.5 ${
               !selectedProcess ? 'opacity-40 cursor-not-allowed' : ''
             }`}
-            title="Inspect Process Details"
+            title="Inspect Process Details (Enter)"
           >
             <Info className="w-3.5 h-3.5 text-blue-400" />
             <span>Inspect</span>
@@ -727,6 +901,50 @@ export default function SystemMonitor() {
             <Server className="w-3.5 h-3.5 text-cyan-400" />
             <span>System Report</span>
           </button>
+
+          {/* Export Snapshot Dropdown */}
+          <div className="relative">
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                setShowExportMenu(prev => !prev);
+              }}
+              className="mac-btn mac-btn-secondary mac-btn-sheen flex items-center space-x-1.5"
+              title="Export Metrics & Process Snapshot"
+            >
+              <Download className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Export</span>
+              <ChevronDown className="w-3 h-3 text-gray-400" />
+            </button>
+
+            {showExportMenu && (
+              <div 
+                onClick={e => e.stopPropagation()}
+                className="absolute left-0 mt-1.5 w-52 bg-[#181825]/95 backdrop-blur-xl border border-white/15 rounded-xl shadow-2xl py-1 z-50 text-xs animate-in fade-in"
+              >
+                <button
+                  onClick={handleExportCsv}
+                  className="w-full px-3 py-2 flex items-center space-x-2 text-left hover:bg-blue-600 hover:text-white transition-colors"
+                >
+                  <FileSpreadsheet className="w-4 h-4 text-emerald-400" />
+                  <div>
+                    <div className="font-semibold">Processes (CSV)</div>
+                    <div className="text-[10px] text-gray-400">Current view & metrics</div>
+                  </div>
+                </button>
+                <button
+                  onClick={handleExportJson}
+                  className="w-full px-3 py-2 flex items-center space-x-2 text-left hover:bg-blue-600 hover:text-white transition-colors"
+                >
+                  <FileJson className="w-4 h-4 text-amber-400" />
+                  <div>
+                    <div className="font-semibold">Full Snapshot (JSON)</div>
+                    <div className="text-[10px] text-gray-400">System diagnostics & disks</div>
+                  </div>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Center: macOS Activity Monitor Segmented Control Tabs */}
@@ -772,9 +990,72 @@ export default function SystemMonitor() {
           </button>
         </div>
 
-        {/* Right: Search & Refresh Frequency Controls */}
-        <div className="flex items-center space-x-2.5 shrink-0">
-          {/* Filter Processes */}
+        {/* Right: View Mode, Filter, Search & Refresh Frequency Controls */}
+        <div className="flex items-center space-x-2 shrink-0">
+          {/* View Mode Toggle: Flat List vs Process Tree */}
+          <div className="flex items-center bg-[#1e1e2e] border border-white/10 rounded-xl p-0.5">
+            <button
+              onClick={() => setViewMode('flat')}
+              className={`p-1.5 rounded-lg transition-all ${
+                viewMode === 'flat' 
+                  ? 'bg-blue-600 text-white shadow-sm' 
+                  : 'text-gray-400 hover:text-white'
+              }`}
+              title="Flat Process Table"
+            >
+              <List className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => setViewMode('tree')}
+              className={`p-1.5 rounded-lg transition-all ${
+                viewMode === 'tree' 
+                  ? 'bg-blue-600 text-white shadow-sm' 
+                  : 'text-gray-400 hover:text-white'
+              }`}
+              title="Hierarchical Process Tree (PPID)"
+            >
+              <FolderTree className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {/* Tree View Controls */}
+          {viewMode === 'tree' && (
+            <div className="flex items-center space-x-1 text-[11px]">
+              <button
+                onClick={handleExpandAll}
+                className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white border border-white/10 transition-colors"
+                title="Expand All Process Subtrees"
+              >
+                Expand
+              </button>
+              <button
+                onClick={handleCollapseAll}
+                className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white border border-white/10 transition-colors"
+                title="Collapse All Process Subtrees"
+              >
+                Collapse
+              </button>
+            </div>
+          )}
+
+          {/* Category Filter Selector */}
+          <div className="relative flex items-center">
+            <Filter className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
+            <select
+              value={categoryFilter}
+              onChange={e => setCategoryFilter(e.target.value as ProcessCategoryFilter)}
+              className="bg-[#1e1e2e] border border-white/10 rounded-xl pl-8 pr-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500 cursor-pointer appearance-none"
+              title="Filter by Process Category"
+            >
+              <option value="all">All Processes</option>
+              <option value="my">My Processes</option>
+              <option value="root">Root & System Daemons</option>
+              <option value="high-cpu">High CPU (&gt;5%)</option>
+              <option value="high-mem">High RAM (&gt;5%)</option>
+            </select>
+          </div>
+
+          {/* Filter / Search Processes */}
           <div className="relative">
             <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
             <input
@@ -782,7 +1063,7 @@ export default function SystemMonitor() {
               placeholder="Filter processes..."
               value={search}
               onChange={e => setSearch(e.target.value)}
-              className="bg-[#1e1e2e] border border-white/10 rounded-xl pl-8 pr-3 py-1.5 text-xs text-white placeholder-gray-500 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition-all w-48"
+              className="bg-[#1e1e2e] border border-white/10 rounded-xl pl-8 pr-7 py-1.5 text-xs text-white placeholder-gray-500 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition-all w-44"
             />
             {search && (
               <button
@@ -794,10 +1075,40 @@ export default function SystemMonitor() {
             )}
           </div>
 
+          {/* Quick Play / Pause Toggle Button */}
+          <button
+            onClick={togglePolling}
+            className={`p-1.5 rounded-xl border transition-all flex items-center space-x-1.5 text-xs font-semibold ${
+              refreshInterval === 0
+                ? 'bg-amber-950/60 text-amber-300 border-amber-500/40 hover:bg-amber-900/60'
+                : 'bg-emerald-950/60 text-emerald-300 border-emerald-500/40 hover:bg-emerald-900/60'
+            }`}
+            title="Toggle Live Sampling (Spacebar)"
+          >
+            {refreshInterval === 0 ? (
+              <>
+                <PauseCircle className="w-3.5 h-3.5 text-amber-400" />
+                <span className="hidden sm:inline">Paused</span>
+              </>
+            ) : (
+              <>
+                <span className="relative flex h-2 w-2">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                  <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
+                </span>
+                <span className="hidden sm:inline">Live</span>
+              </>
+            )}
+          </button>
+
           {/* Refresh Interval Selector */}
           <select
             value={refreshInterval}
-            onChange={e => setRefreshInterval(Number(e.target.value))}
+            onChange={e => {
+              const val = Number(e.target.value);
+              setRefreshInterval(val);
+              if (val > 0) lastIntervalRef.current = val;
+            }}
             className="bg-[#1e1e2e] border border-white/10 rounded-xl px-2.5 py-1.5 text-xs text-gray-300 focus:outline-none focus:border-blue-500 cursor-pointer"
           >
             <option value={1000}>1s Live</option>
@@ -827,10 +1138,11 @@ export default function SystemMonitor() {
               {/* Process Name Column */}
               <th 
                 onClick={() => handleSort('name')}
-                className="py-2.5 px-4 cursor-pointer hover:text-white transition-colors w-72"
+                className="py-2.5 px-4 cursor-pointer hover:text-white transition-colors w-80"
               >
                 <div className="flex items-center space-x-1">
                   <span>Process Name</span>
+                  {viewMode === 'tree' && <span className="text-[10px] text-sky-400 font-normal">(Tree)</span>}
                   {sortKey === 'name' && (sortOrder === 'asc' ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />)}
                 </div>
               </th>
@@ -970,15 +1282,20 @@ export default function SystemMonitor() {
             </tr>
           </thead>
           <tbody className="divide-y divide-white/[0.04] font-mono">
-            {processedList.length === 0 ? (
+            {displayList.length === 0 ? (
               <tr>
                 <td colSpan={6} className="py-16 text-center text-gray-500 font-sans">
-                  No active processes matching search query
+                  No active processes matching filter criteria
                 </td>
               </tr>
             ) : (
-              processedList.map((p, idx) => {
+              displayList.map((p, idx) => {
                 const isSelected = selectedPid === p.pid;
+                const isTreeNode = viewMode === 'tree' && 'depth' in p;
+                const treeDepth = isTreeNode ? (p as ProcessTreeNode).depth : 0;
+                const hasChildren = isTreeNode ? (p as ProcessTreeNode).hasChildren : false;
+                const isNodeExpanded = isTreeNode ? (p as ProcessTreeNode).isExpanded : false;
+
                 return (
                   <tr
                     key={p.pid}
@@ -991,13 +1308,35 @@ export default function SystemMonitor() {
                         : idx % 2 === 0 ? 'bg-transparent hover:bg-white/[0.04]' : 'bg-white/[0.015] hover:bg-white/[0.04]'
                     }`}
                   >
-                    {/* Name */}
-                    <td className="py-2 px-4 truncate max-w-xs font-sans">
-                      <div className="flex items-center space-x-2">
+                    {/* Name + Hierarchy Indent */}
+                    <td className="py-2 px-4 truncate max-w-sm font-sans">
+                      <div 
+                        className="flex items-center space-x-1.5"
+                        style={{ paddingLeft: `${treeDepth * 18}px` }}
+                      >
+                        {viewMode === 'tree' && (
+                          hasChildren ? (
+                            <button
+                              onClick={(e) => toggleNodeExpansion(p.pid, e)}
+                              className="w-4 h-4 rounded hover:bg-white/10 flex items-center justify-center text-gray-400 hover:text-white shrink-0"
+                            >
+                              <ChevronRight className={`w-3 h-3 transition-transform ${isNodeExpanded ? 'rotate-90 text-sky-400' : ''}`} />
+                            </button>
+                          ) : (
+                            <span className="w-4 inline-block text-center text-gray-600 font-mono shrink-0">·</span>
+                          )
+                        )}
                         <Activity className={`w-3.5 h-3.5 shrink-0 ${isSelected ? 'text-white' : 'text-blue-400'}`} />
                         <span className={`font-semibold truncate ${isSelected ? 'text-white' : 'text-gray-200'}`}>
                           {p.name}
                         </span>
+                        {isTreeNode && (p as ProcessTreeNode).children?.length > 0 && (
+                          <span className={`text-[10px] px-1 rounded font-mono ${
+                            isSelected ? 'bg-white/20 text-white' : 'bg-white/10 text-gray-400'
+                          }`}>
+                            {(p as ProcessTreeNode).children.length}
+                          </span>
+                        )}
                       </div>
                     </td>
 
@@ -1418,8 +1757,8 @@ export default function SystemMonitor() {
                       </defs>
                       <YAxis domain={diskYDomain} hide />
                       <Tooltip contentStyle={{ backgroundColor: '#181825', borderColor: 'rgba(255,255,255,0.1)', borderRadius: '8px', fontSize: '11px' }} />
-                      <Area type="monotone" dataKey="diskRead" stroke="#38bdf8" strokeWidth={1.5} fill="transparent" name="Read MB/s" />
-                      <Area type="monotone" dataKey="diskWrite" stroke="#34d399" strokeWidth={2} fill="url(#diskWriteGrad)" name="Write MB/s" />
+                      <Area type="monotone" dataKey="diskRead" stroke="#38bdf8" strokeWidth={1.5} fill="transparent" name="Read MB/s" isAnimationActive={false} />
+                      <Area type="monotone" dataKey="diskWrite" stroke="#34d399" strokeWidth={2} fill="url(#diskWriteGrad)" name="Write MB/s" isAnimationActive={false} />
                     </AreaChart>
                   </ResponsiveContainer>
                 ) : (
@@ -1431,7 +1770,7 @@ export default function SystemMonitor() {
                         formatter={(val: any) => [`${val}% Used`, 'Usage']}
                         contentStyle={{ backgroundColor: '#181825', borderColor: 'rgba(255,255,255,0.1)', borderRadius: '8px', fontSize: '11px' }} 
                       />
-                      <Bar dataKey="percent" radius={[4, 4, 0, 0]}>
+                      <Bar dataKey="percent" radius={[4, 4, 0, 0]} isAnimationActive={false}>
                         {disks.map((entry, index) => (
                           <Cell 
                             key={`cell-${index}`} 
@@ -1445,7 +1784,7 @@ export default function SystemMonitor() {
               </div>
             </div>
 
-            {/* Right: Multi-Disk Partition List (Scrollable if multiple) */}
+            {/* Right: Multi-Disk Partition List */}
             <div className="w-72 space-y-1.5 text-xs shrink-0 overflow-y-auto max-h-36 pr-1 font-mono">
               <div className="text-[11px] font-bold text-gray-400 uppercase tracking-wider font-sans sticky top-0 bg-[#14141e]/90 pb-0.5">
                 Mounted Partitions ({disks.length})
@@ -1501,14 +1840,14 @@ export default function SystemMonitor() {
                     <ArrowDown className="w-3.5 h-3.5" />
                     <span>Download (RX):</span>
                   </span>
-                  <span className="text-white font-bold">{history[history.length - 1]?.rx || 0} KB/s</span>
+                  <span className="text-white font-bold">{formatThroughput(history[history.length - 1]?.rx || 0)}</span>
                 </div>
                 <div className="flex justify-between items-center">
                   <span className="text-emerald-400 flex items-center space-x-1">
                     <ArrowUp className="w-3.5 h-3.5" />
                     <span>Upload (TX):</span>
                   </span>
-                  <span className="text-white font-bold">{history[history.length - 1]?.tx || 0} KB/s</span>
+                  <span className="text-white font-bold">{formatThroughput(history[history.length - 1]?.tx || 0)}</span>
                 </div>
                 <div className="pt-1 border-t border-white/10 flex justify-between text-[10px] text-gray-400">
                   <span>Interfaces:</span>
@@ -1537,8 +1876,8 @@ export default function SystemMonitor() {
                     </defs>
                     <YAxis domain={netYDomain} hide />
                     <Tooltip contentStyle={{ backgroundColor: '#181825', borderColor: 'rgba(255,255,255,0.1)', borderRadius: '8px', fontSize: '11px' }} />
-                    <Area type="monotone" dataKey="rx" stroke="#38bdf8" strokeWidth={1.5} fill="url(#netRxArea)" name="RX KB/s" />
-                    <Area type="monotone" dataKey="tx" stroke="#34d399" strokeWidth={1.5} fill="url(#netTxArea)" name="TX KB/s" />
+                    <Area type="monotone" dataKey="rx" stroke="#38bdf8" strokeWidth={1.5} fill="url(#netRxArea)" name="RX KB/s" isAnimationActive={false} />
+                    <Area type="monotone" dataKey="tx" stroke="#34d399" strokeWidth={1.5} fill="url(#netTxArea)" name="TX KB/s" isAnimationActive={false} />
                   </AreaChart>
                 </ResponsiveContainer>
               </div>
@@ -1569,7 +1908,7 @@ export default function SystemMonitor() {
           x={contextMenu.x}
           y={contextMenu.y}
           onClose={() => setContextMenu(null)}
-          className="w-56 bg-[#181825]/95 backdrop-blur-2xl border border-white/20 rounded-2xl shadow-2xl py-1.5 text-xs text-gray-200 font-sans"
+          className="w-60 bg-[#181825]/95 backdrop-blur-2xl border border-white/20 rounded-2xl shadow-2xl py-1.5 text-xs text-gray-200 font-sans"
         >
           <div className="px-3 py-1.5 border-b border-white/10 mb-1 flex items-center justify-between">
             <span className="font-bold text-white truncate max-w-[120px]">{contextMenu.process.name}</span>
@@ -1590,9 +1929,11 @@ export default function SystemMonitor() {
           <button
             onClick={() => {
               setQuitTarget(contextMenu.process);
+              setSelectedSignal('SIGTERM');
+              setCriticalConfirmed(false);
               setContextMenu(null);
             }}
-            className="w-full px-3 py-1.5 hover:bg-rose-600 hover:text-white flex items-center space-x-2 text-left transition-colors text-rose-300"
+            className="w-full px-3 py-1.5 hover:bg-amber-600 hover:text-white flex items-center space-x-2 text-left transition-colors text-amber-300"
           >
             <X className="w-3.5 h-3.5" />
             <span>Quit (SIGTERM)</span>
@@ -1638,6 +1979,18 @@ export default function SystemMonitor() {
 
           <button
             onClick={() => {
+              const target = contextMenu.process;
+              setContextMenu(null);
+              handleKill('SIGHUP', target);
+            }}
+            className="w-full px-3 py-1.5 hover:bg-blue-600 hover:text-white flex items-center space-x-2 text-left transition-colors"
+          >
+            <RefreshCw className="w-3.5 h-3.5 text-sky-400" />
+            <span>Reload Config (SIGHUP)</span>
+          </button>
+
+          <button
+            onClick={() => {
               setReniceTarget(contextMenu.process);
               setReniceValue(0);
               setContextMenu(null);
@@ -1665,7 +2018,7 @@ export default function SystemMonitor() {
           <button
             onClick={() => {
               navigator.clipboard.writeText(contextMenu.process.command);
-              setActionNotice({ text: `Copied command line to clipboard`, isError: false });
+              setActionNotice({ text: 'Copied command line to clipboard', isError: false });
               setContextMenu(null);
             }}
             className="w-full px-3 py-1.5 hover:bg-blue-600 hover:text-white flex items-center space-x-2 text-left transition-colors"
@@ -1701,7 +2054,24 @@ export default function SystemMonitor() {
                 </div>
                 <div>
                   <h3 className="text-sm font-bold text-white">{inspectProc.name}</h3>
-                  <p className="text-[11px] text-gray-400 font-mono">Process ID: {inspectProc.pid} • Parent PID: {inspectProc.ppid}</p>
+                  <div className="flex items-center space-x-2 text-[11px] text-gray-400 font-mono">
+                    <span>PID: {inspectProc.pid}</span>
+                    <span>•</span>
+                    <span>Parent PID: {inspectProc.ppid}</span>
+                    {inspectProc.ppid > 0 && (
+                      <button
+                        onClick={() => {
+                          setSelectedPid(inspectProc.ppid);
+                          const parent = processes.find(p => p.pid === inspectProc.ppid);
+                          if (parent) setInspectProc(parent);
+                        }}
+                        className="text-sky-400 hover:underline flex items-center space-x-0.5 font-sans"
+                        title="Jump to Parent Process"
+                      >
+                        <span>(Jump to Parent)</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
               <button 
@@ -1725,7 +2095,7 @@ export default function SystemMonitor() {
                 </div>
                 <div className="bg-[#13131c] p-3 rounded-xl border border-white/10">
                   <span className="text-[10px] text-gray-500 block uppercase font-sans">CPU Consumption</span>
-                  <span className="text-amber-400 font-bold text-sm mt-0.5 block">{inspectProc.cpu}%</span>
+                  <span className="text-amber-400 font-bold text-sm mt-0.5 block">{inspectProc.cpu.toFixed(1)}%</span>
                 </div>
                 <div className="bg-[#13131c] p-3 rounded-xl border border-white/10">
                   <span className="text-[10px] text-gray-500 block uppercase font-sans">Cumulative CPU Time</span>
@@ -1733,7 +2103,7 @@ export default function SystemMonitor() {
                 </div>
                 <div className="bg-[#13131c] p-3 rounded-xl border border-white/10">
                   <span className="text-[10px] text-gray-500 block uppercase font-sans">Resident Memory (RSS)</span>
-                  <span className="text-purple-400 font-bold text-sm mt-0.5 block">{inspectProc.rss} ({inspectProc.mem}%)</span>
+                  <span className="text-purple-400 font-bold text-sm mt-0.5 block">{inspectProc.rss} ({inspectProc.mem.toFixed(1)}%)</span>
                 </div>
                 <div className="bg-[#13131c] p-3 rounded-xl border border-white/10">
                   <span className="text-[10px] text-gray-500 block uppercase font-sans">Virtual Memory Size (VSZ)</span>
@@ -1748,6 +2118,43 @@ export default function SystemMonitor() {
                 </div>
               </div>
 
+              {/* Extended Signal Bar */}
+              <div className="bg-[#13131c] p-3 rounded-xl border border-white/10 space-y-2">
+                <span className="text-[11px] text-gray-400 block font-sans font-semibold">Quick Signal Dispatch:</span>
+                <div className="flex flex-wrap gap-2 font-sans">
+                  <button
+                    onClick={() => handleKill('SIGTERM', inspectProc)}
+                    className="px-3 py-1.5 bg-amber-600/20 hover:bg-amber-600 text-amber-300 hover:text-white border border-amber-500/30 rounded-lg text-xs font-semibold transition-all"
+                  >
+                    SIGTERM (15)
+                  </button>
+                  <button
+                    onClick={() => handleKill('SIGKILL', inspectProc)}
+                    className="px-3 py-1.5 bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/30 rounded-lg text-xs font-semibold transition-all"
+                  >
+                    SIGKILL (9)
+                  </button>
+                  <button
+                    onClick={() => handleKill('SIGSTOP', inspectProc)}
+                    className="px-3 py-1.5 bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/30 rounded-lg text-xs font-semibold transition-all"
+                  >
+                    SIGSTOP (Pause)
+                  </button>
+                  <button
+                    onClick={() => handleKill('SIGCONT', inspectProc)}
+                    className="px-3 py-1.5 bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/30 rounded-lg text-xs font-semibold transition-all"
+                  >
+                    SIGCONT (Resume)
+                  </button>
+                  <button
+                    onClick={() => handleKill('SIGHUP', inspectProc)}
+                    className="px-3 py-1.5 bg-sky-600/20 hover:bg-sky-600 text-sky-300 hover:text-white border border-sky-500/30 rounded-lg text-xs font-semibold transition-all"
+                  >
+                    SIGHUP (Reload)
+                  </button>
+                </div>
+              </div>
+
               <div className="pt-2 flex items-center justify-between font-sans">
                 <button
                   onClick={() => {
@@ -1756,25 +2163,14 @@ export default function SystemMonitor() {
                   }}
                   className="px-4 py-2 bg-amber-600/20 hover:bg-amber-600 text-amber-300 hover:text-white border border-amber-500/30 rounded-xl text-xs font-semibold transition-all"
                 >
-                  Change Priority
+                  Change Priority (Renice)
                 </button>
-                <div className="flex items-center space-x-2.5">
-                  <button
-                    onClick={() => {
-                      setQuitTarget(inspectProc);
-                      setInspectProc(null);
-                    }}
-                    className="px-4 py-2 bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/30 rounded-xl text-xs font-semibold transition-all"
-                  >
-                    Quit Process
-                  </button>
-                  <button
-                    onClick={() => setInspectProc(null)}
-                    className="px-5 py-2 bg-white/10 hover:bg-white/20 text-white rounded-xl text-xs font-medium transition-all"
-                  >
-                    Close
-                  </button>
-                </div>
+                <button
+                  onClick={() => setInspectProc(null)}
+                  className="px-5 py-2 bg-white/10 hover:bg-white/20 text-white rounded-xl text-xs font-medium transition-all"
+                >
+                  Close
+                </button>
               </div>
             </div>
           </div>
@@ -1784,22 +2180,71 @@ export default function SystemMonitor() {
       {/* ================= MODAL: QUIT PROCESS CONFIRMATION SHEET ================= */}
       {quitTarget && (
         <div className="fixed inset-0 bg-black/75 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-200">
-          <div className="bg-[#1c1d2e] border border-white/20 rounded-3xl w-full max-w-md shadow-2xl p-6 flex flex-col space-y-4">
+          <div className="bg-[#1c1d2e] border border-white/20 rounded-3xl w-full max-w-lg shadow-2xl p-6 flex flex-col space-y-4">
             <div className="flex items-start space-x-4">
-              <div className="w-10 h-10 rounded-2xl bg-rose-500/20 border border-rose-500/30 flex items-center justify-center text-rose-400 shrink-0">
+              <div className={`w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 border ${
+                isQuitTargetCritical 
+                  ? 'bg-rose-500/30 border-rose-500 text-rose-300' 
+                  : 'bg-amber-500/20 border-amber-500/30 text-amber-400'
+              }`}>
                 <AlertTriangle className="w-6 h-6" />
               </div>
-              <div className="space-y-1">
+              <div className="space-y-1 flex-1">
                 <h3 className="text-sm font-bold text-white">
-                  Are you sure you want to quit &ldquo;{quitTarget.name}&rdquo;?
+                  Send Signal to &ldquo;{quitTarget.name}&rdquo;?
                 </h3>
                 <p className="text-xs text-gray-400">
-                  Quitting this process (PID: {quitTarget.pid}) will terminate it. If standard termination fails due to user permissions, SSH Desktop will automatically elevate with sudo.
+                  Target: PID {quitTarget.pid} • User: {quitTarget.user}
                 </p>
               </div>
             </div>
 
-            <div className="pt-3 border-t border-white/10 flex items-center justify-end space-x-2.5">
+            {/* Critical Process Protection Banner */}
+            {isQuitTargetCritical && (
+              <div className="p-3 rounded-xl bg-rose-950/80 border border-rose-500/50 text-rose-200 text-xs space-y-2">
+                <div className="font-bold flex items-center space-x-1.5">
+                  <AlertOctagon className="w-4 h-4 text-rose-400" />
+                  <span>CRITICAL SYSTEM PROCESS WARNING</span>
+                </div>
+                <p className="text-[11px] leading-relaxed">
+                  PID {quitTarget.pid} ({quitTarget.name}) is a core system daemon or init process. Terminating this process may render the remote machine unbootable, crash the operating system, or sever your active SSH connection immediately.
+                </p>
+                <label className="flex items-center space-x-2 pt-1 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={criticalConfirmed}
+                    onChange={e => setCriticalConfirmed(e.target.checked)}
+                    className="accent-rose-500 rounded"
+                  />
+                  <span className="font-semibold text-rose-300 text-[11px]">
+                    I understand the risk and wish to proceed anyway
+                  </span>
+                </label>
+              </div>
+            )}
+
+            {/* Signal Selection */}
+            <div className="space-y-1.5 font-sans">
+              <label className="text-xs font-semibold text-gray-300 block">Select Signal:</label>
+              <select
+                value={selectedSignal}
+                onChange={e => setSelectedSignal(e.target.value)}
+                className="w-full bg-[#13131c] border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-500 cursor-pointer"
+              >
+                {SUPPORTED_SIGNALS.map(sig => (
+                  <option key={sig.signal} value={sig.signal}>
+                    {sig.label} - {sig.description}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Command Preview */}
+            <div className="bg-[#11111a] p-2.5 rounded-xl border border-white/10 text-[11px] font-mono text-gray-400 truncate">
+              {quitTarget.command}
+            </div>
+
+            <div className="pt-3 border-t border-white/10 flex items-center justify-end space-x-2.5 font-sans">
               <button
                 onClick={() => setQuitTarget(null)}
                 disabled={isKilling}
@@ -1808,20 +2253,16 @@ export default function SystemMonitor() {
                 Cancel
               </button>
               <button
-                onClick={() => handleKill('SIGTERM')}
-                disabled={isKilling}
-                className="px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-xs font-semibold transition-all shadow-md active:scale-95 flex items-center space-x-1.5"
+                onClick={() => handleKill(selectedSignal)}
+                disabled={isKilling || (isQuitTargetCritical && !criticalConfirmed)}
+                className={`px-5 py-2 text-white rounded-xl text-xs font-semibold transition-all shadow-md active:scale-95 flex items-center space-x-1.5 ${
+                  selectedSignal === 'SIGKILL'
+                    ? 'bg-rose-600 hover:bg-rose-500 disabled:opacity-40'
+                    : 'bg-amber-600 hover:bg-amber-500 disabled:opacity-40'
+                }`}
               >
                 {isKilling && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                <span>Quit (SIGTERM)</span>
-              </button>
-              <button
-                onClick={() => handleKill('SIGKILL')}
-                disabled={isKilling}
-                className="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-semibold transition-all shadow-md active:scale-95 flex items-center space-x-1.5"
-              >
-                {isKilling && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                <span>Force Quit (SIGKILL)</span>
+                <span>Send {selectedSignal}</span>
               </button>
             </div>
           </div>
@@ -1838,7 +2279,7 @@ export default function SystemMonitor() {
               </div>
               <div className="space-y-1.5 flex-1">
                 <h3 className="text-sm font-bold text-white">
-                  Failed to Quit &ldquo;{killErrorModal.proc.name}&rdquo;
+                  Failed to Signal &ldquo;{killErrorModal.proc.name}&rdquo;
                 </h3>
                 <p className="text-xs text-gray-300">
                   The system was unable to stop process PID {killErrorModal.proc.pid}.
@@ -1866,7 +2307,7 @@ export default function SystemMonitor() {
                 className="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-semibold transition-all shadow-md active:scale-95 flex items-center space-x-1.5"
               >
                 {isKilling && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                <span>Force Quit with Sudo (kill -9)</span>
+                <span>Force Kill (SIGKILL -9)</span>
               </button>
             </div>
           </div>
@@ -1959,7 +2400,14 @@ export default function SystemMonitor() {
                 <div className="flex justify-between"><span className="text-gray-500">Disks Mounted:</span> <span className="text-cyan-400 font-bold">{disks.length} Partitions</span></div>
               </div>
 
-              <div className="flex justify-end pt-2">
+              <div className="flex justify-between pt-2 font-sans">
+                <button
+                  onClick={handleExportJson}
+                  className="px-4 py-2 bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/30 rounded-xl text-xs font-semibold transition-all flex items-center space-x-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download Report (JSON)</span>
+                </button>
                 <button
                   onClick={() => setShowSysInfo(false)}
                   className="px-5 py-2 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-xl text-xs transition-all shadow-md active:scale-95"
