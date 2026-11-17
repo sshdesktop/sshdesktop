@@ -20,6 +20,15 @@ const cronUtilsOutFile = path.join(tempOutDir, 'cron-utils.mjs');
 const firewallUtilsOutFile = path.join(tempOutDir, 'firewall-utils.mjs');
 const packageUtilsOutFile = path.join(tempOutDir, 'package-utils.mjs');
 const networkUtilsOutFile = path.join(tempOutDir, 'network-utils.mjs');
+const diskUtilsOutFile = path.join(tempOutDir, 'disk-utils.mjs');
+
+await build({
+  entryPoints: [path.resolve('src/apps/disk/disk-utils.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'browser',
+  outfile: diskUtilsOutFile,
+});
 
 await build({
   entryPoints: [path.resolve('src/apps/network/network-utils.ts')],
@@ -211,6 +220,7 @@ const cronUtils = await import(pathToFileURL(cronUtilsOutFile).href);
 const firewallUtils = await import(pathToFileURL(firewallUtilsOutFile).href);
 const packageUtils = await import(pathToFileURL(packageUtilsOutFile).href);
 const networkUtils = await import(pathToFileURL(networkUtilsOutFile).href);
+const diskUtils = await import(pathToFileURL(diskUtilsOutFile).href);
 
 test('getStoredSession scrubs legacy bearer tokens and expired sessions from storage', () => {
   mockLocalStorage.clear();
@@ -1457,4 +1467,150 @@ test('Network Manager utility suite: host/port validation, route parsing, tracer
   assert.match(csvExport, /^Protocol,Port,Bind Address,Process,PID/m);
   assert.match(csvExport, /TCP,80,0.0.0.0,"nginx",1420/);
   assert.match(csvExport, /TCP,22,0.0.0.0,"sshd",850/);
+});
+
+test('Disk Utility suite: device/mount validation, SATA/NVMe SMART parsing, inode tracking, first aid script, and inventory export', async () => {
+  // 1. validateDevicePath
+  assert.equal(diskUtils.validateDevicePath('/dev/sda').valid, true);
+  assert.equal(diskUtils.validateDevicePath('/dev/sda1').valid, true);
+  assert.equal(diskUtils.validateDevicePath('/dev/nvme0n1').valid, true);
+  assert.equal(diskUtils.validateDevicePath('/dev/nvme0n1p2').valid, true);
+  assert.equal(diskUtils.validateDevicePath('/dev/mapper/vg-root').valid, true);
+  assert.equal(diskUtils.validateDevicePath('UUID=e87b64f3-1234-5678-9abc-def012345678').valid, true);
+  assert.equal(diskUtils.validateDevicePath('LABEL=DATA').valid, true);
+  assert.equal(diskUtils.validateDevicePath('').valid, false);
+  assert.equal(diskUtils.validateDevicePath('   ').valid, false);
+  assert.equal(diskUtils.validateDevicePath('/dev/sda; rm -rf /').valid, false);
+  assert.equal(diskUtils.validateDevicePath('/dev/sda && cat /etc/shadow').valid, false);
+  assert.equal(diskUtils.validateDevicePath('$(id)').valid, false);
+
+  // 2. validateMountPoint
+  assert.equal(diskUtils.validateMountPoint('/').valid, true);
+  assert.equal(diskUtils.validateMountPoint('/mnt').valid, true);
+  assert.equal(diskUtils.validateMountPoint('/mnt/data').valid, true);
+  assert.equal(diskUtils.validateMountPoint('/media/usb0').valid, true);
+  assert.equal(diskUtils.validateMountPoint('/var/www').valid, true);
+  assert.equal(diskUtils.validateMountPoint('mnt/data').valid, false);
+  assert.equal(diskUtils.validateMountPoint('').valid, false);
+  assert.equal(diskUtils.validateMountPoint('/proc').valid, false);
+  assert.equal(diskUtils.validateMountPoint('/sys').valid, false);
+  assert.equal(diskUtils.validateMountPoint('/dev').valid, false);
+
+  // 3. isProtectedSystemMount
+  assert.equal(diskUtils.isProtectedSystemMount('/'), true);
+  assert.equal(diskUtils.isProtectedSystemMount('/boot'), true);
+  assert.equal(diskUtils.isProtectedSystemMount('/boot/efi'), true);
+  assert.equal(diskUtils.isProtectedSystemMount('/proc'), true);
+  assert.equal(diskUtils.isProtectedSystemMount('/sys'), true);
+  assert.equal(diskUtils.isProtectedSystemMount('/mnt/data'), false);
+  assert.equal(diskUtils.isProtectedSystemMount('/home/user'), false);
+
+  // 4. parseSmartOutput - SATA Drive
+  const sataSmartSample = [
+    '=== START OF READ SMART DATA SECTION ===',
+    'SMART overall-health self-assessment test result: PASSED',
+    'ID# ATTRIBUTE_NAME          FLAG     VALUE WORST THRESH TYPE      UPDATED  WHEN_FAILED RAW_VALUE',
+    '  5 Reallocated_Sector_Ct   0x0033   100   100   010    Pre-fail  Always       -       0',
+    '  9 Power_On_Hours          0x0032   098   098   000    Old_age   Always       -       8760',
+    '194 Temperature_Celsius     0x0022   100   100   000    Old_age   Always       -       32'
+  ].join('\n');
+  const sataResult = diskUtils.parseSmartOutput(sataSmartSample);
+  assert.equal(sataResult.status, 'PASSED');
+  assert.equal(sataResult.deviceType, 'SATA');
+  assert.equal(sataResult.temperature, '32°C');
+  assert.equal(sataResult.powerOnHours, '8760 hrs');
+  assert.equal(sataResult.reallocatedSectors, 0);
+  assert.equal(sataResult.healthPct, 100);
+
+  // 5. parseSmartOutput - NVMe Drive (Enterprise Cloud Drive)
+  const nvmeSmartSample = [
+    'SMART/Health Information (NVMe Log 0x02)',
+    'Critical Warning:                   0x00',
+    'Temperature:                        36 Celsius',
+    'Available Spare:                    100%',
+    'Available Spare Threshold:          10%',
+    'Percentage Used:                    3%',
+    'Data Units Read:                    1,234,567 [632 GB]',
+    'Data Units Written:                 987,654 [505 GB]',
+    'Host Read Commands:                 12,345,678',
+    'Host Write Commands:                9,876,543',
+    'Power On Hours:                     2,400',
+    'Power Cycles:                       45',
+    'SMART overall-health self-assessment test result: PASSED'
+  ].join('\n');
+  const nvmeResult = diskUtils.parseSmartOutput(nvmeSmartSample);
+  assert.equal(nvmeResult.status, 'PASSED');
+  assert.equal(nvmeResult.deviceType, 'NVMe');
+  assert.equal(nvmeResult.temperature, '36°C');
+  assert.equal(nvmeResult.powerOnHours, '2400 hrs');
+  assert.equal(nvmeResult.wearLevelPct, 3);
+  assert.equal(nvmeResult.availableSparePct, 100);
+  assert.equal(nvmeResult.healthPct, 100);
+
+  // 6. parseSmartOutput - Failing NVMe Drive with Critical Warning
+  const nvmeFailingSample = [
+    'SMART/Health Information (NVMe Log 0x02)',
+    'Critical Warning:                   0x05',
+    'Temperature:                        68 Celsius',
+    'Available Spare:                    15%',
+    'Percentage Used:                    92%',
+    'Power On Hours:                     35,000',
+    'SMART overall-health self-assessment test result: FAILED'
+  ].join('\n');
+  const nvmeFailingResult = diskUtils.parseSmartOutput(nvmeFailingSample);
+  assert.equal(nvmeFailingResult.status, 'FAILED');
+  assert.match(nvmeFailingResult.criticalWarning, /Critical hardware alert flag active/);
+  assert.equal(nvmeFailingResult.healthPct <= 40, true);
+
+  // 7. parseInodeUsage
+  const sampleDfInode = [
+    'Filesystem       Inodes   IUsed   IFree IUse% Mounted on',
+    '/dev/sda1       1310720 1250000   60720   96% /',
+    '/dev/sda2       2621440  200000 2421440    8% /data'
+  ].join('\n');
+  const parsedInodes = diskUtils.parseInodeUsage(sampleDfInode);
+  assert.equal(parsedInodes.length, 2);
+  assert.equal(parsedInodes[0].mountPoint, '/');
+  assert.equal(parsedInodes[0].inodesPercent, 96);
+  assert.equal(parsedInodes[0].isExhausted, true);
+  assert.match(parsedInodes[0].warning, /CRITICAL: Inode usage at 96%/);
+
+  assert.equal(parsedInodes[1].mountPoint, '/data');
+  assert.equal(parsedInodes[1].inodesPercent, 8);
+  assert.equal(parsedInodes[1].isExhausted, false);
+
+  // 8. buildFirstAidScript
+  const faScript = diskUtils.buildFirstAidScript('/dev/sda1', '/');
+  assert.match(faScript, /DEV='\/dev\/sda1'/);
+  assert.match(faScript, /tune2fs -l/);
+  assert.match(faScript, /lsblk --discard/);
+  assert.match(faScript, /smartctl -H/);
+
+  // 9. buildDiskBenchmarkCommand & buildFstrimCommand
+  const bmCmd = diskUtils.buildDiskBenchmarkCommand('/dev/sda');
+  assert.match(bmCmd, /hdparm -tT/);
+  assert.match(bmCmd, /dd if="\$DEV" of=\/dev\/null bs=1M count=256 iflag=direct/);
+
+  const trimCmd = diskUtils.buildFstrimCommand('/mnt/data');
+  assert.match(trimCmd, /fstrim -v -- '\/mnt\/data'/);
+
+  // 10. exportDiskInventoryToJson & exportPartitionsToCsv
+  const sampleDevs = [
+    { name: 'sda', path: '/dev/sda', size: '500 GB', typeName: 'disk', isSystem: true },
+    { name: 'sda1', path: '/dev/sda1', size: '100 GB', typeName: 'part', fstype: 'ext4', mountpoint: '/', isSystem: true }
+  ];
+  const sampleMounts = [
+    { mount: '/', fs: '/dev/sda1', size: '100 GB', used: '40 GB', avail: '60 GB', percent: 40 }
+  ];
+  const jsonInv = diskUtils.exportDiskInventoryToJson('web-bastion-01', sampleDevs, sampleMounts, [], parsedInodes);
+  const parsedJson = JSON.parse(jsonInv);
+  assert.equal(parsedJson.host, 'web-bastion-01');
+  assert.equal(parsedJson.summary.physicalDiskCount, 1);
+  assert.equal(parsedJson.summary.partitionCount, 1);
+  assert.equal(parsedJson.inodeUsage.length, 2);
+
+  const csvParts = diskUtils.exportPartitionsToCsv(sampleDevs);
+  assert.match(csvParts, /^Name,Device Path,Size,Type,Filesystem,Mount Point,UUID,OS System/m);
+  assert.match(csvParts, /sda,\/dev\/sda,500 GB,disk,,,,YES/);
+  assert.match(csvParts, /sda1,\/dev\/sda1,100 GB,part,ext4,\/,,YES/);
 });

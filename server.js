@@ -3768,19 +3768,36 @@ echo "===END==="
     case 'system_get_disks':
     case 'disk_usage': {
       if (!entry) return [];
-      const res = await runRemoteExec(entry.client, 'df -B1 -P -x tmpfs -x devtmpfs -x squashfs 2>/dev/null', 8000);
+      const res = await runRemoteExec(entry.client, 'df -B1 -P -x tmpfs -x devtmpfs -x squashfs 2>/dev/null; echo "---INODES---"; df -i -P -x tmpfs -x devtmpfs -x squashfs 2>/dev/null', 8000);
       const disks = [];
-      const lines = res.stdout.trim().split('\n').slice(1);
-      for (const line of lines) {
+      const parts = res.stdout.split('---INODES---');
+      const byteLines = (parts[0] || '').trim().split('\n').slice(1);
+      const inodeLines = (parts[1] || '').trim().split('\n').slice(1);
+      const inodeMap = new Map();
+      for (const line of inodeLines) {
+        const ip = line.trim().split(/\s+/);
+        if (ip.length >= 6) {
+          inodeMap.set(ip[5], {
+            inodes_total: parseInt(ip[1], 10) || 0,
+            inodes_used: parseInt(ip[2], 10) || 0,
+            inodes_free: parseInt(ip[3], 10) || 0,
+            inodes_percent: parseFloat((ip[4] || '0').replace('%', '')) || 0,
+          });
+        }
+      }
+      for (const line of byteLines) {
         const p = line.trim().split(/\s+/);
         if (p.length >= 6) {
+          const mp = p[5];
+          const inInfo = inodeMap.get(mp) || {};
           disks.push({
             filesystem: p[0],
             total: parseInt(p[1], 10) || 0,
             used: parseInt(p[2], 10) || 0,
             available: parseInt(p[3], 10) || 0,
             percent: parseFloat((p[4] || '0').replace('%', '')) || 0,
-            mount_point: p[5]
+            mount_point: mp,
+            ...inInfo
           });
         }
       }
@@ -5303,21 +5320,54 @@ echo "Port ${port}/${proto} terminated."
 
     case 'disk_mount': {
       if (!entry) return '';
-      const device = String(args?.device || '').trim();
-      const mp = String(args?.mountPoint || '').trim();
+      const device = validateSafeToken(String(args?.device || '').trim(), /^\/dev\/[A-Za-z0-9._\/-]+$|^(?:UUID|LABEL)=[A-Za-z0-9._-]+$/, 'device path');
+      const mp = validateSafeToken(String(args?.mountPoint || args?.mount_point || '').trim(), /^\/[A-Za-z0-9._\/-]*$/, 'mount point');
       if (!device || !mp) throw new Error('Invalid mount parameters');
-      const opt = args?.options ? `-o ${shellQuote(validateSafeToken(args.options, /^[A-Za-z0-9,_=.-]+$/, 'mount options'))}` : '';
-      const res = await runRemotePrivExec(entry, `mount ${opt} -- ${shellQuote(device)} ${shellQuote(mp)} 2>&1`);
+      const optStr = args?.options ? validateSafeToken(args.options, /^[A-Za-z0-9,_=.-]+$/, 'mount options') : '';
+      const opt = optStr ? `-o ${shellQuote(optStr)}` : '';
+      const fstype = args?.fstype && args.fstype !== 'auto' ? validateSafeToken(args.fstype, /^[a-z0-9._-]+$/i, 'filesystem type') : '';
+      const fsOpt = fstype ? `-t ${shellQuote(fstype)}` : '';
+      const persist = Boolean(args?.persistFstab || args?.persist_fstab);
+
+      const qDev = shellQuote(device);
+      const qMp = shellQuote(mp);
+      let script = `set -e\nmkdir -p -- ${qMp}\nmount ${fsOpt} ${opt} -- ${qDev} ${qMp} 2>&1\n`;
+      if (persist) {
+        const entryFs = fstype || 'auto';
+        const entryOpts = optStr || 'defaults';
+        script += `if ! grep -qEs '^[[:space:]]*${device.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[[:space:]]+${mp.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[[:space:]]' /etc/fstab; then\n  printf '\\n%s %s %s %s 0 2\\n' ${qDev} ${qMp} ${shellQuote(entryFs)} ${shellQuote(entryOpts)} >> /etc/fstab\nfi\n`;
+      }
+      script += `echo "Successfully mounted ${device} to ${mp}"`;
+
+      const res = await runRemotePrivExec(entry, script);
+      if (res.exit_code !== 0 && res.stderr) throw new Error(res.stderr);
+      appendAuditEvent({ event: 'disk_mount', username: currentSession?.username || '', ip: clientIp, device, mountPoint: mp, status: 'ok' });
       return res.stdout || 'Mounted';
     }
 
     case 'disk_unmount': {
       if (!entry) return '';
-      const f = args?.force ? '-f' : '';
-      const l = args?.lazy ? '-l' : '';
       const target = String(args?.target || '').trim();
       if (!target) throw new Error('Invalid unmount target');
-      const res = await runRemotePrivExec(entry, `umount ${f} ${l} -- ${shellQuote(target)} 2>&1`);
+      const cleanTarget = target.replace(/\/+$/, '') || '/';
+      if (['/', '/boot', '/boot/efi', '/proc', '/sys', '/dev', '/etc'].includes(cleanTarget)) {
+        throw new Error(`Refusing to unmount protected system filesystem '${cleanTarget}'`);
+      }
+      const safeTarget = validateSafeToken(cleanTarget, /^\/dev\/[A-Za-z0-9._\/-]+$|^\/[A-Za-z0-9._\/-]*$/, 'unmount target');
+      const f = args?.force ? '-f' : '';
+      const l = args?.lazy ? '-l' : '';
+      const removeFromFstab = Boolean(args?.removeFromFstab || args?.remove_from_fstab);
+      const qTarget = shellQuote(safeTarget);
+
+      let script = `set -e\numount ${f} ${l} -- ${qTarget} 2>&1\n`;
+      if (removeFromFstab) {
+        script += `sed -i "\\#^[[:space:]]*${safeTarget.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[[:space:]]#d" /etc/fstab 2>/dev/null || sed -i "\\#[[:space:]]${safeTarget.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[[:space:]]#d" /etc/fstab 2>/dev/null || true\n`;
+      }
+      script += `echo "Successfully unmounted ${safeTarget}"`;
+
+      const res = await runRemotePrivExec(entry, script);
+      if (res.exit_code !== 0 && res.stderr) throw new Error(res.stderr);
+      appendAuditEvent({ event: 'disk_unmount', username: currentSession?.username || '', ip: clientIp, target: safeTarget, status: 'ok' });
       return res.stdout || 'Unmounted';
     }
 
@@ -5395,13 +5445,64 @@ echo "Port ${port}/${proto} terminated."
 
     case 'disk_resize_partition': {
       if (!entry) return '';
-      const { device, partNumber, newEnd = '100%' } = args || {};
+      const { device, partNumber, newEnd = '100%', partDevice, fstype } = args || {};
       const safeDev = validateSafeToken(device, /^\/dev\/[A-Za-z0-9._\/-]+$/, 'device path');
       const safeNum = validateInt(partNumber, 1, 128, 'partition number');
       const safeEnd = validateSafeToken(newEnd, /^[A-Za-z0-9.%+-]+$/, 'end boundary');
+      const defaultPdev = safeDev.match(/\d+$/) ? `${safeDev}p${safeNum}` : `${safeDev}${safeNum}`;
+      const safePdev = partDevice ? validateSafeToken(partDevice, /^\/dev\/[A-Za-z0-9._\/-]+$/, 'partition device') : defaultPdev;
+      const safeFs = fstype ? validateSafeToken(fstype, /^[a-z0-9._-]+$/i, 'filesystem type').toLowerCase() : '';
+
       const qDev = shellQuote(safeDev);
-      const guard = `set -e; [ -b ${qDev} ]; command -v parted >/dev/null 2>&1 || { echo "Missing required dependency 'parted'." >&2; exit 127; }`;
-      const res = await runRemotePrivExec(entry, `${guard}; parted -s -- ${qDev} resizepart ${safeNum} ${shellQuote(safeEnd)} 2>&1`);
+      const qPdev = shellQuote(safePdev);
+      const qEnd = shellQuote(safeEnd);
+
+      const script = `set -e
+[ -b ${qDev} ] || { echo "Refusing resize: selected disk is not a block device." >&2; exit 40; }
+[ -b ${qPdev} ] || { echo "Refusing resize: selected partition is not a block device." >&2; exit 41; }
+command -v parted >/dev/null 2>&1 || { echo "Missing required dependency 'parted'." >&2; exit 127; }
+
+# Swap safety check
+SWAP_NODES=$(swapon --noheadings --raw --show=NAME 2>/dev/null || true)
+PDEV_REAL=$(readlink -f -- ${qPdev} 2>/dev/null || echo ${qPdev})
+for S in $SWAP_NODES; do
+  if [ "$(readlink -f -- "$S" 2>/dev/null)" = "$PDEV_REAL" ]; then
+    echo "Refusing resize: selected partition is active swap." >&2
+    exit 48
+  fi
+done
+
+# Resize partition table boundary
+parted -s -- ${qDev} resizepart ${safeNum} ${qEnd} 2>&1
+partprobe ${qDev} 2>/dev/null || true
+command -v udevadm >/dev/null 2>&1 && udevadm settle 2>/dev/null || sleep 1
+
+# Filesystem expansion
+FS="${safeFs}"
+if [ -z "$FS" ]; then
+  FS=$(lsblk -no FSTYPE ${qPdev} 2>/dev/null || true)
+fi
+
+case "$FS" in
+  ext2|ext3|ext4)
+    command -v resize2fs >/dev/null 2>&1 && resize2fs ${qPdev} 2>&1 || true
+    ;;
+  xfs)
+    MP=$(findmnt -n -o TARGET ${qPdev} 2>/dev/null || true)
+    if [ -n "$MP" ]; then
+      xfs_growfs "$MP" 2>&1 || true
+    fi
+    ;;
+  btrfs)
+    MP=$(findmnt -n -o TARGET ${qPdev} 2>/dev/null || true)
+    if [ -n "$MP" ]; then
+      btrfs filesystem resize max "$MP" 2>&1 || true
+    fi
+    ;;
+esac
+echo "Partition #${safeNum} on ${safeDev} resized successfully."
+`;
+      const res = await runRemotePrivExec(entry, script);
       if (res.exit_code !== 0) throw new Error(res.stderr || res.stdout || 'Failed to resize partition');
       appendAuditEvent({ event: 'disk_resize_partition', username: currentSession?.username || '', ip: clientIp, device: safeDev, partNumber: safeNum, status: 'ok' });
       return res.stdout || 'Partition resized';
@@ -5451,8 +5552,24 @@ echo "Port ${port}/${proto} terminated."
       if (!entry) return '';
       const { device, repair } = args || {};
       const safeDev = validateSafeToken(device, /^\/dev\/[A-Za-z0-9._\/-]+$/, 'device path');
-      const opt = repair ? '-y' : '-n';
-      const res = await runRemotePrivExec(entry, `fsck ${opt} -- ${shellQuote(safeDev)} 2>&1`);
+      const qDev = shellQuote(safeDev);
+
+      const script = `set -e
+DEV=${qDev}
+[ -b "$DEV" ] || { echo "ERROR: $DEV is not a block device" >&2; exit 1; }
+IS_MOUNTED=$(findmnt -rn -S "$DEV" 2>/dev/null || true)
+REPAIR="${repair ? '1' : '0'}"
+
+if [ -n "$IS_MOUNTED" ] && [ "$REPAIR" = "1" ]; then
+  echo "SAFETY WARNING: Cannot run fsck automatic repair (-y) while filesystem is mounted ($IS_MOUNTED)!" >&2
+  echo "Running fsck in safe non-destructive read-only mode (-n) instead to prevent filesystem corruption." >&2
+  fsck -n -- "$DEV" 2>&1 || true
+else
+  OPT="${repair ? '-y' : '-n'}"
+  fsck $OPT -- "$DEV" 2>&1 || true
+fi
+`;
+      const res = await runRemotePrivExec(entry, script);
       return res.stdout || res.stderr || 'Check completed';
     }
 
