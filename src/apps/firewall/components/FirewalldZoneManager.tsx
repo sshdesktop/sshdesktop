@@ -22,10 +22,15 @@ export default function FirewalldZoneManager({
   const [loading, setLoading] = useState(false);
 
   const loadZoneDetails = async (zName: string) => {
-    setSelectedZone(zName);
+    const cleanZone = zName.trim();
+    if (!/^[a-zA-Z0-9_-]+$/.test(cleanZone)) {
+      setZoneDetails('Invalid zone name.');
+      return;
+    }
+    setSelectedZone(cleanZone);
     setLoading(true);
     try {
-      const res = await sshExec(connId, `sudo firewall-cmd --zone=${zName} --list-all 2>&1`);
+      const res = await sshExec(connId, `sudo firewall-cmd --zone=${cleanZone} --list-all 2>&1`);
       setZoneDetails(res.stdout || 'No details available.');
     } catch {
       setZoneDetails('Failed to load zone details.');
@@ -35,8 +40,10 @@ export default function FirewalldZoneManager({
   };
 
   const handleSetDefaultZone = async (zName: string) => {
+    const cleanZone = zName.trim();
+    if (!/^[a-zA-Z0-9_-]+$/.test(cleanZone)) return;
     try {
-      await sshExec(connId, `sudo firewall-cmd --set-default-zone=${zName} && sudo firewall-cmd --reload`);
+      await sshExec(connId, `sudo firewall-cmd --set-default-zone=${cleanZone} && sudo firewall-cmd --reload`);
       onRefresh();
     } catch (err) {
       console.warn('Failed to set default zone:', err);

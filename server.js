@@ -4332,20 +4332,48 @@ curl -4s --connect-timeout 2 https://api.ipify.org 2>/dev/null || curl -4s --con
       const port = validateInt(payload.port || payload.to_port, 1, 65535, 'port');
       const proto = validateSafeToken(payload.protocol || 'tcp', /^(?:tcp|udp|any)$/i, 'protocol').toLowerCase();
       const action = validateSafeToken(payload.action || 'allow', /^(?:allow|deny|reject|limit)$/i, 'action').toLowerCase();
+      const direction = String(payload.direction || 'in').toLowerCase() === 'out' ? 'out' : 'in';
+      const fromIp = String(payload.from_ip || '').trim();
+      const comment = String(payload.comment || '').trim();
+      const zone = payload.zone ? validateSafeToken(payload.zone, /^[a-zA-Z0-9_-]+$/, 'zone') : '';
       const detectRes = await runRemoteExec(entry.client, "if command -v ufw >/dev/null 2>&1; then echo 'ufw'; elif command -v firewall-cmd >/dev/null 2>&1; then echo 'firewalld'; elif command -v nft >/dev/null 2>&1; then echo 'nftables'; elif command -v iptables >/dev/null 2>&1; then echo 'iptables'; else echo 'none'; fi");
       const fw = payload.backend ? validateSafeToken(payload.backend, /^(?:ufw|firewalld|iptables|nftables)$/i, 'backend').toLowerCase() : (detectRes.stdout || '').trim().toLowerCase();
       let cmd = '';
       if (fw.includes('ufw')) {
-        cmd = `${proto === 'any' ? `ufw ${action} ${port}` : `ufw ${action} ${port}/${proto}`} 2>&1 && ufw status | head -n 15 2>&1`;
+        let ufwCmd = `ufw ${action}`;
+        if (direction === 'out') ufwCmd += ' out';
+        if (fromIp && fromIp.toLowerCase() !== 'anywhere' && fromIp.toLowerCase() !== 'any') {
+          ufwCmd += ` from ${shellQuote(fromIp)} to any port ${port}`;
+          if (proto !== 'any') ufwCmd += ` proto ${proto}`;
+        } else if (proto !== 'any') {
+          ufwCmd += ` ${port}/${proto}`;
+        } else {
+          ufwCmd += ` ${port}`;
+        }
+        if (comment) {
+          ufwCmd += ` comment ${shellQuote(comment.slice(0, 128))}`;
+        }
+        cmd = `${ufwCmd} 2>&1 && ufw status | head -n 15 2>&1`;
       } else if (fw.includes('firewalld')) {
-        if (action !== 'allow') throw new Error(`firewalld port rule helper only supports 'allow'; use rich rules for '${action}'.`);
-        cmd = proto === 'any'
-          ? `firewall-cmd --permanent --add-port=${port}/tcp 2>&1 && firewall-cmd --permanent --add-port=${port}/udp 2>&1 && firewall-cmd --reload 2>&1 && firewall-cmd --list-ports 2>&1`
-          : `firewall-cmd --permanent --add-port=${port}/${proto} 2>&1 && firewall-cmd --reload 2>&1 && firewall-cmd --list-ports 2>&1`;
+        const zoneFlag = zone ? ` --zone=${shellQuote(zone)}` : '';
+        if (action === 'allow' && (!fromIp || fromIp.toLowerCase() === 'anywhere' || fromIp.toLowerCase() === 'any')) {
+          cmd = proto === 'any'
+            ? `firewall-cmd --permanent${zoneFlag} --add-port=${port}/tcp 2>&1 && firewall-cmd --permanent${zoneFlag} --add-port=${port}/udp 2>&1 && firewall-cmd --reload 2>&1 && firewall-cmd --list-ports 2>&1`
+            : `firewall-cmd --permanent${zoneFlag} --add-port=${port}/${proto} 2>&1 && firewall-cmd --reload 2>&1 && firewall-cmd --list-ports 2>&1`;
+        } else {
+          const target = action === 'allow' ? 'accept' : action === 'reject' ? 'reject' : 'drop';
+          const srcClause = (fromIp && fromIp.toLowerCase() !== 'anywhere' && fromIp.toLowerCase() !== 'any') ? ` source address="${fromIp}"` : '';
+          const pList = proto === 'any' ? ['tcp', 'udp'] : [proto];
+          const rules = pList.map(p => `rule family="ipv4"${srcClause} port port="${port}" protocol="${p}" ${target}`);
+          const adds = rules.map(r => `firewall-cmd --permanent${zoneFlag} --add-rich-rule=${shellQuote(r)} 2>&1`).join(' && ');
+          cmd = `${adds} && firewall-cmd --reload 2>&1`;
+        }
       } else if (fw.includes('iptables')) {
         const target = action === 'allow' ? 'ACCEPT' : action === 'reject' ? 'REJECT' : 'DROP';
+        const chain = direction === 'out' ? 'OUTPUT' : 'INPUT';
+        const srcClause = (fromIp && fromIp.toLowerCase() !== 'anywhere' && fromIp.toLowerCase() !== 'any') ? ` -s ${shellQuote(fromIp)}` : '';
         const ipProto = proto === 'any' ? 'tcp' : proto;
-        cmd = `iptables -A INPUT -p ${ipProto} --dport ${port} -j ${target} 2>&1 && iptables -L INPUT -n --line-numbers | head -n 15 2>&1`;
+        cmd = `iptables -A ${chain}${srcClause} -p ${ipProto} --dport ${port} -j ${target} 2>&1 && iptables -L ${chain} -n --line-numbers | head -n 15 2>&1`;
       } else {
         throw new Error(`Adding rules is not supported on backend '${fw}' in web mode.`);
       }

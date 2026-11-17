@@ -4,6 +4,7 @@ import {
 } from 'lucide-react';
 import { FirewallRuleItem } from '../../../lib/tauri-bridge';
 import { PortalContextMenu } from '../../../components/PortalContextMenu';
+import { generateShellCommand } from '../firewall-utils';
 
 interface FirewallContextMenuProps {
   x: number;
@@ -34,13 +35,7 @@ export default function FirewallContextMenu({
   };
 
   const getShellCommand = () => {
-    const act = rule.action.toLowerCase();
-    const port = rule.to_port;
-    const proto = rule.protocol.toLowerCase();
-    if (backend === 'firewalld') {
-      return `sudo firewall-cmd --permanent --add-port=${port}/${proto} && sudo firewall-cmd --reload`;
-    }
-    return `sudo ufw ${act} ${port}/${proto}`;
+    return generateShellCommand(rule, (backend === 'firewalld' || backend === 'iptables') ? backend : 'ufw');
   };
 
   return (

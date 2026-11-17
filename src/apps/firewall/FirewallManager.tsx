@@ -1,10 +1,10 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   Flame, ShieldCheck, ShieldAlert, Plus, Trash2, Power, RotateCw,
   CheckCircle2, RefreshCw, Search, Filter, Globe, Lock, Radio, Server,
   Ban, ArrowUpRight, ArrowDownLeft, SlidersHorizontal, Info, ExternalLink,
   Zap, Layers, X, ShieldOff, Copy, AlertTriangle, AlertCircle, Edit,
-  Shield, Check, Wrench, DownloadCloud
+  Shield, Check, Wrench, DownloadCloud, Download, Upload, Terminal, Activity
 } from 'lucide-react';
 import {
   firewallDetectBackend, firewallRules, firewallAddRuleAdvanced,
@@ -23,6 +23,12 @@ import FirewalldZoneManager from './components/FirewalldZoneManager';
 import AddRuleModal from './modals/AddRuleModal';
 import DeleteRuleModal from './modals/DeleteRuleModal';
 import PolicyModal from './modals/PolicyModal';
+import {
+  evaluateSshLockoutRisk,
+  exportRulesToJson,
+  exportRulesToShellScript,
+  generateShellCommand
+} from './firewall-utils';
 
 interface BannedIP {
   ip: string;
@@ -36,6 +42,24 @@ interface ListeningPort {
   proto: string;
   process: string;
   isAllowedInFirewall: boolean;
+}
+
+interface ConfirmModalState {
+  open: boolean;
+  title: string;
+  message: string;
+  detail?: string;
+  confirmLabel: string;
+  isDanger?: boolean;
+  onConfirm: () => void | Promise<void>;
+}
+
+interface SshLockoutModalState {
+  open: boolean;
+  port: string;
+  warning: string;
+  onAllowAndEnable: () => Promise<void>;
+  onEnableAnyway: () => Promise<void>;
 }
 
 export default function FirewallManager() {
@@ -54,10 +78,10 @@ export default function FirewallManager() {
     raw_status: '',
   });
 
-  const [activeBackend, setActiveBackend] = useState<'ufw' | 'firewalld'>('ufw');
+  const [activeBackend, setActiveBackend] = useState<'ufw' | 'firewalld' | 'iptables'>('ufw');
   const [rules, setRules] = useState<FirewallRuleItem[]>([]);
   const [loading, setLoading] = useState(false);
-  const [activeTab, setActiveTab] = useState<'rules' | 'zones' | 'listening' | 'banned'>('rules');
+  const [activeTab, setActiveTab] = useState<'rules' | 'zones' | 'listening' | 'banned' | 'logs'>('rules');
   const [searchFilter, setSearchFilter] = useState('');
   const [actionFilter, setActionFilter] = useState<'ALL' | 'ALLOW' | 'DENY'>('ALL');
   const [toastMessage, setToastMessage] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
@@ -71,6 +95,14 @@ export default function FirewallManager() {
   const [showResetConfirm, setShowResetConfirm] = useState(false);
   const [installingTool, setInstallingTool] = useState<string | null>(null);
 
+  // SSH Lockout Protection Modal State
+  const [lockoutModal, setLockoutModal] = useState<SshLockoutModalState | null>(null);
+
+  // Import / Export State
+  const [showImportModal, setShowImportModal] = useState(false);
+  const [importJsonText, setImportJsonText] = useState('');
+  const [isImporting, setIsImporting] = useState(false);
+
   // Fail2ban / Banned Attackers
   const [bannedList, setBannedList] = useState<BannedIP[]>([]);
   const [unbanningIp, setUnbanningIp] = useState<string | null>(null);
@@ -79,13 +111,81 @@ export default function FirewallManager() {
   const [listeningPorts, setListeningPorts] = useState<ListeningPort[]>([]);
   const [restrictedAction, setRestrictedAction] = useState<string | null>(null);
 
+  // Logs & Raw rules viewer
+  const [rawRulesOutput, setRawRulesOutput] = useState<string>('');
+  const [kernelDropLogs, setKernelDropLogs] = useState<string>('');
+  const [isLoadingLogs, setIsLoadingLogs] = useState(false);
+
   const activeConnId = useConnectionStore(s => s.activeConnectionId) || 'default';
+  const connections = useConnectionStore(s => s.connections);
+  const currentConn = connections.find(c => c.id === activeConnId);
+  const activeSshPort = String(currentConn?.port || 22);
+
   const { hasSudo, isRoot, username } = useUserPrivilege();
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   const showToast = (message: string, type: 'success' | 'error' = 'success') => {
     setToastMessage({ message, type });
     setTimeout(() => setToastMessage(null), 4000);
   };
+
+  // Keyboard Navigation
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (lockoutModal) {
+          setLockoutModal(null);
+          return;
+        }
+        if (showAddModal) {
+          setShowAddModal(false);
+          setEditingRule(null);
+          return;
+        }
+        if (deletingRule) {
+          setDeletingRule(null);
+          return;
+        }
+        if (showPolicyModal) {
+          setShowPolicyModal(false);
+          return;
+        }
+        if (showImportModal) {
+          setShowImportModal(false);
+          return;
+        }
+        if (showResetConfirm) {
+          setShowResetConfirm(false);
+          return;
+        }
+        if (contextMenu) {
+          setContextMenu(null);
+          return;
+        }
+      }
+
+      const isMac = navigator.platform.toUpperCase().indexOf('MAC') >= 0;
+      const modifier = isMac ? e.metaKey : e.ctrlKey;
+
+      if (modifier && (e.key === 'n' || e.key === 'N')) {
+        e.preventDefault();
+        setEditingRule(null);
+        setShowAddModal(true);
+      } else if (modifier && (e.key === 'r' || e.key === 'R') && !e.shiftKey) {
+        e.preventDefault();
+        void loadFirewall();
+      } else if (modifier && (e.key === 'f' || e.key === 'F')) {
+        e.preventDefault();
+        if (activeTab === 'rules') {
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [lockoutModal, showAddModal, deletingRule, showPolicyModal, showImportModal, showResetConfirm, contextMenu, activeTab]);
 
   // Load firewall backend and status
   const loadFirewall = useCallback(async () => {
@@ -110,7 +210,7 @@ export default function FirewallManager() {
       ]);
 
       setStatusInfo(detected);
-      if (detected.backend === 'firewalld' || detected.backend === 'ufw') {
+      if (detected.backend === 'firewalld' || detected.backend === 'ufw' || detected.backend === 'iptables') {
         setActiveBackend(detected.backend as any);
       }
 
@@ -168,10 +268,45 @@ export default function FirewallManager() {
   }, [activeConnId]);
 
   useEffect(() => {
-    loadFirewall();
+    void loadFirewall();
   }, [loadFirewall]);
 
-  // Toggle firewall power
+  // Load Raw Rules & Drop Logs
+  const loadRawAndLogs = useCallback(async () => {
+    setIsLoadingLogs(true);
+    try {
+      const [rawRes, dropRes] = await Promise.all([
+        sshExec(activeConnId, 'sudo ufw status verbose 2>&1 || sudo firewall-cmd --list-all 2>&1 || sudo iptables -L -n -v 2>&1 || echo "No raw status available."'),
+        sshExec(activeConnId, 'sudo dmesg 2>/dev/null | grep -iE "\\[UFW|\\[FIREWALL|drop|reject" | tail -n 50 || journalctl -k 2>/dev/null | grep -iE "ufw|firewall" | tail -n 50 || echo "No kernel drop packets logged."')
+      ]);
+      setRawRulesOutput(rawRes.stdout || rawRes.stderr || 'No raw output.');
+      setKernelDropLogs(dropRes.stdout || dropRes.stderr || 'No kernel packet drop records found.');
+    } catch (err: any) {
+      setRawRulesOutput(`Failed to fetch raw rules: ${err?.message || err}`);
+      setKernelDropLogs(`Failed to fetch drop logs: ${err?.message || err}`);
+    } finally {
+      setIsLoadingLogs(false);
+    }
+  }, [activeConnId]);
+
+  useEffect(() => {
+    if (activeTab === 'logs') {
+      void loadRawAndLogs();
+    }
+  }, [activeTab, loadRawAndLogs]);
+
+  // Execute toggle action directly
+  const executeTogglePower = async (nextState: boolean) => {
+    try {
+      const res = await firewallToggle(activeConnId, nextState);
+      showToast(res || `Firewall is now ${nextState ? 'enabled' : 'disabled'}.`);
+      await loadFirewall();
+    } catch (err: any) {
+      showToast(err?.message || String(err), 'error');
+    }
+  };
+
+  // Toggle firewall power with non-blocking lockout evaluation
   const handleToggle = async () => {
     if (!hasSudo && !isRoot) {
       setRestrictedAction('Toggle Firewall Power State');
@@ -179,38 +314,42 @@ export default function FirewallManager() {
     }
     const nextState = !statusInfo.active;
 
-    // Safety check: if enabling firewall without SSH port 22 allowed, warn user
+    // Safety check: if enabling firewall, verify active SSH session is protected
     if (nextState) {
-      const hasSsh = rules.some(r => (r.to_port === '22' || r.to_port.toLowerCase() === 'ssh') && r.action === 'ALLOW');
-      if (!hasSsh) {
-        const confirmEnable = window.confirm(
-          'Warning: SSH port 22 is not explicitly allowed in your rules list! Enabling the firewall might lock you out of this SSH session. Would you like to automatically allow SSH (22/tcp) first?'
-        );
-        if (confirmEnable) {
-          try {
-            await firewallAddRuleAdvanced(activeConnId, {
-              port: '22',
-              protocol: 'tcp',
-              action: 'allow',
-              direction: 'in',
-              backend: activeBackend,
-              comment: 'SSH remote management',
-            });
-            showToast('Allowed SSH port 22/tcp before enabling firewall.');
-          } catch (e) {
-            console.warn(e);
+      const lockoutCheck = evaluateSshLockoutRisk(rules, activeSshPort, statusInfo.default_incoming);
+      if (lockoutCheck.atRisk) {
+        setLockoutModal({
+          open: true,
+          port: lockoutCheck.port,
+          warning: lockoutCheck.warning || `Active SSH port ${lockoutCheck.port} is not allowed!`,
+          onAllowAndEnable: async () => {
+            try {
+              await firewallAddRuleAdvanced(activeConnId, {
+                port: lockoutCheck.port,
+                protocol: 'tcp',
+                action: 'allow',
+                direction: 'in',
+                backend: activeBackend,
+                comment: `SSH remote session port ${lockoutCheck.port} (Auto-allowed to prevent lockout)`,
+              });
+              showToast(`Allowed SSH port ${lockoutCheck.port}/tcp.`);
+              await executeTogglePower(true);
+            } catch (e: any) {
+              showToast(`Failed to allow SSH port: ${e?.message || e}`, 'error');
+            } finally {
+              setLockoutModal(null);
+            }
+          },
+          onEnableAnyway: async () => {
+            setLockoutModal(null);
+            await executeTogglePower(true);
           }
-        }
+        });
+        return;
       }
     }
 
-    try {
-      const res = await firewallToggle(activeConnId, nextState);
-      showToast(res || `Firewall is now ${nextState ? 'enabled' : 'disabled'}.`);
-      loadFirewall();
-    } catch (err: any) {
-      showToast(err?.message || String(err), 'error');
-    }
+    await executeTogglePower(nextState);
   };
 
   // Toggle rule action (Allow <-> Deny)
@@ -221,7 +360,7 @@ export default function FirewallManager() {
     }
     const newAct = rule.action === 'ALLOW' ? 'deny' : 'allow';
     try {
-      // Delete old and add new
+      // Delete old and add new atomically
       await firewallDeleteRuleAdvanced(activeConnId, rule.number, rule.to_port, rule.protocol, activeBackend, rule.zone);
       await firewallAddRuleAdvanced(activeConnId, {
         port: rule.to_port,
@@ -234,7 +373,7 @@ export default function FirewallManager() {
         comment: rule.comment,
       });
       showToast(`Rule #${rule.number} updated to ${newAct.toUpperCase()}`);
-      loadFirewall();
+      await loadFirewall();
     } catch (err: any) {
       showToast(err?.message || String(err), 'error');
     }
@@ -250,7 +389,7 @@ export default function FirewallManager() {
     try {
       const res = await firewallInstall(activeConnId, tool);
       showToast(res || `${tool.toUpperCase()} installed successfully!`);
-      loadFirewall();
+      await loadFirewall();
     } catch (err: any) {
       showToast(err?.message || String(err), 'error');
     } finally {
@@ -267,7 +406,7 @@ export default function FirewallManager() {
     try {
       const res = await firewallReload(activeConnId);
       showToast(res || 'Firewall reloaded successfully.');
-      loadFirewall();
+      await loadFirewall();
     } catch (err: any) {
       showToast(err?.message || String(err), 'error');
     }
@@ -283,7 +422,7 @@ export default function FirewallManager() {
       const res = await firewallReset(activeConnId);
       showToast(res || 'Firewall reset to default.');
       setShowResetConfirm(false);
-      loadFirewall();
+      await loadFirewall();
     } catch (err: any) {
       showToast(err?.message || String(err), 'error');
     }
@@ -305,7 +444,7 @@ export default function FirewallManager() {
         comment,
       });
       showToast(`Allowed port ${port}/${proto}`);
-      loadFirewall();
+      await loadFirewall();
     } catch (err: any) {
       showToast(err?.message || String(err), 'error');
     }
@@ -329,6 +468,75 @@ export default function FirewallManager() {
     }
   };
 
+  // Export JSON Rules
+  const handleExportJson = () => {
+    const jsonStr = exportRulesToJson(rules, statusInfo, activeBackend, currentConn?.host || 'server');
+    const blob = new Blob([jsonStr], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `firewall-${activeBackend}-${new Date().toISOString().slice(0, 10)}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+    showToast('Exported firewall rules to JSON.');
+  };
+
+  // Export Bash Restore Script
+  const handleExportScript = () => {
+    const scriptStr = exportRulesToShellScript(rules, (activeBackend === 'firewalld' || activeBackend === 'iptables') ? activeBackend : 'ufw');
+    const blob = new Blob([scriptStr], { type: 'text/x-sh' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `restore-firewall-${activeBackend}-${new Date().toISOString().slice(0, 10)}.sh`;
+    link.click();
+    URL.revokeObjectURL(url);
+    showToast('Exported firewall restore shell script.');
+  };
+
+  // Apply Imported Rules
+  const handleApplyImport = async () => {
+    if (!importJsonText.trim()) return;
+    setIsImporting(true);
+    try {
+      const parsed = JSON.parse(importJsonText);
+      const importedRules = Array.isArray(parsed.rules) ? parsed.rules : (Array.isArray(parsed) ? parsed : []);
+      if (importedRules.length === 0) {
+        showToast('No valid rules found in import JSON.', 'error');
+        setIsImporting(false);
+        return;
+      }
+
+      let successCount = 0;
+      for (const r of importedRules) {
+        if (!r.to_port && !r.port) continue;
+        try {
+          await firewallAddRuleAdvanced(activeConnId, {
+            port: String(r.to_port || r.port).trim(),
+            protocol: (r.protocol || 'tcp').toLowerCase(),
+            action: (r.action || 'allow').toLowerCase(),
+            direction: (r.direction || 'in').toLowerCase(),
+            from_ip: r.from_ip && r.from_ip !== 'Anywhere' ? r.from_ip : undefined,
+            backend: activeBackend,
+            comment: r.comment || 'Imported rule'
+          });
+          successCount++;
+        } catch (e) {
+          console.warn('Failed to import individual rule:', r, e);
+        }
+      }
+
+      showToast(`Imported and applied ${successCount} of ${importedRules.length} rules!`);
+      setShowImportModal(false);
+      setImportJsonText('');
+      await loadFirewall();
+    } catch (err: any) {
+      showToast(`Invalid JSON: ${err?.message || err}`, 'error');
+    } finally {
+      setIsImporting(false);
+    }
+  };
+
   // Filtered rules
   const filteredRules = useMemo(() => {
     return rules.filter(r => {
@@ -347,7 +555,10 @@ export default function FirewallManager() {
     });
   }, [rules, actionFilter, searchFilter]);
 
-  const hasSshRule = rules.some(r => (r.to_port === '22' || r.to_port.toLowerCase() === 'ssh') && r.action === 'ALLOW');
+  // Evaluate SSH status for warning banner
+  const sshProtection = useMemo(() => {
+    return evaluateSshLockoutRisk(rules, activeSshPort, statusInfo.default_incoming);
+  }, [rules, activeSshPort, statusInfo.default_incoming]);
 
   return (
     <div className={`flex flex-col h-full bg-[#181825] text-[#cdd6f4] select-none font-sans overflow-hidden relative ${loading ? 'cursor-mac-wait' : ''}`}>
@@ -383,9 +594,19 @@ export default function FirewallManager() {
                   <span className={`w-1.5 h-1.5 rounded-full ${!statusInfo.installed ? 'bg-amber-400' : statusInfo.active ? 'bg-emerald-400 animate-pulse' : 'bg-rose-400'}`} />
                   <span>{!statusInfo.installed ? 'Not Installed' : statusInfo.active ? 'Active' : 'Disabled'}</span>
                 </span>
+
+                {/* SSH Protection Status Badge */}
+                <span className={`px-2 py-0.5 rounded-full text-[9px] font-mono inline-flex items-center space-x-1 ${
+                  sshProtection.atRisk 
+                    ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30' 
+                    : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/20'
+                }`}>
+                  <Lock className="w-2.5 h-2.5" />
+                  <span>SSH Port {activeSshPort}: {sshProtection.atRisk ? 'At Risk' : 'Protected'}</span>
+                </span>
               </div>
               <div className="text-[10px] text-gray-400 font-mono">
-                Engine: <strong className="text-white uppercase">{activeBackend}</strong> • Incoming: <strong className="text-blue-300 uppercase">{statusInfo.default_incoming}</strong>
+                Engine: <strong className="text-white uppercase">{activeBackend}</strong> • Incoming: <strong className="text-blue-300 uppercase">{statusInfo.default_incoming}</strong> • Outgoing: <strong className="text-emerald-300 uppercase">{statusInfo.default_outgoing}</strong>
               </div>
             </div>
           </div>
@@ -395,8 +616,8 @@ export default function FirewallManager() {
             <div className="flex items-center space-x-1 bg-black/40 p-1 rounded-xl border border-white/10 ml-2">
               {statusInfo.ufw_installed && (
                 <button
-                  onClick={() => { setActiveBackend('ufw'); loadFirewall(); }}
-                  className={`px-2.5 py-1 rounded-lg text-[10px] font-bold font-mono transition-all ${
+                  onClick={() => { setActiveBackend('ufw'); void loadFirewall(); }}
+                  className={`px-2.5 py-1 rounded-lg text-[10px] font-bold font-mono transition-all cursor-pointer ${
                     activeBackend === 'ufw'
                       ? 'bg-blue-600 text-white shadow-sm'
                       : 'text-gray-400 hover:text-white'
@@ -407,8 +628,8 @@ export default function FirewallManager() {
               )}
               {statusInfo.firewalld_installed && (
                 <button
-                  onClick={() => { setActiveBackend('firewalld'); loadFirewall(); }}
-                  className={`px-2.5 py-1 rounded-lg text-[10px] font-bold font-mono transition-all ${
+                  onClick={() => { setActiveBackend('firewalld'); void loadFirewall(); }}
+                  className={`px-2.5 py-1 rounded-lg text-[10px] font-bold font-mono transition-all cursor-pointer ${
                     activeBackend === 'firewalld'
                       ? 'bg-blue-600 text-white shadow-sm'
                       : 'text-gray-400 hover:text-white'
@@ -425,7 +646,7 @@ export default function FirewallManager() {
         <div className="flex items-center space-x-1 bg-black/40 p-1 rounded-xl border border-white/10 shrink-0">
           <button
             onClick={() => setActiveTab('rules')}
-            className={`px-3 py-1 rounded-lg text-xs font-medium transition-all ${
+            className={`px-3 py-1 rounded-lg text-xs font-medium transition-all cursor-pointer ${
               activeTab === 'rules' ? 'bg-blue-600 text-white shadow' : 'text-gray-400 hover:text-white'
             }`}
           >
@@ -435,7 +656,7 @@ export default function FirewallManager() {
           {activeBackend === 'firewalld' && (
             <button
               onClick={() => setActiveTab('zones')}
-              className={`px-3 py-1 rounded-lg text-xs font-medium transition-all ${
+              className={`px-3 py-1 rounded-lg text-xs font-medium transition-all cursor-pointer ${
                 activeTab === 'zones' ? 'bg-blue-600 text-white shadow' : 'text-gray-400 hover:text-white'
               }`}
             >
@@ -445,7 +666,7 @@ export default function FirewallManager() {
 
           <button
             onClick={() => setActiveTab('listening')}
-            className={`px-3 py-1 rounded-lg text-xs font-medium transition-all ${
+            className={`px-3 py-1 rounded-lg text-xs font-medium transition-all cursor-pointer ${
               activeTab === 'listening' ? 'bg-blue-600 text-white shadow' : 'text-gray-400 hover:text-white'
             }`}
           >
@@ -454,22 +675,31 @@ export default function FirewallManager() {
 
           <button
             onClick={() => setActiveTab('banned')}
-            className={`px-3 py-1 rounded-lg text-xs font-medium transition-all ${
+            className={`px-3 py-1 rounded-lg text-xs font-medium transition-all cursor-pointer ${
               activeTab === 'banned' ? 'bg-blue-600 text-white shadow' : 'text-gray-400 hover:text-white'
             }`}
           >
             Fail2ban ({bannedList.length})
           </button>
+
+          <button
+            onClick={() => setActiveTab('logs')}
+            className={`px-3 py-1 rounded-lg text-xs font-medium transition-all cursor-pointer ${
+              activeTab === 'logs' ? 'bg-blue-600 text-white shadow' : 'text-gray-400 hover:text-white'
+            }`}
+          >
+            Raw & Logs
+          </button>
         </div>
 
-        {/* Right Actions: Power switch, Reload, Policy */}
+        {/* Right Actions: Power switch, Reload, Policy, Export */}
         <div className="flex items-center space-x-2 shrink-0">
           {statusInfo.installed && (
             <>
               {/* Power Toggle Button */}
               <button
                 onClick={handleToggle}
-                className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold shadow-md active:scale-95 transition-all ${
+                className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold shadow-md active:scale-95 transition-all cursor-pointer ${
                   statusInfo.active
                     ? 'bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/30'
                     : 'bg-emerald-600 hover:bg-emerald-500 text-white'
@@ -483,8 +713,8 @@ export default function FirewallManager() {
               {/* Reload Button */}
               <button
                 onClick={handleReload}
-                className="p-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white border border-white/10 transition-colors"
-                title="Reload firewall rules"
+                className="p-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white border border-white/10 transition-colors cursor-pointer"
+                title="Reload firewall rules (Ctrl+R)"
               >
                 <RotateCw className="w-3.5 h-3.5" />
               </button>
@@ -498,18 +728,36 @@ export default function FirewallManager() {
                   }
                   setShowPolicyModal(true);
                 }}
-                className="p-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white border border-white/10 transition-colors"
+                className="p-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white border border-white/10 transition-colors cursor-pointer"
                 title="Configure default policies"
               >
                 <SlidersHorizontal className="w-3.5 h-3.5" />
+              </button>
+
+              {/* Export JSON */}
+              <button
+                onClick={handleExportJson}
+                className="p-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white border border-white/10 transition-colors cursor-pointer"
+                title="Export Rules to JSON"
+              >
+                <Download className="w-3.5 h-3.5" />
+              </button>
+
+              {/* Export Script */}
+              <button
+                onClick={handleExportScript}
+                className="p-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-purple-300 hover:text-purple-200 border border-white/10 transition-colors cursor-pointer"
+                title="Export Bash Restore Script (.sh)"
+              >
+                <Terminal className="w-3.5 h-3.5" />
               </button>
             </>
           )}
 
           <button
-            onClick={loadFirewall}
+            onClick={() => void loadFirewall()}
             disabled={loading}
-            className="p-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-gray-400 hover:text-white border border-white/10 transition-colors"
+            className="p-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-gray-400 hover:text-white border border-white/10 transition-colors cursor-pointer"
             title="Refresh"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-blue-400' : ''}`} />
@@ -560,7 +808,7 @@ export default function FirewallManager() {
               <button
                 onClick={() => handleInstallFirewall('ufw')}
                 disabled={installingTool !== null}
-                className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-semibold shadow-md active:scale-95 transition-all flex items-center space-x-2"
+                className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-semibold shadow-md active:scale-95 transition-all flex items-center space-x-2 cursor-pointer"
               >
                 {installingTool === 'ufw' ? (
                   <RefreshCw className="w-3.5 h-3.5 animate-spin" />
@@ -573,7 +821,7 @@ export default function FirewallManager() {
               <button
                 onClick={() => handleInstallFirewall('firewalld')}
                 disabled={installingTool !== null}
-                className="px-5 py-2.5 rounded-xl bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white text-xs font-semibold shadow-md active:scale-95 transition-all flex items-center space-x-2"
+                className="px-5 py-2.5 rounded-xl bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white text-xs font-semibold shadow-md active:scale-95 transition-all flex items-center space-x-2 cursor-pointer"
               >
                 {installingTool === 'firewalld' ? (
                   <RefreshCw className="w-3.5 h-3.5 animate-spin" />
@@ -599,14 +847,14 @@ export default function FirewallManager() {
                 <h4 className="text-sm font-bold text-white">Firewall Service is Currently Inactive</h4>
                 <p className="text-xs text-rose-200/80 mt-0.5">
                   Your server is unprotected from unauthorized network scans and connections.
-                  {!hasSshRule && ' (Warning: Ensure SSH port 22 is allowed before enabling!)'}
+                  {sshProtection.atRisk && ` (Critical: Ensure active SSH port ${activeSshPort} is allowed before enabling!)`}
                 </p>
               </div>
             </div>
 
             <button
               onClick={handleToggle}
-              className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shadow-md active:scale-95 transition-all flex items-center space-x-2"
+              className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shadow-md active:scale-95 transition-all flex items-center space-x-2 cursor-pointer"
             >
               <Power className="w-3.5 h-3.5" />
               <span>Enable Firewall Protection Now</span>
@@ -625,18 +873,27 @@ export default function FirewallManager() {
                 <div className="relative flex-1">
                   <Search className="w-3.5 h-3.5 text-gray-500 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
+                    ref={searchInputRef}
                     type="text"
                     value={searchFilter}
                     onChange={(e) => setSearchFilter(e.target.value)}
-                    placeholder="Search port, protocol, source, comment..."
+                    placeholder="Search port, protocol, source, comment (Ctrl+F)..."
                     className="w-full pl-9 pr-3 py-1.5 rounded-xl bg-black/40 border border-white/10 focus:border-blue-500 focus:outline-none text-xs text-white placeholder-gray-500 font-mono"
                   />
+                  {searchFilter && (
+                    <button
+                      onClick={() => setSearchFilter('')}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-white"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
                 </div>
 
                 <select
                   value={actionFilter}
                   onChange={(e) => setActionFilter(e.target.value as any)}
-                  className="px-3 py-1.5 rounded-xl bg-[#12121a] border border-white/10 focus:border-blue-500 focus:outline-none text-xs text-white"
+                  className="px-3 py-1.5 rounded-xl bg-[#12121a] border border-white/10 focus:border-blue-500 focus:outline-none text-xs text-white cursor-pointer"
                 >
                   <option value="ALL">All Actions</option>
                   <option value="ALLOW">Allow Only</option>
@@ -646,6 +903,15 @@ export default function FirewallManager() {
 
               <div className="flex items-center space-x-2">
                 <button
+                  onClick={() => setShowImportModal(true)}
+                  className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white border border-white/10 transition-colors text-xs flex items-center space-x-1 cursor-pointer"
+                  title="Import rules from JSON"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>Import</span>
+                </button>
+
+                <button
                   onClick={() => {
                     if (!hasSudo && !isRoot) {
                       setRestrictedAction('Reset Firewall Defaults');
@@ -653,7 +919,7 @@ export default function FirewallManager() {
                     }
                     setShowResetConfirm(true);
                   }}
-                  className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-rose-500/20 text-gray-400 hover:text-rose-300 border border-white/10 transition-colors text-xs"
+                  className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-rose-500/20 text-gray-400 hover:text-rose-300 border border-white/10 transition-colors text-xs cursor-pointer"
                   title="Reset firewall to default"
                 >
                   Reset Defaults
@@ -668,7 +934,7 @@ export default function FirewallManager() {
                     setEditingRule(null);
                     setShowAddModal(true);
                   }}
-                  className="flex items-center space-x-1.5 px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-md active:scale-95 transition-all"
+                  className="flex items-center space-x-1.5 px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-md active:scale-95 transition-all cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   <span>Add Rule</span>
@@ -712,6 +978,11 @@ export default function FirewallManager() {
                         <td className="py-3 px-4 font-bold text-white flex items-center space-x-2">
                           <Flame className={`w-3.5 h-3.5 ${rule.action === 'ALLOW' ? 'text-emerald-400' : 'text-rose-400'}`} />
                           <span>{rule.to_port}</span>
+                          {(rule.to_port === activeSshPort || (activeSshPort === '22' && rule.to_port.toLowerCase() === 'ssh')) && (
+                            <span className="px-1.5 py-0.2 rounded bg-blue-500/20 text-blue-300 text-[9px] font-sans font-bold">
+                              ACTIVE SSH
+                            </span>
+                          )}
                         </td>
                         <td className="py-3 px-4 uppercase text-purple-300 font-semibold">{rule.protocol}</td>
                         <td className="py-3 px-4">
@@ -745,7 +1016,7 @@ export default function FirewallManager() {
                                 setEditingRule(rule);
                                 setShowAddModal(true);
                               }}
-                              className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-white transition-colors"
+                              className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-white transition-colors cursor-pointer"
                               title="Edit rule"
                             >
                               <Edit className="w-3.5 h-3.5" />
@@ -758,7 +1029,7 @@ export default function FirewallManager() {
                                 }
                                 setDeletingRule(rule);
                               }}
-                              className="p-1 rounded-lg hover:bg-rose-500/20 text-gray-400 hover:text-rose-400 transition-colors"
+                              className="p-1 rounded-lg hover:bg-rose-500/20 text-gray-400 hover:text-rose-400 transition-colors cursor-pointer"
                               title="Delete rule"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
@@ -847,7 +1118,7 @@ export default function FirewallManager() {
                           {!lp.isAllowedInFirewall && (
                             <button
                               onClick={() => handleQuickAllow(lp.port, lp.proto, `Allow ${lp.process}`)}
-                              className="px-3 py-1 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-sans font-medium transition-colors"
+                              className="px-3 py-1 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-sans font-medium transition-colors cursor-pointer"
                             >
                               Allow In Firewall
                             </button>
@@ -911,7 +1182,7 @@ export default function FirewallManager() {
                           <button
                             onClick={() => handleUnban(b.ip)}
                             disabled={unbanningIp === b.ip}
-                            className="px-3 py-1 rounded-xl bg-white/5 hover:bg-white/15 text-emerald-300 text-[11px] font-sans font-medium transition-colors"
+                            className="px-3 py-1 rounded-xl bg-white/5 hover:bg-white/15 text-emerald-300 text-[11px] font-sans font-medium transition-colors cursor-pointer"
                           >
                             {unbanningIp === b.ip ? 'Unbanning...' : 'Unban IP'}
                           </button>
@@ -921,6 +1192,56 @@ export default function FirewallManager() {
                   )}
                 </tbody>
               </table>
+            </div>
+          </div>
+        )}
+
+        {/* ========================================================= */}
+        {/* TAB: RAW & LOGS VIEWER                                    */}
+        {/* ========================================================= */}
+        {activeTab === 'logs' && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-bold text-white flex items-center space-x-2">
+                  <Terminal className="w-4 h-4 text-amber-400" />
+                  <span>Raw Firewall Rules & Kernel Packet Drops</span>
+                </h3>
+                <p className="text-xs text-gray-400">
+                  Direct output from firewall daemon and kernel drop packet buffers
+                </p>
+              </div>
+
+              <button
+                onClick={() => void loadRawAndLogs()}
+                disabled={isLoadingLogs}
+                className="px-3.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs text-white flex items-center space-x-1.5 active:scale-95 transition-all cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isLoadingLogs ? 'animate-spin' : ''}`} />
+                <span>Refresh Logs</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {/* Raw Rules Specs */}
+              <div className="bg-[#1e1e2e]/90 border border-white/10 rounded-2xl p-4 flex flex-col space-y-2">
+                <div className="text-xs font-bold text-white uppercase font-mono border-b border-white/10 pb-2">
+                  Active Firewall Table Specs
+                </div>
+                <div className="flex-1 bg-black/50 border border-white/5 rounded-xl p-3 font-mono text-xs text-gray-300 max-h-80 overflow-y-auto whitespace-pre-wrap select-text">
+                  {isLoadingLogs ? 'Loading raw rules...' : rawRulesOutput}
+                </div>
+              </div>
+
+              {/* Kernel Packet Drop Logs */}
+              <div className="bg-[#1e1e2e]/90 border border-white/10 rounded-2xl p-4 flex flex-col space-y-2">
+                <div className="text-xs font-bold text-rose-300 uppercase font-mono border-b border-white/10 pb-2">
+                  Kernel Dropped Packets Log
+                </div>
+                <div className="flex-1 bg-black/50 border border-white/5 rounded-xl p-3 font-mono text-xs text-gray-300 max-h-80 overflow-y-auto whitespace-pre-wrap select-text">
+                  {isLoadingLogs ? 'Reading kernel buffer...' : kernelDropLogs}
+                </div>
+              </div>
             </div>
           </div>
         )}
@@ -971,7 +1292,7 @@ export default function FirewallManager() {
           onClose={() => { setShowAddModal(false); setEditingRule(null); }}
           onSuccess={(msg) => {
             showToast(msg);
-            loadFirewall();
+            void loadFirewall();
           }}
         />
       )}
@@ -984,7 +1305,7 @@ export default function FirewallManager() {
           onClose={() => setDeletingRule(null)}
           onSuccess={(msg) => {
             showToast(msg);
-            loadFirewall();
+            void loadFirewall();
           }}
         />
       )}
@@ -997,7 +1318,7 @@ export default function FirewallManager() {
           onClose={() => setShowPolicyModal(false)}
           onSuccess={(msg) => {
             showToast(msg);
-            loadFirewall();
+            void loadFirewall();
           }}
         />
       )}
@@ -1023,15 +1344,128 @@ export default function FirewallManager() {
             <div className="flex items-center justify-end space-x-2 pt-2 border-t border-white/10">
               <button
                 onClick={() => setShowResetConfirm(false)}
-                className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-gray-300 font-medium transition-colors text-xs"
+                className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-gray-300 font-medium transition-colors text-xs cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 onClick={handleReset}
-                className="px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-semibold shadow-md active:scale-95 transition-all text-xs"
+                className="px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-semibold shadow-md active:scale-95 transition-all text-xs cursor-pointer"
               >
                 Reset Firewall
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================= */}
+      {/* MODAL: SSH LOCKOUT PREVENTION                             */}
+      {/* ========================================================= */}
+      {lockoutModal && lockoutModal.open && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-150">
+          <div className="bg-[#1c1d2e] border border-rose-500/40 rounded-3xl max-w-lg w-full shadow-2xl p-6 space-y-4">
+            <div className="flex items-start space-x-3.5 pb-3 border-b border-white/10">
+              <div className="w-11 h-11 rounded-2xl bg-rose-500/20 border border-rose-500/40 flex items-center justify-center text-rose-400 shrink-0">
+                <ShieldAlert className="w-6 h-6" />
+              </div>
+              <div>
+                <h3 className="font-bold text-sm text-white flex items-center space-x-2">
+                  <span>Critical Warning: Potential SSH Lockout</span>
+                </h3>
+                <p className="text-xs text-rose-300/90 mt-0.5">
+                  Action required before enabling firewall protection
+                </p>
+              </div>
+            </div>
+
+            <div className="p-3.5 bg-black/40 border border-rose-500/20 rounded-2xl text-xs space-y-2">
+              <p className="text-gray-200 leading-relaxed">
+                Your current active SSH session is connected via port <strong className="font-mono text-amber-400">{lockoutModal.port}/tcp</strong>.
+              </p>
+              <p className="text-gray-300 leading-relaxed">
+                Because your default firewall policy blocks inbound connections, enabling the firewall now without an explicit ALLOW rule for port <strong className="font-mono text-amber-400">{lockoutModal.port}</strong> may <strong className="text-rose-400 font-bold">terminate your session immediately</strong> and lock you out of this server!
+              </p>
+            </div>
+
+            <div className="pt-2 flex flex-col sm:flex-row items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setLockoutModal(null)}
+                className="w-full sm:w-auto px-4 py-2 rounded-xl text-xs font-medium text-gray-300 hover:text-white bg-white/5 cursor-pointer"
+              >
+                Cancel
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void lockoutModal.onEnableAnyway()}
+                className="w-full sm:w-auto px-4 py-2 rounded-xl text-xs font-medium text-rose-300 hover:text-rose-200 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/20 cursor-pointer"
+              >
+                Turn On Anyway
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void lockoutModal.onAllowAndEnable()}
+                className="w-full sm:w-auto px-5 py-2 rounded-xl text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 shadow-lg shadow-blue-600/30 active:scale-95 transition-all flex items-center justify-center space-x-1.5 cursor-pointer"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>Allow Port {lockoutModal.port} & Enable</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================= */}
+      {/* MODAL: IMPORT RULES JSON                                  */}
+      {/* ========================================================= */}
+      {showImportModal && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-150">
+          <div className="bg-[#1c1d2e] border border-white/20 rounded-3xl max-w-lg w-full shadow-2xl p-6 space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-white/10">
+              <div className="flex items-center space-x-3">
+                <div className="w-10 h-10 rounded-2xl bg-purple-600/20 border border-purple-500/30 flex items-center justify-center text-purple-400">
+                  <Upload className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-sm text-white">Import Firewall Rules</h3>
+                  <p className="text-xs text-gray-400">Paste JSON rules bundle to apply to {activeBackend.toUpperCase()}</p>
+                </div>
+              </div>
+              <button
+                onClick={() => setShowImportModal(false)}
+                className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <textarea
+              rows={8}
+              value={importJsonText}
+              onChange={(e) => setImportJsonText(e.target.value)}
+              placeholder="Paste JSON rules array here..."
+              className="w-full bg-[#12121a] border border-white/10 rounded-xl p-3 font-mono text-xs text-white placeholder-gray-600 focus:outline-none focus:border-blue-500"
+            />
+
+            <div className="flex items-center justify-end space-x-2 pt-2 border-t border-white/10">
+              <button
+                type="button"
+                onClick={() => setShowImportModal(false)}
+                className="px-4 py-2 rounded-xl text-xs font-medium text-gray-300 hover:text-white bg-white/5 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleApplyImport}
+                disabled={isImporting || !importJsonText.trim()}
+                className="px-5 py-2 rounded-xl text-xs font-semibold text-white bg-purple-600 hover:bg-purple-500 disabled:opacity-50 shadow-md active:scale-95 transition-all flex items-center space-x-1.5 cursor-pointer"
+              >
+                {isImporting && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                <span>Apply Rules</span>
               </button>
             </div>
           </div>

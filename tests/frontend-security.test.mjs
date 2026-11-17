@@ -17,6 +17,15 @@ const processUtilsOutFile = path.join(tempOutDir, 'process-utils.mjs');
 const apiUtilsOutFile = path.join(tempOutDir, 'api-utils.mjs');
 const browserGatewayOutFile = path.join(tempOutDir, 'browser-gateway.mjs');
 const cronUtilsOutFile = path.join(tempOutDir, 'cron-utils.mjs');
+const firewallUtilsOutFile = path.join(tempOutDir, 'firewall-utils.mjs');
+
+await build({
+  entryPoints: [path.resolve('src/apps/firewall/firewall-utils.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'browser',
+  outfile: firewallUtilsOutFile,
+});
 
 await build({
   entryPoints: [path.resolve('src/apps/cron/cron-utils.ts')],
@@ -181,6 +190,7 @@ const processUtils = await import(pathToFileURL(processUtilsOutFile).href);
 const apiUtils = await import(pathToFileURL(apiUtilsOutFile).href);
 const browserGateway = await import(pathToFileURL(browserGatewayOutFile).href);
 const cronUtils = await import(pathToFileURL(cronUtilsOutFile).href);
+const firewallUtils = await import(pathToFileURL(firewallUtilsOutFile).href);
 
 test('getStoredSession scrubs legacy bearer tokens and expired sessions from storage', () => {
   mockLocalStorage.clear();
@@ -1068,4 +1078,132 @@ test('cron-utils validates expressions, humanizes schedules, calculates next run
   assert.match(script, /flock/);
   assert.match(script, /\.sshdesktop_crontab\.bak/);
   assert.match(script, /\.sshdesktop_cron_/);
+});
+
+test('firewall-utils validates ports/services, IPs/CIDR, SSH lockout risk, generates shell scripts, and exports configurations', () => {
+  // 1. validateFirewallPortOrService
+  assert.equal(firewallUtils.validateFirewallPortOrService('22').valid, true);
+  assert.equal(firewallUtils.validateFirewallPortOrService('80').valid, true);
+  assert.equal(firewallUtils.validateFirewallPortOrService('443').valid, true);
+  assert.equal(firewallUtils.validateFirewallPortOrService('65535').valid, true);
+  assert.equal(firewallUtils.validateFirewallPortOrService('8000:8080').valid, true);
+  assert.equal(firewallUtils.validateFirewallPortOrService('3000-3005').valid, true);
+  assert.equal(firewallUtils.validateFirewallPortOrService('ssh').valid, true);
+  assert.equal(firewallUtils.validateFirewallPortOrService('http').valid, true);
+  assert.equal(firewallUtils.validateFirewallPortOrService('https').valid, true);
+  assert.equal(firewallUtils.validateFirewallPortOrService('custom_svc-1').valid, true);
+
+  // Invalid ports / ranges
+  assert.equal(firewallUtils.validateFirewallPortOrService('0').valid, false);
+  assert.equal(firewallUtils.validateFirewallPortOrService('65536').valid, false);
+  assert.equal(firewallUtils.validateFirewallPortOrService('8080:8000').valid, false);
+  assert.equal(firewallUtils.validateFirewallPortOrService('').valid, false);
+  assert.equal(firewallUtils.validateFirewallPortOrService('   ').valid, false);
+
+  // Injection / metacharacter rejection
+  assert.equal(firewallUtils.validateFirewallPortOrService('22; rm -rf /').valid, false);
+  assert.equal(firewallUtils.validateFirewallPortOrService('80 && cat /etc/passwd').valid, false);
+  assert.equal(firewallUtils.validateFirewallPortOrService('`whoami`').valid, false);
+  assert.equal(firewallUtils.validateFirewallPortOrService('$(reboot)').valid, false);
+
+  // 2. validateIpOrCidr
+  assert.equal(firewallUtils.validateIpOrCidr('').valid, true); // empty is Anywhere
+  assert.equal(firewallUtils.validateIpOrCidr('Anywhere').valid, true);
+  assert.equal(firewallUtils.validateIpOrCidr('any').valid, true);
+  assert.equal(firewallUtils.validateIpOrCidr('0.0.0.0/0').valid, true);
+  assert.equal(firewallUtils.validateIpOrCidr('192.168.1.1').valid, true);
+  assert.equal(firewallUtils.validateIpOrCidr('10.0.0.0/8').valid, true);
+  assert.equal(firewallUtils.validateIpOrCidr('172.16.0.0/16').valid, true);
+  assert.equal(firewallUtils.validateIpOrCidr('127.0.0.1/32').valid, true);
+  assert.equal(firewallUtils.validateIpOrCidr('2001:db8::1').valid, true);
+  assert.equal(firewallUtils.validateIpOrCidr('2001:db8::/32').valid, true);
+
+  // Invalid IPs
+  assert.equal(firewallUtils.validateIpOrCidr('256.0.0.1').valid, false);
+  assert.equal(firewallUtils.validateIpOrCidr('192.168.1.300').valid, false);
+  assert.equal(firewallUtils.validateIpOrCidr('10.0.0.1/33').valid, false);
+  assert.equal(firewallUtils.validateIpOrCidr('10.0.0.1; whoami').valid, false);
+  assert.equal(firewallUtils.validateIpOrCidr('1.2.3.4`id`').valid, false);
+
+  // 3. evaluateSshLockoutRisk
+  const sampleRules = [
+    { number: 1, to_port: '80', protocol: 'tcp', action: 'ALLOW', direction: 'IN', from_ip: 'Anywhere' },
+    { number: 2, to_port: '443', protocol: 'tcp', action: 'ALLOW', direction: 'IN', from_ip: 'Anywhere' },
+  ];
+
+  // Inbound allow policy -> no risk
+  assert.equal(firewallUtils.evaluateSshLockoutRisk(sampleRules, 22, 'allow').atRisk, false);
+
+  // Inbound deny policy, default port 22 not in rules -> at risk!
+  const risk22 = firewallUtils.evaluateSshLockoutRisk(sampleRules, 22, 'deny');
+  assert.equal(risk22.atRisk, true);
+  assert.match(risk22.warning, /port 22/);
+
+  // When port 22 rule is added -> no risk
+  const safeRules = [
+    ...sampleRules,
+    { number: 3, to_port: '22', protocol: 'tcp', action: 'ALLOW', direction: 'IN', from_ip: 'Anywhere' },
+  ];
+  assert.equal(firewallUtils.evaluateSshLockoutRisk(safeRules, 22, 'deny').atRisk, false);
+
+  // Service name 'ssh' instead of number '22'
+  const sshNamedRules = [
+    ...sampleRules,
+    { number: 3, to_port: 'ssh', protocol: 'tcp', action: 'ALLOW', direction: 'IN', from_ip: 'Anywhere' },
+  ];
+  assert.equal(firewallUtils.evaluateSshLockoutRisk(sshNamedRules, 22, 'deny').atRisk, false);
+
+  // Custom SSH port (e.g. 2222) with only port 22 allowed -> at risk!
+  const customPortRisk = firewallUtils.evaluateSshLockoutRisk(safeRules, 2222, 'deny');
+  assert.equal(customPortRisk.atRisk, true);
+  assert.match(customPortRisk.warning, /port 2222/);
+
+  // Port range (2000-2500) covering custom port 2222 -> no risk
+  const rangeRules = [
+    ...sampleRules,
+    { number: 3, to_port: '2000-2500', protocol: 'tcp', action: 'ALLOW', direction: 'IN', from_ip: 'Anywhere' },
+  ];
+  assert.equal(firewallUtils.evaluateSshLockoutRisk(rangeRules, 2222, 'deny').atRisk, false);
+
+  // 4. generateShellCommand
+  const testRule = {
+    number: 1,
+    to_port: '8080',
+    protocol: 'tcp',
+    action: 'ALLOW',
+    direction: 'IN',
+    from_ip: '192.168.1.50',
+    comment: 'Internal App Gateway'
+  };
+
+  const ufwCmd = firewallUtils.generateShellCommand(testRule, 'ufw');
+  assert.match(ufwCmd, /sudo ufw allow/);
+  assert.match(ufwCmd, /from 192\.168\.1\.50 to any port 8080/);
+  assert.match(ufwCmd, /proto tcp/);
+  assert.match(ufwCmd, /comment 'Internal App Gateway'/);
+
+  const fwdCmd = firewallUtils.generateShellCommand({ ...testRule, zone: 'internal' }, 'firewalld');
+  assert.match(fwdCmd, /firewall-cmd --permanent --zone=internal/);
+  assert.match(fwdCmd, /rule family="ipv4" source address="192\.168\.1\.50" port port="8080" protocol="tcp" accept/);
+
+  const iptCmd = firewallUtils.generateShellCommand(testRule, 'iptables');
+  assert.match(iptCmd, /sudo iptables -A INPUT -s 192\.168\.1\.50 -p tcp --dport 8080 -j ACCEPT/);
+
+  // 5. exportRulesToJson & exportRulesToShellScript
+  const exportedJson = firewallUtils.exportRulesToJson(
+    [testRule],
+    { active: true, default_incoming: 'deny', default_outgoing: 'allow' },
+    'ufw',
+    'prod-bastion-01'
+  );
+  const parsed = JSON.parse(exportedJson);
+  assert.equal(parsed.host, 'prod-bastion-01');
+  assert.equal(parsed.backend, 'ufw');
+  assert.equal(parsed.rulesCount, 1);
+  assert.equal(parsed.rules[0].to_port, '8080');
+
+  const shellScript = firewallUtils.exportRulesToShellScript([testRule], 'ufw');
+  assert.match(shellScript, /#!\/usr\/bin\/env bash/);
+  assert.match(shellScript, /set -euo pipefail/);
+  assert.match(shellScript, /sudo ufw allow/);
 });

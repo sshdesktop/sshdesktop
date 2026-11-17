@@ -2,7 +2,13 @@ import React, { useState } from 'react';
 import {
   X, Plus, Shield, AlertCircle, AlertTriangle, Check, Layers, Radio, Tag
 } from 'lucide-react';
-import { FirewallRuleItem, firewallAddRuleAdvanced, AddRuleRequest } from '../../../lib/tauri-bridge';
+import { 
+  FirewallRuleItem, 
+  firewallAddRuleAdvanced, 
+  firewallDeleteRuleAdvanced, 
+  AddRuleRequest 
+} from '../../../lib/tauri-bridge';
+import { validateFirewallPortOrService, validateIpOrCidr } from '../firewall-utils';
 
 interface AddRuleModalProps {
   connId: string;
@@ -57,8 +63,14 @@ export default function AddRuleModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!port.trim()) {
-      setError('Please enter a valid port or service name.');
+    const portVal = validateFirewallPortOrService(port.trim());
+    if (!portVal.valid) {
+      setError(portVal.error || 'Please enter a valid port or service name.');
+      return;
+    }
+    const ipVal = validateIpOrCidr(fromIp.trim());
+    if (!ipVal.valid) {
+      setError(ipVal.error || 'Invalid IP or CIDR.');
       return;
     }
 
@@ -75,6 +87,18 @@ export default function AddRuleModal({
         zone: backend === 'firewalld' ? zone : undefined,
         comment: comment.trim() || undefined,
       };
+
+      if (isEditing && initialRule) {
+        // Delete old rule first to prevent duplicate conflicting entries
+        await firewallDeleteRuleAdvanced(
+          connId,
+          initialRule.number,
+          initialRule.to_port,
+          initialRule.protocol,
+          backend,
+          initialRule.zone
+        );
+      }
 
       const res = await firewallAddRuleAdvanced(connId, payload);
       onSuccess(res || `Firewall rule ${action} ${port} saved successfully!`);
