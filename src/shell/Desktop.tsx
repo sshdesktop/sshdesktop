@@ -34,6 +34,16 @@ import {
 } from '../lib/tauri-bridge';
 import { Folder, FileCode, HardDrive } from 'lucide-react';
 import { getNextAvailableCopyName } from '../apps/filemanager/types';
+import {
+  clampIconPosition,
+  snapToGrid,
+  resolveIconCollision,
+  autoArrangeIcons,
+  validateIconPositionsPayload,
+  normalizeMarqueeBox,
+  isItemIntersectingMarquee,
+  sanitizeWallpaperUrl,
+} from './desktop-utils';
 
 export default function Desktop() {
   const { activeConnectionId, connections } = useConnectionStore();
@@ -94,7 +104,32 @@ export default function Desktop() {
   const [selectionBox, setSelectionBox] = useState<{ startX: number; startY: number; currentX: number; currentY: number } | null>(null);
   const [isSelecting, setIsSelecting] = useState(false);
 
-  // Stickies State
+  // Toast Alert Notification (Replaces intrusive window.alert)
+  const [desktopToast, setDesktopToast] = useState<{ message: string; type: 'error' | 'success' | 'info' } | null>(null);
+  const showToast = useCallback((message: string, type: 'error' | 'success' | 'info' = 'info') => {
+    setDesktopToast({ message, type });
+    setTimeout(() => {
+      setDesktopToast(prev => prev?.message === message ? null : prev);
+    }, 4000);
+  }, []);
+
+  // Grid Snapping Mode (Persistent per user preference)
+  const [enableGridSnap, setEnableGridSnap] = useState(() => {
+    return typeof window !== 'undefined' ? localStorage.getItem('sshdesktop_grid_snap') !== 'false' : true;
+  });
+
+  const handleToggleGridSnap = useCallback(() => {
+    setEnableGridSnap(prev => {
+      const next = !prev;
+      try {
+        localStorage.setItem('sshdesktop_grid_snap', String(next));
+      } catch {}
+      return next;
+    });
+  }, []);
+
+  // Stickies State & Debounce Ref
+  const stickySyncTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const [stickyNoteContent, setStickyNoteContent] = useState(() => {
     return localStorage.getItem('sshdesktop_desktop_stickies') || localStorage.getItem('clouddesk_desktop_stickies') || '';
   });
@@ -114,12 +149,14 @@ export default function Desktop() {
   // Icon Positions on Desktop (persisted locally per-user and in ~/.sshdesktop/icon_positions.json)
   const [iconPositions, setIconPositions] = useState<Record<string, { x: number; y: number }>>(() => {
     try {
-      return JSON.parse(
+      const raw = JSON.parse(
         localStorage.getItem(`sshdesktop_icon_positions_${effectiveLoginUser}`) ||
         localStorage.getItem('sshdesktop_desktop_icon_positions') ||
         localStorage.getItem('clouddesk_desktop_icon_positions') ||
         '{}'
       );
+      const { sanitized } = validateIconPositionsPayload(raw);
+      return sanitized;
     } catch {
       return {};
     }
@@ -133,10 +170,10 @@ export default function Desktop() {
     path: string;
   }>>([]);
 
-  // Active Wallpaper Image URL
+  // Active Wallpaper Image URL (Sanitized against CSS injection and dangerous URI schemes)
   const isCustomWallpaper = wallpaper?.startsWith('data:') || wallpaper?.startsWith('http') || wallpaper?.startsWith('blob:');
   const activeWallpaperItem = WALLPAPERS.find(w => w.id === wallpaper) || WALLPAPERS[0];
-  const activeWallpaperUrl = isCustomWallpaper ? wallpaper : activeWallpaperItem.url;
+  const activeWallpaperUrl = sanitizeWallpaperUrl(isCustomWallpaper ? wallpaper : activeWallpaperItem.url);
 
   // Load Remote Files strictly from ~/Desktop (Never list home root ~ so dotfiles & cache don't appear!)
   const loadDesktopFolder = useCallback(async () => {
@@ -205,8 +242,8 @@ export default function Desktop() {
               const serverData = res.data;
               restoreSettingsToStore(serverData);
               if (serverData.icon_positions && Object.keys(serverData.icon_positions).length > 0) {
-                const savedPositions = serverData.icon_positions;
-                setIconPositions(prev => ({ ...savedPositions, ...prev }));
+                const { sanitized } = validateIconPositionsPayload(serverData.icon_positions);
+                setIconPositions(prev => ({ ...sanitized, ...prev }));
               }
               if (serverData.sticky_notes) {
                 setStickyNoteContent(serverData.sticky_notes);
@@ -222,8 +259,9 @@ export default function Desktop() {
           const iconJson = await sftpReadTextFile(activeConnectionId, `${effectiveUserHome}/.sshdesktop/icon_positions.json`).catch(() => '');
           if (iconJson) {
             const parsed = JSON.parse(iconJson);
-            if (parsed && typeof parsed === 'object') {
-              setIconPositions(prev => ({ ...parsed, ...prev }));
+            const { valid, sanitized } = validateIconPositionsPayload(parsed);
+            if (valid) {
+              setIconPositions(prev => ({ ...sanitized, ...prev }));
             }
           }
         } catch {}
@@ -341,11 +379,18 @@ export default function Desktop() {
   const updateIconPosition = useCallback((id: string, x: number, y: number) => {
     setIconPositions(prev => {
       const cfg = ICON_CONFIGS[desktopIconSize || 'medium'];
-      const clampedX = Math.max(16, Math.min(window.innerWidth - cfg.w - 16, x));
-      const clampedY = Math.max(40, Math.min(window.innerHeight - cfg.h - 110, y));
-      const next = { ...prev, [id]: { x: clampedX, y: clampedY } };
+      const clamped = clampIconPosition(
+        x,
+        y,
+        typeof window !== 'undefined' ? window.innerWidth : 1920,
+        typeof window !== 'undefined' ? window.innerHeight : 1080,
+        cfg.w,
+        cfg.h
+      );
+      const next = { ...prev, [id]: clamped };
       try {
         localStorage.setItem(`sshdesktop_icon_positions_${effectiveLoginUser}`, JSON.stringify(next));
+        localStorage.setItem('sshdesktop_desktop_icon_positions', JSON.stringify(next));
         if (activeConnectionId) {
           sftpWriteTextFile(activeConnectionId, `${effectiveUserHome}/.sshdesktop/icon_positions.json`, JSON.stringify(next, null, 2)).catch(() => {});
         }
@@ -353,6 +398,37 @@ export default function Desktop() {
       return next;
     });
   }, [activeConnectionId, effectiveUserHome, effectiveLoginUser, desktopIconSize]);
+
+  // Keep icon positions clamped inside visible boundaries on window resize / display resolution shifts
+  useEffect(() => {
+    const handleResize = () => {
+      const cfg = ICON_CONFIGS[desktopIconSize || 'medium'];
+      setIconPositions(prev => {
+        let changed = false;
+        const next: Record<string, { x: number; y: number }> = {};
+        for (const [id, pos] of Object.entries(prev)) {
+          const clamped = clampIconPosition(
+            pos.x,
+            pos.y,
+            window.innerWidth,
+            window.innerHeight,
+            cfg.w,
+            cfg.h
+          );
+          if (clamped.x !== pos.x || clamped.y !== pos.y) {
+            changed = true;
+            next[id] = clamped;
+          } else {
+            next[id] = pos;
+          }
+        }
+        return changed ? next : prev;
+      });
+    };
+
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, [desktopIconSize]);
 
   // Freeform pointer drag for desktop icons
   useEffect(() => {
@@ -362,9 +438,15 @@ export default function Desktop() {
       const deltaX = e.clientX - draggingIcon.startX;
       const deltaY = e.clientY - draggingIcon.startY;
       const cfg = ICON_CONFIGS[desktopIconSize || 'medium'];
-      const newX = Math.max(16, Math.min(window.innerWidth - cfg.w - 16, draggingIcon.origX + deltaX));
-      const newY = Math.max(40, Math.min(window.innerHeight - cfg.h - 110, draggingIcon.origY + deltaY));
-      setDraggingIcon(prev => prev ? { ...prev, currentX: newX, currentY: newY } : null);
+      const clamped = clampIconPosition(
+        draggingIcon.origX + deltaX,
+        draggingIcon.origY + deltaY,
+        window.innerWidth,
+        window.innerHeight,
+        cfg.w,
+        cfg.h
+      );
+      setDraggingIcon(prev => prev ? { ...prev, currentX: clamped.x, currentY: clamped.y } : null);
     };
 
     const handleMouseUp = () => {
@@ -373,20 +455,30 @@ export default function Desktop() {
         let finalY = draggingIcon.currentY;
         const cfg = ICON_CONFIGS[desktopIconSize || 'medium'];
 
-        // Prevent collision
-        for (const [otherId, otherPos] of Object.entries(iconPositions)) {
-          if (otherId !== draggingIcon.id) {
-            if (Math.hypot(finalX - otherPos.x, finalY - otherPos.y) < 35) {
-              finalY += cfg.rowSpacing;
-              if (finalY > window.innerHeight - 150) {
-                finalY = 48;
-                finalX += cfg.colSpacing;
-              }
-            }
-          }
+        // Deterministic Grid Snapping
+        if (enableGridSnap) {
+          const snapped = snapToGrid(finalX, finalY, cfg.colSpacing, cfg.rowSpacing);
+          finalX = snapped.x;
+          finalY = snapped.y;
         }
 
-        updateIconPosition(draggingIcon.id, finalX, finalY);
+        // Resolves any existing collision cleanly without cascading overlaps
+        const resolved = resolveIconCollision(
+          finalX,
+          finalY,
+          iconPositions,
+          draggingIcon.id,
+          window.innerWidth,
+          window.innerHeight,
+          cfg.colSpacing,
+          cfg.rowSpacing,
+          24,
+          48,
+          cfg.w,
+          cfg.h
+        );
+
+        updateIconPosition(draggingIcon.id, resolved.x, resolved.y);
         setDraggingIcon(null);
       }
     };
@@ -397,7 +489,7 @@ export default function Desktop() {
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
     };
-  }, [draggingIcon, desktopIconSize, iconPositions, updateIconPosition]);
+  }, [draggingIcon, desktopIconSize, enableGridSnap, iconPositions, updateIconPosition]);
 
   // Convert remote desktop files to DesktopItem models
   const allDesktopItems: DesktopItem[] = desktopFolderItems.map(item => {
@@ -467,10 +559,12 @@ export default function Desktop() {
     const curY = e.clientY;
     setSelectionBox(prev => prev ? { ...prev, currentX: curX, currentY: curY } : null);
 
-    const minX = Math.min(selectionBox.startX, curX);
-    const maxX = Math.max(selectionBox.startX, curX);
-    const minY = Math.min(selectionBox.startY, curY);
-    const maxY = Math.max(selectionBox.startY, curY);
+    const marqueeRect = normalizeMarqueeBox({
+      startX: selectionBox.startX,
+      startY: selectionBox.startY,
+      currentX: curX,
+      currentY: curY,
+    });
 
     const cfg = ICON_CONFIGS[desktopIconSize || 'medium'];
     const maxRows = Math.max(2, Math.floor((window.innerHeight - 160) / cfg.rowSpacing));
@@ -480,7 +574,7 @@ export default function Desktop() {
         x: 24 + Math.floor(idx / maxRows) * cfg.colSpacing,
         y: 48 + (idx % maxRows) * cfg.rowSpacing,
       };
-      if (pos.x >= minX - 40 && pos.x <= maxX && pos.y >= minY - 40 && pos.y <= maxY) {
+      if (isItemIntersectingMarquee(pos, cfg.w, cfg.h, marqueeRect)) {
         newSelected.add(item.id);
       }
     });
@@ -523,7 +617,7 @@ export default function Desktop() {
       window.dispatchEvent(new CustomEvent('sshdesktop:files-changed'));
       window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
     } catch (err: any) {
-      alert(`Operation failed: ${err?.message || err}`);
+      showToast(`Operation failed: ${err?.message || err}`, 'error');
     } finally {
       setIsActionSubmitting(false);
       setActionModal({ isOpen: false, type: null });
@@ -547,8 +641,9 @@ export default function Desktop() {
       await loadDesktopFolder();
       window.dispatchEvent(new CustomEvent('sshdesktop:files-changed'));
       window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
+      showToast(`Duplicated "${item.label}" as "${copyName}"`, 'success');
     } catch (err: any) {
-      alert(`Could not duplicate: ${err?.message || err}`);
+      showToast(`Could not duplicate: ${err?.message || err}`, 'error');
     }
   };
 
@@ -564,8 +659,9 @@ export default function Desktop() {
       await loadDesktopFolder();
       window.dispatchEvent(new CustomEvent('sshdesktop:files-changed'));
       window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
+      showToast(`Compressed archive created: ${archiveName}`, 'success');
     } catch (err: any) {
-      alert(`Could not compress: ${err?.message || err}`);
+      showToast(`Could not compress: ${err?.message || err}`, 'error');
     }
   };
 
@@ -584,8 +680,9 @@ export default function Desktop() {
       await loadDesktopFolder();
       window.dispatchEvent(new CustomEvent('sshdesktop:files-changed'));
       window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
+      showToast(`Extracted archive: ${item.label}`, 'success');
     } catch (err: any) {
-      alert(`Could not extract archive: ${err?.message || err}`);
+      showToast(`Could not extract archive: ${err?.message || err}`, 'error');
     }
   };
 
@@ -603,16 +700,21 @@ export default function Desktop() {
           const next = { ...prev };
           delete next[itemToDelete.id];
           try {
+            localStorage.setItem(`sshdesktop_icon_positions_${effectiveLoginUser}`, JSON.stringify(next));
             localStorage.setItem('sshdesktop_desktop_icon_positions', JSON.stringify(next));
+            if (activeConnectionId) {
+              sftpWriteTextFile(activeConnectionId, `${effectiveUserHome}/.sshdesktop/icon_positions.json`, JSON.stringify(next, null, 2)).catch(() => {});
+            }
           } catch {}
           return next;
         });
         await loadDesktopFolder();
         window.dispatchEvent(new CustomEvent('sshdesktop:files-changed'));
         window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
+        showToast(`Deleted "${itemToDelete.label}" permanently`, 'info');
       }
     } catch (err: any) {
-      alert(`Could not delete item: ${err?.message || err}`);
+      showToast(`Could not delete item: ${err?.message || err}`, 'error');
     } finally {
       setIsDeleting(false);
       setItemToDelete(null);
@@ -645,28 +747,57 @@ export default function Desktop() {
       await loadDesktopFolder();
       window.dispatchEvent(new CustomEvent('sshdesktop:files-changed'));
       window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
+      showToast(`Pasted ${clipboard.items.length} item(s)`, 'success');
     } catch (err: any) {
-      alert(`Paste failed: ${err?.message || err}`);
+      showToast(`Paste failed: ${err?.message || err}`, 'error');
     }
   };
 
   // Arrange / Align icons to clean grid
   const handleCleanUpDesktop = () => {
     const cfg = ICON_CONFIGS[desktopIconSize || 'medium'];
-    const maxRows = Math.max(2, Math.floor((window.innerHeight - 160) / cfg.rowSpacing));
-    const newPositions: Record<string, { x: number; y: number }> = {};
-    allDesktopItems.forEach((item, idx) => {
-      newPositions[item.id] = {
-        x: 24 + Math.floor(idx / maxRows) * cfg.colSpacing,
-        y: 48 + (idx % maxRows) * cfg.rowSpacing,
-      };
-    });
-    setIconPositions(newPositions);
+    const arranged = autoArrangeIcons(
+      allDesktopItems,
+      typeof window !== 'undefined' ? window.innerWidth : 1920,
+      typeof window !== 'undefined' ? window.innerHeight : 1080,
+      cfg.colSpacing,
+      cfg.rowSpacing,
+      24,
+      48,
+      sortBy === 'date' ? 'none' : sortBy
+    );
+    setIconPositions(arranged);
     try {
-      localStorage.setItem('sshdesktop_desktop_icon_positions', JSON.stringify(newPositions));
+      localStorage.setItem(`sshdesktop_icon_positions_${effectiveLoginUser}`, JSON.stringify(arranged));
+      localStorage.setItem('sshdesktop_desktop_icon_positions', JSON.stringify(arranged));
       if (activeConnectionId) {
-        sftpWriteTextFile(activeConnectionId, `${effectiveUserHome}/.sshdesktop/icon_positions.json`, JSON.stringify(newPositions, null, 2)).catch(() => {});
+        sftpWriteTextFile(activeConnectionId, `${effectiveUserHome}/.sshdesktop/icon_positions.json`, JSON.stringify(arranged, null, 2)).catch(() => {});
       }
+      showToast('Desktop icons cleaned up on grid', 'success');
+    } catch {}
+  };
+
+  // Auto Arrange by specific criteria
+  const handleAutoArrange = (mode: 'name' | 'kind') => {
+    const cfg = ICON_CONFIGS[desktopIconSize || 'medium'];
+    const arranged = autoArrangeIcons(
+      allDesktopItems,
+      typeof window !== 'undefined' ? window.innerWidth : 1920,
+      typeof window !== 'undefined' ? window.innerHeight : 1080,
+      cfg.colSpacing,
+      cfg.rowSpacing,
+      24,
+      48,
+      mode
+    );
+    setIconPositions(arranged);
+    try {
+      localStorage.setItem(`sshdesktop_icon_positions_${effectiveLoginUser}`, JSON.stringify(arranged));
+      localStorage.setItem('sshdesktop_desktop_icon_positions', JSON.stringify(arranged));
+      if (activeConnectionId) {
+        sftpWriteTextFile(activeConnectionId, `${effectiveUserHome}/.sshdesktop/icon_positions.json`, JSON.stringify(arranged, null, 2)).catch(() => {});
+      }
+      showToast(`Icons arranged by ${mode}`, 'success');
     } catch {}
   };
 
@@ -730,6 +861,83 @@ export default function Desktop() {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'v') {
         if (['INPUT', 'TEXTAREA'].includes((e.target as HTMLElement)?.tagName)) return;
         handlePasteItems();
+      }
+
+      // 6. Select All Desktop Icons (⌘A / Ctrl+A)
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a') {
+        if (!['INPUT', 'TEXTAREA'].includes((e.target as HTMLElement)?.tagName)) {
+          e.preventDefault();
+          setSelectedDesktopIds(new Set(allDesktopItems.map(i => i.id)));
+          return;
+        }
+      }
+
+      // 7. Escape: Clear Selection & Menus
+      if (e.key === 'Escape') {
+        setSelectedDesktopIds(new Set());
+        setDesktopMenu(null);
+        setDesktopItemMenu(null);
+        return;
+      }
+
+      // 8. Enter: Open Selected Item
+      if (e.key === 'Enter') {
+        if (!['INPUT', 'TEXTAREA'].includes((e.target as HTMLElement)?.tagName)) {
+          if (selectedDesktopIds.size === 1) {
+            const selId = Array.from(selectedDesktopIds)[0];
+            const target = allDesktopItems.find(i => i.id === selId);
+            if (target) {
+              e.preventDefault();
+              target.action();
+              return;
+            }
+          }
+        }
+      }
+
+      // 9. F2: Rename Selected Item
+      if (e.key === 'F2') {
+        if (!['INPUT', 'TEXTAREA'].includes((e.target as HTMLElement)?.tagName)) {
+          if (selectedDesktopIds.size === 1) {
+            const selId = Array.from(selectedDesktopIds)[0];
+            const target = allDesktopItems.find(i => i.id === selId);
+            if (target) {
+              e.preventDefault();
+              handleOpenActionModal('rename', target);
+              return;
+            }
+          }
+        }
+      }
+
+      // 10. Arrow Keys: Navigate Desktop Grid Icons
+      if (['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+        if (!['INPUT', 'TEXTAREA'].includes((e.target as HTMLElement)?.tagName) && allDesktopItems.length > 0) {
+          e.preventDefault();
+          const cfg = ICON_CONFIGS[desktopIconSize || 'medium'];
+          const maxRows = Math.max(2, Math.floor((window.innerHeight - 160) / cfg.rowSpacing));
+          const curSelected = Array.from(selectedDesktopIds)[0];
+          const curIdx = curSelected ? allDesktopItems.findIndex(i => i.id === curSelected) : -1;
+
+          let nextIdx = 0;
+          if (curIdx === -1) {
+            nextIdx = 0;
+          } else if (e.key === 'ArrowDown') {
+            nextIdx = Math.min(allDesktopItems.length - 1, curIdx + 1);
+          } else if (e.key === 'ArrowUp') {
+            nextIdx = Math.max(0, curIdx - 1);
+          } else if (e.key === 'ArrowRight') {
+            nextIdx = Math.min(allDesktopItems.length - 1, curIdx + maxRows);
+          } else if (e.key === 'ArrowLeft') {
+            nextIdx = Math.max(0, curIdx - maxRows);
+          }
+
+          const nextItem = allDesktopItems[nextIdx];
+          if (nextItem) {
+            setSelectedDesktopIds(new Set([nextItem.id]));
+          }
+          return;
+        }
       }
     };
 
@@ -819,9 +1027,16 @@ export default function Desktop() {
         stickyNoteContent={stickyNoteContent}
         onUpdateStickyNote={(content) => {
           setStickyNoteContent(content);
-          localStorage.setItem('sshdesktop_desktop_stickies', content);
+          try {
+            localStorage.setItem('sshdesktop_desktop_stickies', content);
+          } catch {}
           if (activeConnectionId) {
-            sftpWriteTextFile(activeConnectionId, `${effectiveUserHome}/.sshdesktop/stickies.txt`, content).catch(() => {});
+            if (stickySyncTimeoutRef.current) {
+              clearTimeout(stickySyncTimeoutRef.current);
+            }
+            stickySyncTimeoutRef.current = setTimeout(() => {
+              sftpWriteTextFile(activeConnectionId, `${effectiveUserHome}/.sshdesktop/stickies.txt`, content).catch(() => {});
+            }, 1200);
           }
         }}
         stickyColor={stickyColor}
@@ -919,6 +1134,9 @@ export default function Desktop() {
           openApp('terminal', 'Terminal');
         }}
         onResetItemPosition={(item) => updateIconPosition(item.id, 24, 48)}
+        enableGridSnap={enableGridSnap}
+        onToggleGridSnap={handleToggleGridSnap}
+        onAutoArrange={handleAutoArrange}
       />
 
       {/* Desktop Action Modal (New Folder, New File, Rename) */}
@@ -979,6 +1197,19 @@ export default function Desktop() {
           closeWindow(winId);
         }}
       />
+
+      {/* Enterprise Non-Blocking Desktop Toast Notification */}
+      {desktopToast && (
+        <div className={`fixed bottom-24 right-6 z-[9999999] px-4 py-2.5 rounded-2xl border shadow-2xl backdrop-blur-xl flex items-center space-x-2.5 text-xs select-none animate-in slide-in-from-bottom-3 duration-200 ${
+          desktopToast.type === 'error'
+            ? 'bg-rose-950/90 border-rose-500/40 text-rose-200 shadow-rose-950/50'
+            : desktopToast.type === 'success'
+            ? 'bg-emerald-950/90 border-emerald-500/40 text-emerald-200 shadow-emerald-950/50'
+            : 'bg-slate-900/90 border-blue-500/40 text-blue-200 shadow-slate-950/50'
+        }`}>
+          <span className="font-medium">{desktopToast.message}</span>
+        </div>
+      )}
     </div>
   );
 }

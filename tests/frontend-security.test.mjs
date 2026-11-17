@@ -25,6 +25,15 @@ const logsUtilsOutFile = path.join(tempOutDir, 'logs-utils.mjs');
 const envUtilsOutFile = path.join(tempOutDir, 'env-utils.mjs');
 const securityAuditUtilsOutFile = path.join(tempOutDir, 'security-audit-utils.mjs');
 const settingsUtilsOutFile = path.join(tempOutDir, 'settings-utils.mjs');
+const desktopUtilsOutFile = path.join(tempOutDir, 'desktop-utils.mjs');
+
+await build({
+  entryPoints: [path.resolve('src/shell/desktop-utils.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'browser',
+  outfile: desktopUtilsOutFile,
+});
 
 await build({
   entryPoints: [path.resolve('src/apps/settings/settings-utils.ts')],
@@ -261,6 +270,7 @@ const logsUtils = await import(pathToFileURL(logsUtilsOutFile).href);
 const envUtils = await import(pathToFileURL(envUtilsOutFile).href);
 const secAuditUtils = await import(pathToFileURL(securityAuditUtilsOutFile).href);
 const settingsUtils = await import(pathToFileURL(settingsUtilsOutFile).href);
+const desktopUtils = await import(pathToFileURL(desktopUtilsOutFile).href);
 
 test('getStoredSession scrubs legacy bearer tokens and expired sessions from storage', () => {
   mockLocalStorage.clear();
@@ -2192,4 +2202,157 @@ test('Settings Studio utility suite: timezone validation, date/time validation, 
   assert.match(summaryMd, /\*\*Theme\*\*:\s*dark/);
   assert.match(summaryMd, /Server Settings File/);
   assert.match(summaryMd, /\/home\/admin\/\.sshdesktop\/settings\.json/);
+});
+
+test('Desktop Shell utility suite: boundary clamping, grid snapping, collision resolution, layout persistence validation, and wallpaper sanitization', () => {
+  // 1. clampIconPosition - Screen boundaries & multi-monitor safety
+  const normalPos = desktopUtils.clampIconPosition(200, 300, 1920, 1080, 84, 86);
+  assert.equal(normalPos.x, 200);
+  assert.equal(normalPos.y, 300);
+
+  // Negative bounds clamped to left/top margins
+  const negPos = desktopUtils.clampIconPosition(-100, -50, 1920, 1080, 84, 86);
+  assert.equal(negPos.x, 16);
+  assert.equal(negPos.y, 40);
+
+  // Exceeding bounds clamped before bottom dock and right bezel
+  const maxPos = desktopUtils.clampIconPosition(3000, 4000, 1920, 1080, 84, 86);
+  assert.equal(maxPos.x, 1920 - 84 - 16);
+  assert.equal(maxPos.y, 1080 - 86 - 110);
+
+  // NaN / invalid inputs fallback safely
+  const nanPos = desktopUtils.clampIconPosition(NaN, undefined, 1920, 1080, 84, 86);
+  assert.equal(nanPos.x, 16);
+  assert.equal(nanPos.y, 40);
+
+  // 2. snapToGrid - Deterministic layout alignment
+  const snapped = desktopUtils.snapToGrid(24 + 104 * 2 + 12, 48 + 100 * 3 - 8, 104, 100, 24, 48);
+  assert.equal(snapped.col, 2);
+  assert.equal(snapped.row, 3);
+  assert.equal(snapped.x, 24 + 104 * 2);
+  assert.equal(snapped.y, 48 + 100 * 3);
+
+  // 3. resolveIconCollision - Automatic collision resolution
+  const occupiedSlots = {
+    'icon-1': { x: 24, y: 48 },
+  };
+  const resolved = desktopUtils.resolveIconCollision(
+    24,
+    48,
+    occupiedSlots,
+    'new-icon',
+    1920,
+    1080,
+    104,
+    100,
+    24,
+    48
+  );
+  // Slot (24, 48) is occupied, resolves to next available row in same column or next column
+  assert.notDeepEqual(resolved, { x: 24, y: 48 });
+  assert.equal(resolved.x, 24);
+  assert.equal(resolved.y, 148);
+
+  // If slot is free, coordinates are preserved
+  const freeSlot = desktopUtils.resolveIconCollision(
+    24 + 104,
+    48,
+    occupiedSlots,
+    'new-icon',
+    1920,
+    1080,
+    104,
+    100,
+    24,
+    48
+  );
+  assert.deepEqual(freeSlot, { x: 128, y: 48 });
+
+  // 4. autoArrangeIcons - macOS Finder-style column layout
+  const mockItems = [
+    { id: 'item-b', label: 'Beta Folder', kind: 'folder', size: 0 },
+    { id: 'item-a', label: 'Alpha Script.sh', kind: 'file', size: 1024 },
+    { id: 'item-c', label: 'Charlie Data.json', kind: 'file', size: 2048 },
+  ];
+
+  const arrangedByName = desktopUtils.autoArrangeIcons(mockItems, 1920, 1080, 104, 100, 24, 48, 'name');
+  assert.ok(arrangedByName['item-a']);
+  assert.ok(arrangedByName['item-b']);
+  assert.ok(arrangedByName['item-c']);
+  // item-a is first alphabetically, sits at (24, 48)
+  assert.deepEqual(arrangedByName['item-a'], { x: 24, y: 48 });
+  assert.deepEqual(arrangedByName['item-b'], { x: 24, y: 148 });
+
+  const arrangedByKind = desktopUtils.autoArrangeIcons(mockItems, 1920, 1080, 104, 100, 24, 48, 'kind');
+  // Folders first: item-b should be at top slot (24, 48)
+  assert.deepEqual(arrangedByKind['item-b'], { x: 24, y: 48 });
+
+  // 5. validateIconPositionsPayload - LocalStorage & server persistence schema sanitizer
+  const corruptPayload = {
+    'valid-1': { x: 100, y: 200 },
+    'valid-str': { x: '150', y: '250' },
+    'corrupt-nan': { x: NaN, y: 300 },
+    'corrupt-neg': { x: -50, y: 200 },
+    'corrupt-missing': { x: 100 },
+    'corrupt-not-obj': 'bad-string',
+  };
+  const valResult = desktopUtils.validateIconPositionsPayload(corruptPayload, 1920, 1080);
+  assert.equal(valResult.valid, true);
+  assert.equal(valResult.droppedCount, 4);
+  assert.deepEqual(valResult.sanitized['valid-1'], { x: 100, y: 200 });
+  assert.deepEqual(valResult.sanitized['valid-str'], { x: 150, y: 250 });
+  assert.equal('corrupt-nan' in valResult.sanitized, false);
+  assert.equal('corrupt-neg' in valResult.sanitized, false);
+
+  assert.equal(desktopUtils.validateIconPositionsPayload(null).valid, false);
+  assert.equal(desktopUtils.validateIconPositionsPayload([1, 2, 3]).valid, false);
+
+  // 6. clampContextMenuPosition - Viewport overflow prevention
+  const clampedMenu = desktopUtils.clampContextMenuPosition(1900, 1050, 260, 520, 1920, 1080, 12);
+  assert.equal(clampedMenu.x, 1920 - 260 - 12);
+  assert.equal(clampedMenu.y, 1080 - 520 - 12);
+
+  const safeMenu = desktopUtils.clampContextMenuPosition(100, 100, 260, 520, 1920, 1080, 12);
+  assert.equal(safeMenu.x, 100);
+  assert.equal(safeMenu.y, 100);
+
+  // 7. normalizeMarqueeBox & isItemIntersectingMarquee - AABB drag-selection
+  const invertedBox = { startX: 400, startY: 300, currentX: 100, currentY: 50 };
+  const normalized = desktopUtils.normalizeMarqueeBox(invertedBox);
+  assert.equal(normalized.left, 100);
+  assert.equal(normalized.top, 50);
+  assert.equal(normalized.right, 400);
+  assert.equal(normalized.bottom, 300);
+  assert.equal(normalized.width, 300);
+  assert.equal(normalized.height, 250);
+
+  // Intersects
+  assert.equal(desktopUtils.isItemIntersectingMarquee({ x: 150, y: 100 }, 84, 86, normalized), true);
+  // Outside
+  assert.equal(desktopUtils.isItemIntersectingMarquee({ x: 500, y: 500 }, 84, 86, normalized), false);
+
+  // 8. sanitizeWallpaperUrl - CSS injection & XSS defense
+  const safeHttps = 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe';
+  assert.equal(desktopUtils.sanitizeWallpaperUrl(safeHttps), safeHttps);
+
+  const safeDataUri = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  assert.equal(desktopUtils.sanitizeWallpaperUrl(safeDataUri), safeDataUri);
+
+  // Malicious protocols rejected
+  assert.notEqual(desktopUtils.sanitizeWallpaperUrl('javascript:alert(1)'), 'javascript:alert(1)');
+  assert.notEqual(desktopUtils.sanitizeWallpaperUrl('data:text/html,<script>alert(1)</script>'), 'data:text/html,<script>alert(1)</script>');
+  assert.notEqual(desktopUtils.sanitizeWallpaperUrl('url("); alert(1); /*'), 'url("); alert(1); /*');
+
+  // 9. calculateDesktopStats - Desktop inventory metrics
+  const stats = desktopUtils.calculateDesktopStats([
+    { is_dir: true, size: 0 },
+    { is_dir: true, size: 0 },
+    { is_dir: false, size: 1024 * 1024 },
+    { is_dir: false, size: 2 * 1024 * 1024 },
+  ]);
+  assert.equal(stats.totalItems, 4);
+  assert.equal(stats.directories, 2);
+  assert.equal(stats.files, 2);
+  assert.equal(stats.totalSizeBytes, 3 * 1024 * 1024);
+  assert.equal(stats.humanTotalSize, '3 MB');
 });
