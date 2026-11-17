@@ -320,6 +320,70 @@ test('certbot-service validates domain names and email addresses and rejects com
     () => certbotSvc.testSslDiagnostics('conn-1', 'example.com"; reboot; echo "'),
     /Invalid target domain/
   );
+
+  await assert.rejects(
+    () => certbotSvc.generateCertificateSigningRequest('conn-1', {
+      outputDir: '/etc/ssl"; id; echo "',
+      domain: 'example.com',
+      organization: 'Corp',
+      country: 'US',
+      keyType: 'rsa',
+      rsaKeySize: 2048,
+    }),
+    /Invalid output directory path/
+  );
+
+  await assert.rejects(
+    () => certbotSvc.generateCertificateSigningRequest('conn-1', {
+      outputDir: '/etc/ssl/certs',
+      domain: 'example.com; rm -rf /',
+      organization: 'Corp',
+      country: 'US',
+      keyType: 'rsa',
+      rsaKeySize: 2048,
+    }),
+    /Invalid primary domain name/
+  );
+
+  const testCerts = [
+    {
+      id: 'certbot-example.com',
+      name: 'example.com',
+      domains: ['example.com', 'www.example.com'],
+      expiryDate: '2026-12-31',
+      daysRemaining: 45,
+      status: 'valid',
+      certPath: '/etc/letsencrypt/live/example.com/fullchain.pem',
+      keyPath: '/etc/letsencrypt/live/example.com/privkey.pem',
+      issuer: "Let's Encrypt Authority",
+      serialNumber: '03ab12cd',
+      keyType: 'ECDSA',
+      isCertbot: true,
+      autoRenewal: true,
+    },
+    {
+      id: 'custom-internal',
+      name: 'internal.corp',
+      domains: ['internal.corp'],
+      expiryDate: '2026-11-20',
+      daysRemaining: 3,
+      status: 'expiring_soon',
+      certPath: '/etc/ssl/certs/internal.corp.crt',
+      keyPath: '/etc/ssl/certs/internal.corp.key',
+      issuer: 'Corp Internal CA, "High Security"',
+      serialNumber: '998877',
+      keyType: 'RSA',
+      isCertbot: false,
+      autoRenewal: false,
+    },
+  ];
+
+  const csv = certbotSvc.exportCertificateInventoryCsv(testCerts, 'prod-srv-01');
+  assert.ok(csv.includes('"Hostname","ID","Name","Domains"'));
+  assert.ok(csv.includes('"prod-srv-01","certbot-example.com","example.com","example.com; www.example.com"'));
+  assert.ok(csv.includes('"Corp Internal CA, ""High Security"""'));
+  assert.ok(csv.includes('"Yes"'));
+  assert.ok(csv.includes('"No"'));
 });
 
 test('handleBridgeErrorEvents dispatches security alert on untrusted host key', () => {

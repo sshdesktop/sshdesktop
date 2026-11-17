@@ -13,6 +13,7 @@ export interface SslCertificate {
   serialNumber?: string;
   keyType?: string;
   signatureAlgorithm?: string;
+  fingerprintSha256?: string;
   isCertbot: boolean;
   autoRenewal: boolean;
   renewalConfigPath?: string;
@@ -54,10 +55,34 @@ export interface IssueCertForm {
 
 export interface SelfSignedForm {
   domain: string;
+  sanDomains?: string;
   organization: string;
   country: string;
   validDays: number;
   outputDir: string;
+  keyType?: 'rsa' | 'ecdsa';
+  modernBrowserSan?: boolean;
+}
+
+export interface CsrForm {
+  domain: string;
+  sanDomains?: string;
+  organization: string;
+  organizationalUnit?: string;
+  country: string;
+  stateOrProvince?: string;
+  locality?: string;
+  keyType: 'rsa' | 'ecdsa';
+  rsaKeySize: 2048 | 4096;
+  outputDir: string;
+}
+
+export interface CsrResult {
+  success: boolean;
+  csrPath: string;
+  keyPath: string;
+  csrPem: string;
+  output: string;
 }
 
 export interface SslDiagnosticResult {
