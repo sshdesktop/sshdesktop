@@ -22,6 +22,15 @@ const packageUtilsOutFile = path.join(tempOutDir, 'package-utils.mjs');
 const networkUtilsOutFile = path.join(tempOutDir, 'network-utils.mjs');
 const diskUtilsOutFile = path.join(tempOutDir, 'disk-utils.mjs');
 const logsUtilsOutFile = path.join(tempOutDir, 'logs-utils.mjs');
+const envUtilsOutFile = path.join(tempOutDir, 'env-utils.mjs');
+
+await build({
+  entryPoints: [path.resolve('src/apps/env/env-utils.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'browser',
+  outfile: envUtilsOutFile,
+});
 
 await build({
   entryPoints: [path.resolve('src/apps/logs/logs-utils.ts')],
@@ -231,6 +240,7 @@ const packageUtils = await import(pathToFileURL(packageUtilsOutFile).href);
 const networkUtils = await import(pathToFileURL(networkUtilsOutFile).href);
 const diskUtils = await import(pathToFileURL(diskUtilsOutFile).href);
 const logsUtils = await import(pathToFileURL(logsUtilsOutFile).href);
+const envUtils = await import(pathToFileURL(envUtilsOutFile).href);
 
 test('getStoredSession scrubs legacy bearer tokens and expired sessions from storage', () => {
   mockLocalStorage.clear();
@@ -1777,4 +1787,122 @@ test('Console Log Studio utility suite: syslog/ISO/JSON/Nginx parsing, word-boun
 
   const logExport = logsUtils.exportLogsToPlaintext(sampleEntries, true);
   assert.match(logExport, /\[Nov 17 06:45:12\] \[INFO\] sshd\[1234\]: Accepted publickey/);
+});
+
+test('Environment Studio utility suite: POSIX identifier validation, path anomaly detection, secret sniffing, drift detection, and DevOps exports', async () => {
+  // 1. validateEnvKey - POSIX identifiers & reserved keywords
+  assert.equal(envUtils.validateEnvKey('PATH').valid, true);
+  assert.equal(envUtils.validateEnvKey('JAVA_HOME').valid, true);
+  assert.equal(envUtils.validateEnvKey('_PRIVATE_VAR').valid, true);
+  assert.equal(envUtils.validateEnvKey('APP_PORT_8080').valid, true);
+  assert.equal(envUtils.validateEnvKey('').valid, false);
+  assert.equal(envUtils.validateEnvKey('   ').valid, false);
+  assert.equal(envUtils.validateEnvKey('123_VAR').valid, false); // cannot start with digit
+  assert.equal(envUtils.validateEnvKey('MY-VAR').valid, false); // hyphens not allowed in shell vars
+  assert.equal(envUtils.validateEnvKey('KEY;rm').valid, false); // command injection
+  assert.equal(envUtils.validateEnvKey('for').valid, false); // reserved keyword
+  assert.equal(envUtils.validateEnvKey('while').valid, false); // reserved keyword
+  assert.equal(envUtils.validateEnvKey('if').valid, false); // reserved keyword
+
+  // 2. validateEnvValue - Safety warnings on PATH stripping /bin
+  const unsafePath = envUtils.validateEnvValue('PATH', '/opt/custom/bin:/home/user/bin');
+  assert.equal(unsafePath.valid, true);
+  assert.match(unsafePath.warning, /CRITICAL WARNING: The PATH does not include \/bin or \/usr\/bin/);
+
+  const safePath = envUtils.validateEnvValue('PATH', '/usr/local/bin:/usr/bin:/bin');
+  assert.equal(safePath.valid, true);
+  assert.equal(safePath.warning, undefined);
+
+  // Reject binary null bytes
+  assert.equal(envUtils.validateEnvValue('FOO', 'bar\0baz').valid, false);
+
+  // 3. isSensitiveEnvVariable - Key names and value sniffing
+  assert.equal(envUtils.isSensitiveEnvVariable('API_KEY'), true);
+  assert.equal(envUtils.isSensitiveEnvVariable('DB_PASSWORD'), true);
+  assert.equal(envUtils.isSensitiveEnvVariable('AUTH_TOKEN'), true);
+  assert.equal(envUtils.isSensitiveEnvVariable('SESSION_SECRET'), true);
+  assert.equal(envUtils.isSensitiveEnvVariable('PORT', '8080'), false);
+  assert.equal(envUtils.isSensitiveEnvVariable('NODE_ENV', 'production'), false);
+
+  // Value sniffing: JWT tokens, GitHub tokens, AWS keys, Private keys, DB connection strings
+  assert.equal(envUtils.isSensitiveEnvVariable('APP_CONFIG', 'ghp_1234567890abcdefghijklmnopqrstuvwxyz'), true);
+  assert.equal(envUtils.isSensitiveEnvVariable('CUSTOM_URI', 'postgres://app_user:s3cr3t_pass@db.internal:5432/main'), true);
+  assert.equal(envUtils.isSensitiveEnvVariable('CERT', '-----BEGIN RSA PRIVATE KEY-----\nMIIE...'), true);
+
+  // 4. detectPathAnomalies - Duplicates, relative paths (CWE-426), and empty segments
+  const dirtyPaths = ['/usr/local/bin', '/usr/bin', '.', 'bin', '/usr/local/bin', '', '/bin'];
+  const anomalies = envUtils.detectPathAnomalies(dirtyPaths);
+  assert.equal(anomalies.hasAnomalies, true);
+  assert.deepEqual(anomalies.duplicates, ['/usr/local/bin']);
+  assert.deepEqual(anomalies.relativePaths, ['.', 'bin']);
+  assert.equal(anomalies.emptySegments, true);
+  assert.deepEqual(anomalies.cleanedPaths, ['/usr/local/bin', '/usr/bin', '.', 'bin', '/bin']);
+
+  // Clean paths
+  const cleanPaths = ['/usr/local/bin', '/usr/bin', '/bin'];
+  const cleanReport = envUtils.detectPathAnomalies(cleanPaths);
+  assert.equal(cleanReport.hasAnomalies, false);
+
+  // 5. detectEnvDrift - Configuration vs Live Shell session
+  assert.equal(envUtils.detectEnvDrift('/usr/bin:/bin', '/usr/bin:/bin'), false);
+  assert.equal(envUtils.detectEnvDrift('8080', '9000'), true);
+  assert.equal(envUtils.detectEnvDrift(undefined, '8080'), false);
+
+  // 6. parseBatchDotEnv - Batch import parser
+  const sampleDotEnv = [
+    '# Standard comments',
+    'NODE_ENV=production',
+    'PORT=3000',
+    'export DATABASE_URL="postgres://localhost:5432/mydb"',
+    'CACHE_TTL=\'3600\'',
+    '',
+    'INVALID LINE WITHOUT EQUALS'
+  ].join('\n');
+  const batchRes = envUtils.parseBatchDotEnv(sampleDotEnv);
+  assert.equal(batchRes.entries.length, 4);
+  assert.equal(batchRes.entries[0].key, 'NODE_ENV');
+  assert.equal(batchRes.entries[0].value, 'production');
+  assert.equal(batchRes.entries[1].key, 'PORT');
+  assert.equal(batchRes.entries[2].key, 'DATABASE_URL');
+  assert.equal(batchRes.entries[2].value, 'postgres://localhost:5432/mydb');
+  assert.equal(batchRes.entries[2].isExport, true);
+  assert.equal(batchRes.entries[3].value, '3600');
+  assert.equal(batchRes.errors.length, 1);
+  assert.equal(batchRes.skippedCount, 2);
+
+  // 7. serializeEnvironment - Multi-format DevOps exports
+  const sampleVars = [
+    { key: 'PORT', value: '8080', scope: 'user' },
+    { key: 'APP_SECRET', value: 'super-secret-token-12345', scope: 'user', isSensitive: true },
+    { key: 'JAVA_HOME', value: '/usr/lib/jvm/default', scope: 'system' }
+  ];
+
+  // Dotenv (.env) format
+  const dotenvOut = envUtils.serializeEnvironment(sampleVars, 'dotenv', true);
+  assert.match(dotenvOut, /PORT=8080/);
+  assert.match(dotenvOut, /APP_SECRET=(?:"\[REDACTED_SECRET\]"|\[REDACTED_SECRET\])/);
+  assert.match(dotenvOut, /JAVA_HOME=(?:"\/usr\/lib\/jvm\/default"|\/usr\/lib\/jvm\/default)/);
+
+  // Shell script format
+  const shellOut = envUtils.serializeEnvironment(sampleVars, 'shell', true);
+  assert.match(shellOut, /#!\/usr\/bin\/env bash/);
+  assert.match(shellOut, /export PORT="8080"/);
+  assert.match(shellOut, /export APP_SECRET="\[REDACTED_SECRET\]"/);
+
+  // Kubernetes ConfigMap format
+  const k8sOut = envUtils.serializeEnvironment(sampleVars, 'k8s', true);
+  assert.match(k8sOut, /kind: ConfigMap/);
+  assert.match(k8sOut, /PORT: "8080"/);
+
+  // Docker Compose format
+  const composeOut = envUtils.serializeEnvironment(sampleVars, 'compose', true);
+  assert.match(composeOut, /environment:/);
+  assert.match(composeOut, /- PORT=8080/);
+
+  // JSON format
+  const jsonOut = envUtils.serializeEnvironment(sampleVars, 'json', true);
+  const parsedJson = JSON.parse(jsonOut);
+  assert.equal(parsedJson.schema, 'sshdesktop-env-backup-v2');
+  assert.equal(parsedJson.total, 3);
+  assert.equal(parsedJson.variables[1].value, '[REDACTED_SECRET]');
 });
