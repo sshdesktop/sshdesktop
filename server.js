@@ -4172,17 +4172,55 @@ curl -4s --connect-timeout 2 https://api.ipify.org 2>/dev/null || curl -4s --con
 
     case 'network_dns_lookup': {
       if (!entry) return '';
-      const host = validateSafeToken(args?.host, /^[A-Za-z0-9._:-]+$/, 'host');
+      const rawTarget = args?.domain || args?.host;
+      const host = validateSafeToken(rawTarget, /^[A-Za-z0-9._:-]+$/, 'domain');
       const qHost = shellQuote(host);
-      const res = await runRemoteExec(entry.client, `nslookup -- ${qHost} 2>&1 || host -- ${qHost} 2>&1`);
+      const res = await runRemoteExec(entry.client, `dig +noall +answer ${qHost} ANY 2>&1 || nslookup -- ${qHost} 2>&1 || host -- ${qHost} 2>&1`);
       return res.stdout || res.stderr;
     }
 
     case 'network_kill_port': {
       if (!entry) return '';
       const port = validateInt(args?.port, 1, 65535, 'port');
-      const res = await runRemotePrivExec(entry, `fuser -k ${port}/tcp 2>/dev/null || (lsof -i :${port} -t | xargs -r kill -9)`);
-      return res.stdout || 'Port killed';
+      const proto = String(args?.protocol || 'tcp').trim().toLowerCase() === 'udp' ? 'udp' : 'tcp';
+      const sigName = String(args?.signal || 'KILL').trim().toUpperCase();
+      const sigNum = sigName === 'TERM' || sigName === 'SIGTERM' || sigName === '15' ? '15' :
+                     sigName === 'HUP' || sigName === 'SIGHUP' || sigName === '1' ? '1' :
+                     sigName === 'INT' || sigName === 'SIGINT' || sigName === '2' ? '2' : '9';
+      const pidTarget = args?.pid && Number(args?.pid) > 0 ? String(Math.floor(Number(args.pid))) : 'none';
+      const ssFlag = proto === 'udp' ? 'u' : 't';
+      const lsofProto = proto === 'udp' ? 'UDP' : 'TCP';
+
+      const script = `
+PORT=${port}
+PROTO="${proto}"
+SIG="${sigNum}"
+PID="${pidTarget}"
+command -v ss >/dev/null 2>&1 || { echo 'ss utility is required to verify port status' >&2; exit 1; }
+PIDS=$(ss -H -l${ssFlag}np "sport = :$PORT" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2)
+if [ "$PID" != "none" ]; then
+    case " $PIDS " in
+        *" $PID "*) kill -"$SIG" "$PID" 2>/dev/null || true ;;
+        *) echo "PID $PID is not listening on $PROTO port $PORT" >&2; exit 1 ;;
+    esac
+else
+    if command -v fuser >/dev/null 2>&1; then
+        fuser -k -"$SIG" "$PORT/$PROTO" 2>/dev/null || true
+    fi
+    if command -v lsof >/dev/null 2>&1; then
+        lsof -ti${lsofProto}:$PORT 2>/dev/null | xargs -r kill -"$SIG" 2>/dev/null || true
+    fi
+    for P in $PIDS; do
+        if [ -n "$P" ]; then kill -"$SIG" "$P" 2>/dev/null || true; fi
+    done
+fi
+echo "Port ${port}/${proto} terminated."
+`;
+      const res = await runRemotePrivExec(entry, script);
+      if (res.exit_code !== 0 && res.stderr) {
+        throw new Error(res.stderr);
+      }
+      return res.stdout || `Port ${port}/${proto} killed`;
     }
 
     // ==========================================

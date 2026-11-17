@@ -19,6 +19,15 @@ const browserGatewayOutFile = path.join(tempOutDir, 'browser-gateway.mjs');
 const cronUtilsOutFile = path.join(tempOutDir, 'cron-utils.mjs');
 const firewallUtilsOutFile = path.join(tempOutDir, 'firewall-utils.mjs');
 const packageUtilsOutFile = path.join(tempOutDir, 'package-utils.mjs');
+const networkUtilsOutFile = path.join(tempOutDir, 'network-utils.mjs');
+
+await build({
+  entryPoints: [path.resolve('src/apps/network/network-utils.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'browser',
+  outfile: networkUtilsOutFile,
+});
 
 await build({
   entryPoints: [path.resolve('src/apps/packages/package-utils.ts')],
@@ -201,6 +210,7 @@ const browserGateway = await import(pathToFileURL(browserGatewayOutFile).href);
 const cronUtils = await import(pathToFileURL(cronUtilsOutFile).href);
 const firewallUtils = await import(pathToFileURL(firewallUtilsOutFile).href);
 const packageUtils = await import(pathToFileURL(packageUtilsOutFile).href);
+const networkUtils = await import(pathToFileURL(networkUtilsOutFile).href);
 
 test('getStoredSession scrubs legacy bearer tokens and expired sessions from storage', () => {
   mockLocalStorage.clear();
@@ -1313,4 +1323,138 @@ test('package-utils validates package names, detects locks, resolves multi-distr
   assert.match(scriptExport, /#!\/usr\/bin\/env bash/);
   assert.match(scriptExport, /set -euo pipefail/);
   assert.match(scriptExport, /apt-get install -y nginx git/);
+});
+
+test('Network Manager utility suite: host/port validation, route parsing, traceroute generator, socket leak detection, and inventory export', async () => {
+  // 1. validateHostOrDomain
+  assert.equal(networkUtils.validateHostOrDomain('google.com').valid, true);
+  assert.equal(networkUtils.validateHostOrDomain('sub.domain.co.uk').valid, true);
+  assert.equal(networkUtils.validateHostOrDomain('192.168.1.1').valid, true);
+  assert.equal(networkUtils.validateHostOrDomain('10.0.0.1').valid, true);
+  assert.equal(networkUtils.validateHostOrDomain('2001:db8::1').valid, true);
+  assert.equal(networkUtils.validateHostOrDomain('').valid, false);
+  assert.equal(networkUtils.validateHostOrDomain('   ').valid, false);
+  assert.equal(networkUtils.validateHostOrDomain('a'.repeat(256)).valid, false);
+  assert.equal(networkUtils.validateHostOrDomain('google.com; rm -rf /').valid, false);
+  assert.equal(networkUtils.validateHostOrDomain('127.0.0.1 && cat /etc/shadow').valid, false);
+  assert.equal(networkUtils.validateHostOrDomain('host`id`').valid, false);
+  assert.equal(networkUtils.validateHostOrDomain('$(whoami).com').valid, false);
+
+  // 2. validatePortNumber
+  assert.equal(networkUtils.validatePortNumber(80).valid, true);
+  assert.equal(networkUtils.validatePortNumber(443).valid, true);
+  assert.equal(networkUtils.validatePortNumber('8080').valid, true);
+  assert.equal(networkUtils.validatePortNumber(65535).valid, true);
+  assert.equal(networkUtils.validatePortNumber(0).valid, false);
+  assert.equal(networkUtils.validatePortNumber(-1).valid, false);
+  assert.equal(networkUtils.validatePortNumber(65536).valid, false);
+  assert.equal(networkUtils.validatePortNumber('abc').valid, false);
+
+  // 3. evaluatePortKillRisk
+  // Active SSH session match on port 22
+  const sshRisk22 = networkUtils.evaluatePortKillRisk(22, 'tcp', 22);
+  assert.equal(sshRisk22.atRisk, true);
+  assert.equal(sshRisk22.isSsh, true);
+  assert.match(sshRisk22.warning, /active SSH remote session/i);
+
+  // Active SSH session match on custom port 2222
+  const sshRiskCustom = networkUtils.evaluatePortKillRisk(2222, 'tcp', 2222);
+  assert.equal(sshRiskCustom.atRisk, true);
+  assert.equal(sshRiskCustom.isSsh, true);
+
+  // Port 53 (DNS)
+  const dnsRisk = networkUtils.evaluatePortKillRisk(53, 'udp', 22);
+  assert.equal(dnsRisk.atRisk, true);
+  assert.equal(dnsRisk.isSsh, false);
+  assert.match(dnsRisk.warning, /DNS name resolution/i);
+
+  // Port 67 (DHCP)
+  const dhcpRisk = networkUtils.evaluatePortKillRisk(67, 'udp', 22);
+  assert.equal(dhcpRisk.atRisk, true);
+  assert.equal(dhcpRisk.isSsh, false);
+  assert.match(dhcpRisk.warning, /DHCP/i);
+
+  // Standard application port (safe)
+  const appPortRisk = networkUtils.evaluatePortKillRisk(3000, 'tcp', 22);
+  assert.equal(appPortRisk.atRisk, false);
+  assert.equal(appPortRisk.isSsh, false);
+
+  // 4. parseRouteTable
+  const sampleRouteOutput = [
+    'default via 192.168.1.1 dev eth0 proto dhcp metric 100',
+    '10.244.0.0/16 dev cbr0 proto kernel scope link src 10.244.0.1',
+    '192.168.1.0/24 dev eth0 proto kernel scope link src 192.168.1.105 metric 100'
+  ].join('\n');
+  const parsedRoutes = networkUtils.parseRouteTable(sampleRouteOutput);
+  assert.equal(parsedRoutes.length, 3);
+  assert.equal(parsedRoutes[0].destination, '0.0.0.0/0 (Default)');
+  assert.equal(parsedRoutes[0].gateway, '192.168.1.1');
+  assert.equal(parsedRoutes[0].iface, 'eth0');
+  assert.equal(parsedRoutes[0].metric, 100);
+  assert.equal(parsedRoutes[0].isDefault, true);
+
+  assert.equal(parsedRoutes[1].destination, '10.244.0.0/16');
+  assert.equal(parsedRoutes[1].gateway, '*');
+  assert.equal(parsedRoutes[1].iface, 'cbr0');
+  assert.equal(parsedRoutes[1].isDefault, false);
+
+  // 5. buildTracerouteCommand
+  const traceCmd = networkUtils.buildTracerouteCommand('1.1.1.1', 15);
+  assert.match(traceCmd, /traceroute -n -m 15 -w 2 -- '1.1.1.1'/);
+  assert.match(traceCmd, /tracepath -n -m 15 -- '1.1.1.1'/);
+
+  // Shell quote escaping
+  const traceEscaped = networkUtils.buildTracerouteCommand("test'target.com", 20);
+  assert.match(traceEscaped, /'test'\\''target.com'/);
+
+  // 6. computeSocketSummary
+  const sampleConns = [
+    { protocol: 'TCP', local: '0.0.0.0:80', remote: '0.0.0.0:*', state: 'LISTEN', pid: 100 },
+    { protocol: 'TCP', local: '192.168.1.10:80', remote: '10.0.0.5:54321', state: 'ESTABLISHED', pid: 100 },
+    { protocol: 'TCP', local: '192.168.1.10:80', remote: '10.0.0.6:54322', state: 'ESTABLISHED', pid: 100 },
+    { protocol: 'TCP', local: '192.168.1.10:80', remote: '10.0.0.7:54323', state: 'TIME_WAIT', pid: 0 },
+  ];
+  const summary = networkUtils.computeSocketSummary(sampleConns);
+  assert.equal(summary.total, 4);
+  assert.equal(summary.listen, 1);
+  assert.equal(summary.established, 2);
+  assert.equal(summary.timeWait, 1);
+  assert.equal(summary.closeWait, 0);
+  assert.equal(summary.hasLeaks, false);
+
+  // Leaks detection when close_wait > 50
+  const leakingConns = Array.from({ length: 60 }, (_, i) => ({
+    protocol: 'TCP', local: `127.0.0.1:8080`, remote: `127.0.0.1:${20000 + i}`, state: 'CLOSE_WAIT', pid: 500
+  }));
+  const leakSummary = networkUtils.computeSocketSummary(leakingConns);
+  assert.equal(leakSummary.hasLeaks, true);
+  assert.match(leakSummary.leakWarning, /High CLOSE_WAIT socket count/i);
+
+  // 7. exportNetworkInventoryToJson & exportSocketsToCsv
+  const sampleInterfaces = [
+    { name: 'eth0', ipv4: '192.168.1.105/24', ipv6: 'fe80::1', mac: '52:54:00:12:34:56', state: 'UP', mtu: 1500, rx: '1.2 GB', tx: '850 MB' }
+  ];
+  const samplePorts = [
+    { protocol: 'TCP', port: 80, bindAddr: '0.0.0.0', process: 'nginx', pid: 1420 },
+    { protocol: 'TCP', port: 22, bindAddr: '0.0.0.0', process: 'sshd', pid: 850 }
+  ];
+  const jsonExport = networkUtils.exportNetworkInventoryToJson(
+    'prod-server-01',
+    sampleInterfaces,
+    samplePorts,
+    sampleConns,
+    parsedRoutes
+  );
+  const parsedJson = JSON.parse(jsonExport);
+  assert.equal(parsedJson.host, 'prod-server-01');
+  assert.equal(parsedJson.summary.interfaceCount, 1);
+  assert.equal(parsedJson.summary.listeningPortCount, 2);
+  assert.equal(parsedJson.summary.activeConnectionCount, 4);
+  assert.equal(parsedJson.summary.routeCount, 3);
+  assert.equal(parsedJson.listeningPorts[0].port, 80);
+
+  const csvExport = networkUtils.exportSocketsToCsv(samplePorts);
+  assert.match(csvExport, /^Protocol,Port,Bind Address,Process,PID/m);
+  assert.match(csvExport, /TCP,80,0.0.0.0,"nginx",1420/);
+  assert.match(csvExport, /TCP,22,0.0.0.0,"sshd",850/);
 });

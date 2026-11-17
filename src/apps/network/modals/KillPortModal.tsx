@@ -1,9 +1,11 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   X, Zap, AlertTriangle, ShieldAlert, CheckCircle2, 
-  Trash2, Terminal, Info, AlertCircle 
+  Trash2, Terminal, Info, AlertCircle, ShieldCheck 
 } from 'lucide-react';
 import { networkKillPort } from '../../../lib/tauri-bridge';
+import { useConnectionStore } from '../../../lib/store';
+import { evaluatePortKillRisk, validatePortNumber } from '../network-utils';
 
 interface KillPortModalProps {
   initialPort?: number;
@@ -32,22 +34,44 @@ export default function KillPortModal({
   const [pid, setPid] = useState<string>(initialPid && initialPid > 0 ? String(initialPid) : '');
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const [dangerAcknowledged, setDangerAcknowledged] = useState<boolean>(false);
+
+  // Detect active SSH port dynamically from connection store
+  const connections = useConnectionStore(s => s.connections);
+  const currentConn = connections.find(c => c.id === connId);
+  const activeSshPort = currentConn?.port ? Number(currentConn.port) : 22;
 
   const portNum = parseInt(port, 10);
   const isPrivilegedPort = !isNaN(portNum) && portNum > 0 && portNum < 1024;
-  const isSshPort = portNum === 22;
+  const risk = !isNaN(portNum) ? evaluatePortKillRisk(portNum, protocol, activeSshPort) : { atRisk: false, isSsh: false };
+
+  // Reset danger acknowledgment when port changes
+  useEffect(() => {
+    setDangerAcknowledged(false);
+  }, [port, protocol]);
+
+  // Keyboard shortcut: Escape to close
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onClose]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isNaN(portNum) || portNum <= 0 || portNum > 65535) {
-      setError('Please enter a valid port number between 1 and 65535.');
+    const portValidation = validatePortNumber(port);
+    if (!portValidation.valid) {
+      setError(portValidation.error || 'Please enter a valid port number between 1 and 65535.');
       return;
     }
 
-    if (isSshPort) {
-      if (!confirm('CAUTION: You are attempting to kill port 22 (SSH). Terminating sshd may disconnect your current session! Are you sure?')) {
-        return;
-      }
+    if (risk.isSsh && !dangerAcknowledged) {
+      setError(`Critical safety lock: You must acknowledge the disconnection risk before killing active SSH port :${portNum}.`);
+      return;
     }
 
     setLoading(true);
@@ -63,7 +87,7 @@ export default function KillPortModal({
         signal
       );
 
-      onSuccess(res || `Port :${portNum} (${protocol}) killed successfully.`);
+      onSuccess(res || `Port :${portNum} (${protocol}) terminated successfully.`);
       onClose();
     } catch (err: any) {
       setError(err?.message || String(err));
@@ -103,21 +127,45 @@ export default function KillPortModal({
           </div>
         )}
 
-        {isPrivilegedPort && (
-          <div className={`p-3 rounded-2xl text-xs flex items-start space-x-2 border ${
-            isSshPort 
-              ? 'bg-rose-500/20 border-rose-500/40 text-rose-300' 
-              : 'bg-amber-500/15 border-amber-500/30 text-amber-200'
-          }`}>
-            <AlertTriangle className={`w-4 h-4 shrink-0 mt-0.5 ${isSshPort ? 'text-rose-400' : 'text-amber-400'}`} />
+        {/* Dynamic Risk Warning Banner */}
+        {risk.isSsh ? (
+          <div className="p-3.5 bg-rose-500/20 border border-rose-500/50 rounded-2xl text-xs text-rose-200 space-y-2">
+            <div className="flex items-start space-x-2 font-bold text-rose-300">
+              <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+              <span>CRITICAL: Active SSH Management Port (:{portNum})</span>
+            </div>
+            <p className="text-[11px] text-rose-200/90 leading-relaxed">
+              This port matches your current SSH session port. Terminating processes binding this port may immediately disconnect your session and prevent remote reconnects.
+            </p>
+            <label className="flex items-center space-x-2.5 pt-1 text-xs cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={dangerAcknowledged}
+                onChange={e => setDangerAcknowledged(e.target.checked)}
+                className="rounded border-rose-400/60 bg-black/40 text-rose-600 focus:ring-rose-500 w-4 h-4"
+              />
+              <span className="font-semibold text-rose-100">
+                I understand the risk and want to terminate port :{portNum}
+              </span>
+            </label>
+          </div>
+        ) : risk.warning ? (
+          <div className="p-3 bg-amber-500/15 border border-amber-500/30 rounded-2xl text-xs text-amber-200 flex items-start space-x-2">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
             <div>
-              <b className="block">{isSshPort ? 'Critical Service Port (SSH 22)' : 'Privileged System Port (<1024)'}</b>
-              {isSshPort 
-                ? 'Terminating port 22 may disconnect your active SSH session.' 
-                : 'This port is typically bound by system daemons. Elevated sudo permissions will be used.'}
+              <b className="block">Network Infrastructure Port</b>
+              <span>{risk.warning}</span>
             </div>
           </div>
-        )}
+        ) : isPrivilegedPort ? (
+          <div className="p-3 rounded-2xl text-xs flex items-start space-x-2 border bg-blue-500/15 border-blue-500/30 text-blue-200">
+            <Info className="w-4 h-4 text-blue-400 shrink-0 mt-0.5" />
+            <div>
+              <b className="block">Privileged System Port (&lt;1024)</b>
+              <span>This port is typically bound by root/system daemons. Elevated sudo permissions will be utilized.</span>
+            </div>
+          </div>
+        ) : null}
 
         <form onSubmit={handleSubmit} className="space-y-4 text-xs">
           {/* Target Port & Protocol */}
@@ -255,8 +303,8 @@ export default function KillPortModal({
             </button>
             <button
               type="submit"
-              disabled={loading || !port.trim()}
-              className="px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white font-semibold shadow-md active:scale-95 transition-all flex items-center space-x-1.5"
+              disabled={loading || !port.trim() || (risk.isSsh && !dangerAcknowledged)}
+              className="px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold shadow-md active:scale-95 transition-all flex items-center space-x-1.5"
             >
               <Zap className="w-3.5 h-3.5" />
               <span>{loading ? 'Killing Port...' : `Kill Port :${port || '...'}`}</span>
