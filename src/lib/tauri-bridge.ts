@@ -812,12 +812,20 @@ export async function cronList(connId: string): Promise<any[]> {
   }
 }
 
+export async function cronListAll(connId: string): Promise<any[]> {
+  try {
+    return await safeInvoke<any[]>('cron_list_all', { connId }, []);
+  } catch {
+    return [];
+  }
+}
+
 export async function cronAdd(connId: string, schedule: string, command: string): Promise<void> {
   return safeInvoke<void>('cron_add', { connId, schedule, command }, undefined);
 }
 
-export async function cronRemove(connId: string, lineNumber: number): Promise<void> {
-  return safeInvoke<void>('cron_remove', { connId, lineNumber }, undefined);
+export async function cronRemove(connId: string, lineNumber: number, command?: string): Promise<void> {
+  return safeInvoke<void>('cron_remove', { connId, lineNumber, command }, undefined);
 }
 
 export async function cronRollback(connId: string): Promise<string> {

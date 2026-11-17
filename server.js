@@ -4918,8 +4918,7 @@ curl -4s --connect-timeout 2 https://api.ipify.org 2>/dev/null || curl -4s --con
     // ==========================================
     // 12. Cron Job Scheduler
     // ==========================================
-    case 'cron_list':
-    case 'cron_list_all': {
+    case 'cron_list': {
       if (!entry) return [];
       const res = await runRemoteExec(entry.client, 'crontab -l 2>/dev/null');
       const list = [];
@@ -4934,8 +4933,51 @@ curl -4s --connect-timeout 2 https://api.ipify.org 2>/dev/null || curl -4s --con
             schedule: p.slice(0, 5).join(' '),
             command: p.slice(5).join(' '),
             user: 'current',
-            line_number: lineNum
+            line_number: lineNum,
+            source: 'current'
           });
+        }
+      }
+      return list;
+    }
+
+    case 'cron_list_all': {
+      if (!entry) return [];
+      const remoteCmd = `(crontab -l 2>/dev/null | awk '{print "current\\t" $0}'); ` +
+        `for f in /etc/cron.d/* /etc/crontab 2>/dev/null; do ` +
+        `  [ -f "$f" ] && awk -v fname="$f" '!/^#|^$/{print fname "\\t" $0}' "$f"; ` +
+        `done`;
+      const res = await runRemoteExec(entry.client, remoteCmd);
+      const list = [];
+      let lineNum = 0;
+      for (const rawLine of res.stdout.split('\n')) {
+        lineNum++;
+        const cols = rawLine.split('\t');
+        if (cols.length < 2) continue;
+        const source = cols[0].trim();
+        const entryText = cols.slice(1).join('\t').trim();
+        if (!entryText || entryText.startsWith('#')) continue;
+        const p = entryText.split(/\s+/);
+        if (source.includes('/etc')) {
+          if (p.length >= 7) {
+            list.push({
+              schedule: p.slice(0, 5).join(' '),
+              user: p[5],
+              command: p.slice(6).join(' '),
+              line_number: lineNum,
+              source
+            });
+          }
+        } else {
+          if (p.length >= 6) {
+            list.push({
+              schedule: p.slice(0, 5).join(' '),
+              user: 'current',
+              command: p.slice(5).join(' '),
+              line_number: lineNum,
+              source: 'current'
+            });
+          }
         }
       }
       return list;
@@ -4960,9 +5002,17 @@ curl -4s --connect-timeout 2 https://api.ipify.org 2>/dev/null || curl -4s --con
 
     case 'cron_remove': {
       if (!entry) return;
-      const cmdToRemove = (args?.command || '').trim();
-      if (!cmdToRemove || /[\r\n\0]/.test(cmdToRemove)) throw new Error('Invalid cron pattern');
-      const updateCmd = `crontab -l 2>/dev/null | grep -vF -- ${shellQuote(cmdToRemove)} | crontab -`;
+      const lineNum = Number(args?.lineNumber ?? args?.line_number ?? 0);
+      const cmdToRemove = String(args?.command || '').trim();
+      if (!lineNum && (!cmdToRemove || /[\r\n\0]/.test(cmdToRemove))) {
+        throw new Error('Invalid cron pattern or line number');
+      }
+      let updateCmd = '';
+      if (lineNum > 0) {
+        updateCmd = `crontab -l 2>/dev/null | sed '${lineNum}d' | crontab -`;
+      } else {
+        updateCmd = `crontab -l 2>/dev/null | grep -vF -- ${shellQuote(cmdToRemove)} | crontab -`;
+      }
       const wrapped = `LOCK_FILE="/tmp/.sshdesktop_cron_$(id -u).lock"; BAK_FILE="$HOME/.sshdesktop_crontab.bak"; ` +
         `run_u() { (crontab -l 2>/dev/null > "$BAK_FILE" || true); ${updateCmd}; }; ` +
         `if command -v flock >/dev/null 2>&1; then (flock -w 5 9 || { echo 'CRON_LOCK_TIMEOUT' >&2; exit 4; }; run_u) 9>"$LOCK_FILE"; else run_u; fi`;
