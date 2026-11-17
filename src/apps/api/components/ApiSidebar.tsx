@@ -1,10 +1,12 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import { 
   Folder, Plus, Trash2, History, Settings2, Search, 
-  ChevronRight, ChevronDown, Clock, Play, FileCode, Check, X, Shield 
+  ChevronRight, ChevronDown, Clock, Play, FileCode, Check, X, Shield,
+  Upload, AlertTriangle, AlertCircle
 } from 'lucide-react';
 import { useApiStore } from '../apiStore';
 import { HttpMethod } from '../types';
+import { importCollectionsFromJson } from '../api-utils';
 
 const METHOD_BADGES: Record<HttpMethod, string> = {
   GET: 'text-emerald-400 bg-emerald-500/10 border-emerald-500/20',
@@ -45,6 +47,18 @@ export default function ApiSidebar({ onOpenCreateCollectionModal }: ApiSidebarPr
   const [showAddEnvModal, setShowAddEnvModal] = useState(false);
   const [newEnvName, setNewEnvName] = useState('');
 
+  // Non-blocking modal confirmations
+  const [confirmModal, setConfirmModal] = useState<{
+    title: string;
+    message: string;
+    confirmText?: string;
+    isDestructive?: boolean;
+    onConfirm: () => void;
+  } | null>(null);
+
+  const [importError, setImportError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
   const toggleCollection = (id: string) => {
     setExpandedCollections(prev => ({ ...prev, [id]: !prev[id] }));
   };
@@ -52,6 +66,30 @@ export default function ApiSidebar({ onOpenCreateCollectionModal }: ApiSidebarPr
   const handleTabSwitch = (tab: 'collections' | 'history' | 'env') => {
     setSidebarTab(tab);
     setSearchQuery('');
+  };
+
+  const handleFileImport = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      try {
+        const text = String(event.target?.result || '');
+        const res = importCollectionsFromJson(text);
+        if (res.collections.length > 0) {
+          useApiStore.getState().importCollections(res.collections, res.environments);
+          setImportError(null);
+        } else {
+          setImportError('No valid collections found in file.');
+          setTimeout(() => setImportError(null), 3000);
+        }
+      } catch (err: any) {
+        setImportError(`Import failed: ${err?.message || err}`);
+        setTimeout(() => setImportError(null), 3500);
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
   };
 
   const currentEnv = environments.find(e => e.id === selectedEnvId) || environments[0];
@@ -65,22 +103,43 @@ export default function ApiSidebar({ onOpenCreateCollectionModal }: ApiSidebarPr
             API Studio
           </span>
           {sidebarTab === 'collections' && (
-            <button
-              type="button"
-              onClick={onOpenCreateCollectionModal}
-              className="p-1 hover:bg-white/10 text-gray-300 hover:text-white rounded-lg transition-colors cursor-pointer"
-              title="Create New Collection"
-            >
-              <Plus className="w-3.5 h-3.5" />
-            </button>
+            <div className="flex items-center space-x-1">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".json"
+                className="hidden"
+                onChange={handleFileImport}
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="p-1 hover:bg-white/10 text-gray-400 hover:text-white rounded-lg transition-colors cursor-pointer"
+                title="Import Postman v2.1 or SSH Desktop Collection (.json)"
+              >
+                <Upload className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={onOpenCreateCollectionModal}
+                className="p-1 hover:bg-white/10 text-gray-300 hover:text-white rounded-lg transition-colors cursor-pointer"
+                title="Create New Collection"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            </div>
           )}
           {sidebarTab === 'history' && history.length > 0 && (
             <button
               type="button"
               onClick={() => {
-                if (window.confirm('Are you sure you want to delete all request history?')) {
-                  clearHistory();
-                }
+                setConfirmModal({
+                  title: 'Clear History',
+                  message: 'Are you sure you want to delete all request history? This action cannot be undone.',
+                  confirmText: 'Clear All',
+                  isDestructive: true,
+                  onConfirm: () => clearHistory(),
+                });
               }}
               className="text-[11px] text-gray-500 hover:text-rose-400 transition-colors cursor-pointer font-medium"
               title="Clear All History"
@@ -99,6 +158,13 @@ export default function ApiSidebar({ onOpenCreateCollectionModal }: ApiSidebarPr
             </button>
           )}
         </div>
+
+        {importError && (
+          <div className="p-2 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-300 text-[11px] flex items-center space-x-1.5">
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{importError}</span>
+          </div>
+        )}
 
         {/* Segmented Control */}
         <div className="grid grid-cols-3 bg-[#11111b] p-0.5 rounded-xl border border-white/10 text-[11px] font-medium text-gray-400">
@@ -195,9 +261,13 @@ export default function ApiSidebar({ onOpenCreateCollectionModal }: ApiSidebarPr
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          if (window.confirm(`Are you sure you want to delete collection "${col.name}" and all its requests?`)) {
-                            deleteCollection(col.id);
-                          }
+                          setConfirmModal({
+                            title: 'Delete Collection',
+                            message: `Are you sure you want to delete collection "${col.name}" and all its saved requests?`,
+                            confirmText: 'Delete Collection',
+                            isDestructive: true,
+                            onConfirm: () => deleteCollection(col.id),
+                          });
                         }}
                         className="opacity-0 group-hover:opacity-100 p-1 hover:text-rose-400 transition-opacity cursor-pointer"
                         title="Delete Collection"
@@ -233,9 +303,13 @@ export default function ApiSidebar({ onOpenCreateCollectionModal }: ApiSidebarPr
                                 type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  if (window.confirm(`Are you sure you want to delete request "${req.name}"?`)) {
-                                    deleteSavedRequest(col.id, req.id);
-                                  }
+                                  setConfirmModal({
+                                    title: 'Delete Request',
+                                    message: `Are you sure you want to delete request "${req.name}"?`,
+                                    confirmText: 'Delete',
+                                    isDestructive: true,
+                                    onConfirm: () => deleteSavedRequest(col.id, req.id),
+                                  });
                                 }}
                                 className="opacity-0 group-hover:opacity-100 p-1 hover:text-rose-400 transition-opacity cursor-pointer"
                                 title="Delete saved request"
@@ -291,9 +365,7 @@ export default function ApiSidebar({ onOpenCreateCollectionModal }: ApiSidebarPr
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            if (window.confirm('Are you sure you want to delete this history item?')) {
-                              deleteHistoryItem(item.id);
-                            }
+                            deleteHistoryItem(item.id);
                           }}
                           className="opacity-0 group-hover:opacity-100 p-0.5 text-gray-500 hover:text-rose-400 transition-opacity cursor-pointer"
                           title="Delete history item"
@@ -327,11 +399,15 @@ export default function ApiSidebar({ onOpenCreateCollectionModal }: ApiSidebarPr
                   <button
                     type="button"
                     onClick={() => {
-                      if (window.confirm(`Are you sure you want to delete environment "${currentEnv.name}"?`)) {
-                        deleteEnvironment(currentEnv.id);
-                      }
+                      setConfirmModal({
+                        title: 'Delete Environment',
+                        message: `Are you sure you want to delete environment "${currentEnv.name}"?`,
+                        confirmText: 'Delete Environment',
+                        isDestructive: true,
+                        onConfirm: () => deleteEnvironment(currentEnv.id),
+                      });
                     }}
-                    className="text-gray-500 hover:text-rose-400 text-xs transition-colors p-1"
+                    className="text-gray-500 hover:text-rose-400 text-xs transition-colors p-1 cursor-pointer"
                     title="Delete environment"
                   >
                     <Trash2 className="w-3 h-3" />
@@ -412,12 +488,11 @@ export default function ApiSidebar({ onOpenCreateCollectionModal }: ApiSidebarPr
                             <button
                               type="button"
                               onClick={() => {
-                                if (window.confirm(`Are you sure you want to delete variable "${v.key}"?`)) {
-                                  const updatedVars = currentEnv.variables.filter((_, i) => i !== idx);
-                                  updateEnvironment({ ...currentEnv, variables: updatedVars });
-                                }
+                                const updatedVars = currentEnv.variables.filter((_, i) => i !== idx);
+                                updateEnvironment({ ...currentEnv, variables: updatedVars });
                               }}
-                              className="text-gray-500 hover:text-rose-400 p-1"
+                              className="text-gray-500 hover:text-rose-400 p-1 cursor-pointer"
+                              title="Delete variable"
                             >
                               <Trash2 className="w-3 h-3" />
                             </button>
@@ -482,6 +557,46 @@ export default function ApiSidebar({ onOpenCreateCollectionModal }: ApiSidebarPr
                 className="px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-semibold"
               >
                 Create
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation Modal */}
+      {confirmModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+          <div className="w-full max-w-sm bg-[#1e1e2e] border border-white/15 rounded-2xl shadow-2xl p-5 space-y-4">
+            <div className="flex items-center space-x-2.5">
+              <div className={`p-2 rounded-xl ${confirmModal.isDestructive ? 'bg-rose-500/10 text-rose-400' : 'bg-blue-500/10 text-blue-400'}`}>
+                {confirmModal.isDestructive ? <AlertTriangle className="w-5 h-5" /> : <AlertCircle className="w-5 h-5" />}
+              </div>
+              <h3 className="font-semibold text-sm text-gray-100">{confirmModal.title}</h3>
+            </div>
+            <p className="text-xs text-gray-400 leading-relaxed">
+              {confirmModal.message}
+            </p>
+            <div className="flex justify-end space-x-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setConfirmModal(null)}
+                className="px-3.5 py-1.5 text-xs text-gray-300 hover:text-white rounded-xl bg-white/5 hover:bg-white/10 transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  confirmModal.onConfirm();
+                  setConfirmModal(null);
+                }}
+                className={`px-4 py-1.5 rounded-xl text-xs font-semibold text-white transition-colors ${
+                  confirmModal.isDestructive
+                    ? 'bg-rose-600 hover:bg-rose-500'
+                    : 'bg-blue-600 hover:bg-blue-500'
+                }`}
+              >
+                {confirmModal.confirmText || 'Confirm'}
               </button>
             </div>
           </div>

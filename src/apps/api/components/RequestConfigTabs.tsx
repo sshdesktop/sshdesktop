@@ -7,6 +7,7 @@ import {
 } from 'lucide-react';
 import { ApiTabState, AuthType, BodyType } from '../types';
 import { useApiStore } from '../apiStore';
+import { syncUrlWithQueryParams } from '../api-utils';
 
 interface RequestConfigTabsProps {
   activeTab: ApiTabState;
@@ -22,6 +23,7 @@ export default function RequestConfigTabs({ activeTab }: RequestConfigTabsProps)
   // Password visibility
   const [showToken, setShowToken] = useState(false);
   const [showBasicPass, setShowBasicPass] = useState(false);
+  const [jsonError, setJsonError] = useState<string | null>(null);
 
   // Monaco Editor State for Request Body
   const [bodyFontSize, setBodyFontSize] = useState<number>(() => {
@@ -96,8 +98,10 @@ export default function RequestConfigTabs({ activeTab }: RequestConfigTabsProps)
     try {
       const parsed = JSON.parse(activeTab.rawBody || '{}');
       updateActiveTab({ rawBody: JSON.stringify(parsed, null, 2) });
+      setJsonError(null);
     } catch (e: any) {
-      alert(`Invalid JSON: ${e?.message || e}`);
+      setJsonError(`Invalid JSON: ${e?.message || e}`);
+      setTimeout(() => setJsonError(null), 3500);
     }
   };
 
@@ -106,8 +110,10 @@ export default function RequestConfigTabs({ activeTab }: RequestConfigTabsProps)
     try {
       const parsed = JSON.parse(activeTab.rawBody || '{}');
       updateActiveTab({ rawBody: JSON.stringify(parsed) });
+      setJsonError(null);
     } catch (e: any) {
-      alert(`Invalid JSON: ${e?.message || e}`);
+      setJsonError(`Invalid JSON: ${e?.message || e}`);
+      setTimeout(() => setJsonError(null), 3500);
     }
   };
 
@@ -124,27 +130,36 @@ export default function RequestConfigTabs({ activeTab }: RequestConfigTabsProps)
       }
     }, null, 2);
     updateActiveTab({ rawBody: sample });
+    setJsonError(null);
   };
 
   // 1. QUERY PARAMS
   const handleAddParam = () => {
+    const updated = [...activeTab.queryParams, { key: '', value: '', enabled: true }];
+    const newUrl = syncUrlWithQueryParams(activeTab.url, updated);
     updateActiveTab({
-      queryParams: [...activeTab.queryParams, { key: '', value: '', enabled: true }],
+      queryParams: updated,
+      url: newUrl,
     });
   };
 
   const handleUpdateParam = (index: number, updates: { key?: string; value?: string; enabled?: boolean }) => {
     const updated = [...activeTab.queryParams];
     updated[index] = { ...updated[index], ...updates };
-    updateActiveTab({ queryParams: updated });
+    const newUrl = syncUrlWithQueryParams(activeTab.url, updated);
+    updateActiveTab({
+      queryParams: updated,
+      url: newUrl,
+    });
   };
 
   const handleDeleteParam = (index: number) => {
-    const p = activeTab.queryParams[index];
-    const name = p?.key ? `parameter "${p.key}"` : 'this parameter';
-    if (!window.confirm(`Are you sure you want to delete ${name}?`)) return;
     const updated = activeTab.queryParams.filter((_, i) => i !== index);
-    updateActiveTab({ queryParams: updated });
+    const newUrl = syncUrlWithQueryParams(activeTab.url, updated);
+    updateActiveTab({
+      queryParams: updated,
+      url: newUrl,
+    });
   };
 
   // 2. HEADERS
@@ -161,9 +176,6 @@ export default function RequestConfigTabs({ activeTab }: RequestConfigTabsProps)
   };
 
   const handleDeleteHeader = (index: number) => {
-    const h = activeTab.headers[index];
-    const name = h?.key ? `header "${h.key}"` : 'this header';
-    if (!window.confirm(`Are you sure you want to delete ${name}?`)) return;
     const updated = activeTab.headers.filter((_, i) => i !== index);
     updateActiveTab({ headers: updated });
   };
@@ -182,9 +194,6 @@ export default function RequestConfigTabs({ activeTab }: RequestConfigTabsProps)
   };
 
   const handleDeleteFormData = (index: number) => {
-    const f = (activeTab.formData || [])[index];
-    const name = f?.key ? `field "${f.key}"` : 'this field';
-    if (!window.confirm(`Are you sure you want to delete ${name}?`)) return;
     const updated = (activeTab.formData || []).filter((_, i) => i !== index);
     updateActiveTab({ formData: updated });
   };
@@ -656,6 +665,13 @@ export default function RequestConfigTabs({ activeTab }: RequestConfigTabsProps)
                       <FileCode className="w-3 h-3 text-amber-400" />
                       <span>Sample</span>
                     </button>
+
+                    {jsonError && (
+                      <span className="text-[11px] text-rose-400 font-mono flex items-center space-x-1 px-1.5 py-0.5 rounded bg-rose-500/10 border border-rose-500/20">
+                        <AlertCircle className="w-3 h-3" />
+                        <span>{jsonError}</span>
+                      </span>
+                    )}
                   </div>
 
                   {/* Right side tools */}
@@ -724,11 +740,7 @@ export default function RequestConfigTabs({ activeTab }: RequestConfigTabsProps)
                     {/* Clear Body */}
                     <button
                       type="button"
-                      onClick={() => {
-                        if (activeTab.rawBody && window.confirm('Clear request body payload?')) {
-                          updateActiveTab({ rawBody: '' });
-                        }
-                      }}
+                      onClick={() => updateActiveTab({ rawBody: '' })}
                       className="p-1 hover:text-rose-400 text-gray-400 transition-colors cursor-pointer"
                       title="Clear Body"
                     >

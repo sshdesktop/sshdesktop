@@ -1,11 +1,12 @@
 import React, { useState } from 'react';
 import { 
   Play, Square, Shield, Globe, Save, Code2, 
-  ChevronDown, Server, Sparkles, Check, AlertCircle, RefreshCw 
+  ChevronDown, Server, Sparkles, Check, AlertCircle, RefreshCw, Terminal, ArrowDownToLine 
 } from 'lucide-react';
 import { HttpMethod, ApiTabState } from '../types';
 import { useApiStore } from '../apiStore';
 import { useConnectionStore } from '../../../lib/store';
+import { buildCurlSnippet, parseQueryParamsFromUrl } from '../api-utils';
 
 const METHOD_COLORS: Record<HttpMethod, { text: string; bg: string; border: string }> = {
   GET: { text: 'text-emerald-400', bg: 'bg-emerald-500/10', border: 'border-emerald-500/30' },
@@ -25,6 +26,7 @@ interface RequestUrlBarProps {
   onCancel: () => void;
   onOpenSaveModal: () => void;
   onOpenCodeModal: () => void;
+  onOpenCurlModal?: () => void;
 }
 
 export default function RequestUrlBar({
@@ -33,12 +35,14 @@ export default function RequestUrlBar({
   onCancel,
   onOpenSaveModal,
   onOpenCodeModal,
+  onOpenCurlModal,
 }: RequestUrlBarProps) {
   const { updateActiveTab, resolveVariables } = useApiStore();
   const { activeConnectionId, connections } = useConnectionStore();
   const activeServer = connections.find(c => c.id === activeConnectionId);
 
   const [showMethodDropdown, setShowMethodDropdown] = useState(false);
+  const [copiedCurl, setCopiedCurl] = useState(false);
 
   const resolvedUrlPreview = resolveVariables(activeTab.url);
   const hasVariables = resolvedUrlPreview !== activeTab.url;
@@ -52,6 +56,22 @@ export default function RequestUrlBar({
         onSend();
       }
     }
+  };
+
+  const handleUrlChange = (newUrl: string) => {
+    if (newUrl.includes('?')) {
+      const { params } = parseQueryParamsFromUrl(newUrl);
+      updateActiveTab({ url: newUrl, queryParams: params });
+    } else {
+      updateActiveTab({ url: newUrl });
+    }
+  };
+
+  const handleCopyCurl = () => {
+    const snippet = buildCurlSnippet(activeTab);
+    navigator.clipboard.writeText(snippet);
+    setCopiedCurl(true);
+    setTimeout(() => setCopiedCurl(false), 2000);
   };
 
   return (
@@ -103,7 +123,7 @@ export default function RequestUrlBar({
           <input
             type="text"
             value={activeTab.url}
-            onChange={(e) => updateActiveTab({ url: e.target.value })}
+            onChange={(e) => handleUrlChange(e.target.value)}
             onKeyDown={handleKeyDown}
             placeholder="http://localhost:8080/api/users or https://api.example.com"
             className="flex-1 bg-transparent px-3.5 py-2 text-xs font-mono text-gray-100 placeholder-gray-500 focus:outline-none"
@@ -150,6 +170,28 @@ export default function RequestUrlBar({
           >
             <Play className="w-3.5 h-3.5 fill-current" />
             <span>Send</span>
+          </button>
+        )}
+
+        {/* Copy cURL Button */}
+        <button
+          type="button"
+          onClick={handleCopyCurl}
+          className="p-2 bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white border border-white/10 rounded-xl transition-colors cursor-pointer"
+          title="Copy terminal-ready cURL command"
+        >
+          {copiedCurl ? <Check className="w-4 h-4 text-emerald-400" /> : <Terminal className="w-4 h-4" />}
+        </button>
+
+        {/* Import cURL Button */}
+        {onOpenCurlModal && (
+          <button
+            type="button"
+            onClick={onOpenCurlModal}
+            className="p-2 bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white border border-white/10 rounded-xl transition-colors cursor-pointer"
+            title="Import request from cURL command"
+          >
+            <ArrowDownToLine className="w-4 h-4" />
           </button>
         )}
 

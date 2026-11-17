@@ -524,13 +524,13 @@ export default function ResponseViewer({ response, isLoading, error }: ResponseV
           <div className="h-full w-full flex flex-col p-4 bg-[#0d0e17]">
             <div className="mb-2 text-xs text-gray-400 flex items-center space-x-2">
               <Eye className="w-3.5 h-3.5 text-blue-400" />
-              <span>HTML Sandbox Render</span>
+              <span>HTML Sandbox Render (Scripts Disabled for Security)</span>
             </div>
             <iframe
               srcDoc={response.body}
               title="HTML Response Preview"
               className="w-full flex-1 bg-white rounded-xl border border-white/15 shadow-2xl"
-              sandbox="allow-scripts"
+              sandbox=""
             />
           </div>
         )}

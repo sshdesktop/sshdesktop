@@ -14,6 +14,15 @@ const certbotOutFile = path.join(tempOutDir, 'certbot-service.mjs');
 const serviceUtilsOutFile = path.join(tempOutDir, 'service-utils.mjs');
 const monitorUtilsOutFile = path.join(tempOutDir, 'monitor-utils.mjs');
 const processUtilsOutFile = path.join(tempOutDir, 'process-utils.mjs');
+const apiUtilsOutFile = path.join(tempOutDir, 'api-utils.mjs');
+
+await build({
+  entryPoints: [path.resolve('src/apps/api/api-utils.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'browser',
+  outfile: apiUtilsOutFile,
+});
 
 await build({
   entryPoints: [path.resolve('src/apps/processes/process-utils.ts')],
@@ -135,6 +144,7 @@ const certbotSvc = await import(pathToFileURL(certbotOutFile).href);
 const serviceUtils = await import(pathToFileURL(serviceUtilsOutFile).href);
 const monitorUtils = await import(pathToFileURL(monitorUtilsOutFile).href);
 const processUtils = await import(pathToFileURL(processUtilsOutFile).href);
+const apiUtils = await import(pathToFileURL(apiUtilsOutFile).href);
 
 test('getStoredSession scrubs legacy bearer tokens and expired sessions from storage', () => {
   mockLocalStorage.clear();
@@ -674,4 +684,179 @@ test('process-utils validates signals, builds safe commands, parses inspector ou
   assert.match(csv, /# SSH Desktop Process Manager Export/);
   assert.match(csv, /PID,PPID,Name,User,CPU_Percent/);
   assert.match(csv, /51,50,"?nginx"?,"?www-data"?,2\.5/);
+});
+
+test('api-utils parses cURL commands, synchronizes query parameters, generates snippets, and imports Postman/SSH bundles', () => {
+  // 1. parseCurlCommand basic GET with params
+  const simpleGet = apiUtils.parseCurlCommand("curl 'https://api.example.com/v1/users?role=admin&active=true'");
+  assert.equal(simpleGet.method, 'GET');
+  assert.equal(simpleGet.url, 'https://api.example.com/v1/users');
+  assert.equal(simpleGet.queryParams.length, 2);
+  assert.equal(simpleGet.queryParams[0].key, 'role');
+  assert.equal(simpleGet.queryParams[0].value, 'admin');
+  assert.equal(simpleGet.queryParams[1].key, 'active');
+  assert.equal(simpleGet.queryParams[1].value, 'true');
+
+  // 2. parseCurlCommand multi-line POST with headers, auth, and JSON body
+  const multiLinePost = `curl -X POST 'https://api.example.com/v1/login' \\
+    -H 'Accept: application/json' \\
+    -H 'Content-Type: application/json' \\
+    -d '{"username":"devops","pass":"secret"}'`;
+  const parsedPost = apiUtils.parseCurlCommand(multiLinePost);
+  assert.equal(parsedPost.method, 'POST');
+  assert.equal(parsedPost.url, 'https://api.example.com/v1/login');
+  assert.equal(parsedPost.headers.length, 2);
+  assert.equal(parsedPost.headers[0].key, 'Accept');
+  assert.equal(parsedPost.headers[0].value, 'application/json');
+  assert.equal(parsedPost.bodyType, 'json');
+  assert.match(parsedPost.rawBody, /"username":"devops"/);
+
+  // 3. parseCurlCommand with -u Basic Auth
+  const basicAuthCurl = `curl -u admin:supersecret 'https://internal.service.local/status'`;
+  const parsedBasic = apiUtils.parseCurlCommand(basicAuthCurl);
+  assert.equal(parsedBasic.headers.some(h => h.key === 'Authorization' && h.value.startsWith('Basic ')), true);
+
+  // 4. parseCurlCommand error handling
+  assert.throws(() => apiUtils.parseCurlCommand(''), /Empty cURL command/);
+  assert.throws(() => apiUtils.parseCurlCommand('wget https://example.com'), /Command must start with 'curl'/);
+
+  // 5. parseQueryParamsFromUrl & syncUrlWithQueryParams
+  const parsedParams = apiUtils.parseQueryParamsFromUrl('https://api.test/search?q=docker%20desktop&page=1&limit=25');
+  assert.equal(parsedParams.baseUrl, 'https://api.test/search');
+  assert.equal(parsedParams.params.length, 3);
+  assert.equal(parsedParams.params[0].key, 'q');
+  assert.equal(parsedParams.params[0].value, 'docker desktop');
+  assert.equal(parsedParams.params[1].key, 'page');
+  assert.equal(parsedParams.params[1].value, '1');
+
+  const syncedUrl = apiUtils.syncUrlWithQueryParams('https://api.test/search', [
+    { key: 'filter', value: 'production', enabled: true },
+    { key: 'disabled_item', value: 'skip', enabled: false },
+    { key: 'sort', value: 'desc', enabled: true },
+  ]);
+  assert.equal(syncedUrl, 'https://api.test/search?filter=production&sort=desc');
+
+  // 6. buildCurlSnippet
+  const dummyTab = {
+    method: 'POST',
+    url: 'https://api.example.com/v1/deploy',
+    headers: [{ key: 'X-Custom-Header', value: 'test-value', enabled: true }],
+    queryParams: [],
+    formData: [],
+    auth: { type: 'bearer', bearerToken: 'my-jwt-token' },
+    bodyType: 'json',
+    rawBody: '{"env":"prod"}',
+    timeoutSeconds: 30,
+    followRedirects: true,
+    verifySsl: false,
+    useSshTunnel: false,
+    isLoading: false,
+    error: null,
+    response: null,
+    isDirty: false,
+    activeSubTab: 'params',
+    id: 'tab-1',
+    name: 'Deploy',
+  };
+  const curlSnippet = apiUtils.buildCurlSnippet(dummyTab);
+  assert.match(curlSnippet, /curl -X POST/);
+  assert.match(curlSnippet, /https:\/\/api\.example\.com\/v1\/deploy/);
+  assert.match(curlSnippet, /-H 'Authorization: Bearer my-jwt-token'/);
+  assert.match(curlSnippet, /-H 'X-Custom-Header: test-value'/);
+  assert.match(curlSnippet, /--data '\{"env":"prod"\}'/);
+
+  // 7. importCollectionsFromJson - SSH Desktop bundle format
+  const sshDesktopBundle = JSON.stringify({
+    collections: [
+      {
+        id: 'col-1',
+        name: 'Internal APIs',
+        description: 'VPC endpoints',
+        requests: [
+          {
+            id: 'req-1',
+            collectionId: 'col-1',
+            name: 'Health Check',
+            method: 'GET',
+            url: 'http://localhost:8080/health',
+            headers: [],
+            queryParams: [],
+            auth: { type: 'none' },
+            bodyType: 'none',
+            rawBody: '',
+            formData: [],
+            updatedAt: new Date().toISOString(),
+          },
+        ],
+      },
+    ],
+    environments: [
+      {
+        id: 'env-1',
+        name: 'Staging',
+        variables: [{ key: 'baseUrl', value: 'https://staging.api.com', enabled: true }],
+      },
+    ],
+  });
+  const importedSsh = apiUtils.importCollectionsFromJson(sshDesktopBundle);
+  assert.equal(importedSsh.collections.length, 1);
+  assert.equal(importedSsh.collections[0].name, 'Internal APIs');
+  assert.equal(importedSsh.collections[0].requests[0].name, 'Health Check');
+  assert.equal(importedSsh.environments.length, 1);
+  assert.equal(importedSsh.environments[0].name, 'Staging');
+
+  // 8. importCollectionsFromJson - Postman Collection v2.1 format
+  const postmanCollection = JSON.stringify({
+    info: {
+      name: 'Postman Sample Collection',
+      description: 'Imported from Postman v2.1',
+      schema: 'https://schema.getpostman.com/json/collection/v2.1.0/collection.json',
+    },
+    item: [
+      {
+        name: 'Get User List',
+        request: {
+          method: 'GET',
+          url: {
+            raw: 'https://jsonplaceholder.typicode.com/users?limit=5',
+          },
+          header: [
+            { key: 'Accept', value: 'application/json' },
+          ],
+        },
+      },
+      {
+        name: 'Auth Endpoints',
+        item: [
+          {
+            name: 'Create Session',
+            request: {
+              method: 'POST',
+              url: 'https://jsonplaceholder.typicode.com/auth/login',
+              header: [{ key: 'Content-Type', value: 'application/json' }],
+              body: {
+                mode: 'raw',
+                raw: '{"email":"test@example.com"}',
+              },
+            },
+          },
+        ],
+      },
+    ],
+  });
+  const importedPostman = apiUtils.importCollectionsFromJson(postmanCollection);
+  assert.equal(importedPostman.collections.length, 1);
+  assert.equal(importedPostman.collections[0].name, 'Postman Sample Collection');
+  // Should flatten recursive folder items into saved requests
+  assert.equal(importedPostman.collections[0].requests.length, 2);
+  assert.equal(importedPostman.collections[0].requests[0].name, 'Get User List');
+  assert.equal(importedPostman.collections[0].requests[0].queryParams.length, 1);
+  assert.equal(importedPostman.collections[0].requests[0].queryParams[0].key, 'limit');
+  assert.equal(importedPostman.collections[0].requests[1].name, 'Create Session');
+  assert.equal(importedPostman.collections[0].requests[1].method, 'POST');
+  assert.equal(importedPostman.collections[0].requests[1].bodyType, 'json');
+
+  // 9. importCollectionsFromJson invalid input
+  assert.throws(() => apiUtils.importCollectionsFromJson('{ invalid json }'), /Invalid JSON format/);
+  assert.throws(() => apiUtils.importCollectionsFromJson('{"some":"unknown format"}'), /Unrecognized API collection file format/);
 });

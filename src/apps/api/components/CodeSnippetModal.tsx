@@ -28,23 +28,51 @@ export default function CodeSnippetModal({ isOpen, onClose, request }: CodeSnipp
   const generateSnippet = (language: SnippetLang): string => {
     const url = request.url;
     const method = request.method;
-    const activeHeaders = request.headers.filter(h => h.enabled && h.key.trim());
+
+    // Collect all headers including active Auth
+    const effectiveHeaders: { key: string; value: string }[] = request.headers
+      .filter(h => h.enabled && h.key.trim())
+      .map(h => ({ key: h.key.trim(), value: h.value }));
+
+    if (request.auth.type === 'bearer' && request.auth.bearerToken?.trim()) {
+      effectiveHeaders.push({
+        key: 'Authorization',
+        value: `Bearer ${request.auth.bearerToken.trim()}`,
+      });
+    } else if (request.auth.type === 'basic' && request.auth.basicUser) {
+      const creds = btoa(`${request.auth.basicUser}:${request.auth.basicPass || ''}`);
+      effectiveHeaders.push({
+        key: 'Authorization',
+        value: `Basic ${creds}`,
+      });
+    } else if (request.auth.type === 'apikey' && request.auth.apiKeyName && request.auth.apiKeyValue) {
+      if (request.auth.apiKeyLocation === 'header' || !request.auth.apiKeyLocation) {
+        effectiveHeaders.push({
+          key: request.auth.apiKeyName,
+          value: request.auth.apiKeyValue,
+        });
+      }
+    }
+
+    const hasJsonBody = request.bodyType === 'json' && request.rawBody.trim().length > 0;
+    if (hasJsonBody && !effectiveHeaders.some(h => h.key.toLowerCase() === 'content-type')) {
+      effectiveHeaders.push({ key: 'Content-Type', value: 'application/json' });
+    }
 
     switch (language) {
       case 'curl': {
         let cmd = `curl --request ${method} \\\n  --url '${url}'`;
-        for (const h of activeHeaders) {
-          cmd += ` \\\n  --header '${h.key}: ${h.value}'`;
+        for (const h of effectiveHeaders) {
+          cmd += ` \\\n  --header '${h.key}: ${h.value.replace(/'/g, "'\\''")}'`;
         }
-        if (request.bodyType === 'json' && request.rawBody.trim()) {
-          cmd += ` \\\n  --header 'Content-Type: application/json'`;
+        if (hasJsonBody) {
           cmd += ` \\\n  --data '${request.rawBody.replace(/'/g, "'\\''")}'`;
         }
         return cmd;
       }
       case 'js_fetch': {
         const headersObj: Record<string, string> = {};
-        for (const h of activeHeaders) {
+        for (const h of effectiveHeaders) {
           headersObj[h.key] = h.value;
         }
         let code = `const url = '${url}';\n`;
@@ -53,8 +81,13 @@ export default function CodeSnippetModal({ isOpen, onClose, request }: CodeSnipp
         if (Object.keys(headersObj).length > 0) {
           code += `  headers: ${JSON.stringify(headersObj, null, 2).replace(/\n/g, '\n  ')},\n`;
         }
-        if (request.bodyType === 'json' && request.rawBody.trim()) {
-          code += `  body: JSON.stringify(${request.rawBody.replace(/\n/g, '\n  ')})\n`;
+        if (hasJsonBody) {
+          try {
+            const parsed = JSON.parse(request.rawBody);
+            code += `  body: JSON.stringify(${JSON.stringify(parsed, null, 2).replace(/\n/g, '\n  ')})\n`;
+          } catch {
+            code += `  body: ${JSON.stringify(request.rawBody)}\n`;
+          }
         }
         code += `};\n\n`;
         code += `try {\n`;
@@ -67,34 +100,50 @@ export default function CodeSnippetModal({ isOpen, onClose, request }: CodeSnipp
         return code;
       }
       case 'python_requests': {
-        let code = `import requests\n\n`;
-        code += `url = "${url}"\n`;
-        if (activeHeaders.length > 0) {
-          code += `headers = {\n`;
-          for (const h of activeHeaders) {
-            code += `    "${h.key}": "${h.value}",\n`;
-          }
-          code += `}\n`;
-        } else {
-          code += `headers = {}\n`;
+        let code = `import requests\n`;
+        if (hasJsonBody) {
+          code += `import json\n`;
         }
-        if (request.bodyType === 'json' && request.rawBody.trim()) {
-          code += `payload = ${request.rawBody}\n`;
-          code += `response = requests.${method.toLowerCase()}(url, json=payload, headers=headers)\n`;
-        } else {
-          code += `response = requests.${method.toLowerCase()}(url, headers=headers)\n`;
+        code += `\nurl = "${url}"\n`;
+        code += `headers = {\n`;
+        for (const h of effectiveHeaders) {
+          code += `    "${h.key}": "${h.value.replace(/"/g, '\\"')}",\n`;
         }
-        code += `print(response.status_code)\n`;
-        code += `print(response.json())`;
+        code += `}\n\n`;
+
+        if (hasJsonBody) {
+          code += `payload_raw = r'''${request.rawBody.replace(/'''/g, "\\'\\'\\'")}'''\n`;
+          code += `try:\n`;
+          code += `    payload = json.loads(payload_raw)\n`;
+          code += `    response = requests.${method.toLowerCase()}(url, json=payload, headers=headers)\n`;
+          code += `except Exception:\n`;
+          code += `    response = requests.${method.toLowerCase()}(url, data=payload_raw, headers=headers)\n\n`;
+        } else {
+          code += `response = requests.${method.toLowerCase()}(url, headers=headers)\n\n`;
+        }
+        code += `print("Status Code:", response.status_code)\n`;
+        code += `try:\n`;
+        code += `    print(response.json())\n`;
+        code += `except Exception:\n`;
+        code += `    print(response.text)`;
         return code;
       }
       case 'go': {
-        let code = `package main\n\nimport (\n\t"fmt"\n\t"io"\n\t"net/http"\n)\n\nfunc main() {\n`;
+        let code = `package main\n\nimport (\n`;
+        if (hasJsonBody) {
+          code += `\t"bytes"\n`;
+        }
+        code += `\t"fmt"\n\t"io"\n\t"net/http"\n)\n\nfunc main() {\n`;
         code += `\turl := "${url}"\n`;
-        code += `\treq, err := http.NewRequest("${method}", url, nil)\n`;
+        if (hasJsonBody) {
+          code += `\tpayload := []byte(\`${request.rawBody.replace(/`/g, '` + "`" + `')}\`)\n`;
+          code += `\treq, err := http.NewRequest("${method}", url, bytes.NewBuffer(payload))\n`;
+        } else {
+          code += `\treq, err := http.NewRequest("${method}", url, nil)\n`;
+        }
         code += `\tif err != nil {\n\t\tpanic(err)\n\t}\n\n`;
-        for (const h of activeHeaders) {
-          code += `\treq.Header.Add("${h.key}", "${h.value}")\n`;
+        for (const h of effectiveHeaders) {
+          code += `\treq.Header.Add("${h.key}", "${h.value.replace(/"/g, '\\"')}")\n`;
         }
         code += `\n\tres, err := http.DefaultClient.Do(req)\n`;
         code += `\tif err != nil {\n\t\tpanic(err)\n\t}\n`;
@@ -104,15 +153,14 @@ export default function CodeSnippetModal({ isOpen, onClose, request }: CodeSnipp
         return code;
       }
       case 'rust': {
-        let code = `use reqwest::header;\n\n#[tokio::main]\nasync fn main() -> Result<(), Box<dyn std::error::Error>> {\n`;
+        let code = `#[tokio::main]\nasync fn main() -> Result<(), Box<dyn std::error::Error>> {\n`;
         code += `    let client = reqwest::Client::new();\n`;
         code += `    let res = client.${method.toLowerCase()}("${url}")\n`;
-        for (const h of activeHeaders) {
-          code += `        .header("${h.key}", "${h.value}")\n`;
+        for (const h of effectiveHeaders) {
+          code += `        .header("${h.key}", "${h.value.replace(/"/g, '\\"')}")\n`;
         }
-        if (request.bodyType === 'json' && request.rawBody.trim()) {
-          code += `        .header("Content-Type", "application/json")\n`;
-          code += `        .body(r#"${request.rawBody}"#)\n`;
+        if (hasJsonBody) {
+          code += `        .body(r#"${request.rawBody.replace(/#/g, '')}"#)\n`;
         }
         code += `        .send()\n        .await?;\n\n`;
         code += `    println!("Status: {}", res.status());\n`;
