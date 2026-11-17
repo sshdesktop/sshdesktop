@@ -23,6 +23,15 @@ const networkUtilsOutFile = path.join(tempOutDir, 'network-utils.mjs');
 const diskUtilsOutFile = path.join(tempOutDir, 'disk-utils.mjs');
 const logsUtilsOutFile = path.join(tempOutDir, 'logs-utils.mjs');
 const envUtilsOutFile = path.join(tempOutDir, 'env-utils.mjs');
+const securityAuditUtilsOutFile = path.join(tempOutDir, 'security-audit-utils.mjs');
+
+await build({
+  entryPoints: [path.resolve('src/apps/security/security-audit-utils.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'browser',
+  outfile: securityAuditUtilsOutFile,
+});
 
 await build({
   entryPoints: [path.resolve('src/apps/env/env-utils.ts')],
@@ -241,6 +250,7 @@ const networkUtils = await import(pathToFileURL(networkUtilsOutFile).href);
 const diskUtils = await import(pathToFileURL(diskUtilsOutFile).href);
 const logsUtils = await import(pathToFileURL(logsUtilsOutFile).href);
 const envUtils = await import(pathToFileURL(envUtilsOutFile).href);
+const secAuditUtils = await import(pathToFileURL(securityAuditUtilsOutFile).href);
 
 test('getStoredSession scrubs legacy bearer tokens and expired sessions from storage', () => {
   mockLocalStorage.clear();
@@ -1905,4 +1915,168 @@ test('Environment Studio utility suite: POSIX identifier validation, path anomal
   assert.equal(parsedJson.schema, 'sshdesktop-env-backup-v2');
   assert.equal(parsedJson.total, 3);
   assert.equal(parsedJson.variables[1].value, '[REDACTED_SECRET]');
+});
+
+test('Security Auditor utility suite: SSH public key validation, IP validation, socket risk triage, CIS benchmark scoring, and inventory export', () => {
+  // 1. validateSshPublicKey - Prevents command injection and format corruption
+  const validEd25519 = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG5NnO6a8B1h9z3p7Z8W2L3vT5eK8m9xQ4jR2y1aB9c user@workstation';
+  const validRsa = 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC4z5p6x7y8w9v0a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0 deploy-key';
+  const validEcdsa = 'ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBE5a6b7c8d9e0f1g2h3i4 admin@infra';
+
+  assert.equal(secAuditUtils.validateSshPublicKey(validEd25519).valid, true);
+  assert.equal(secAuditUtils.validateSshPublicKey(validRsa).valid, true);
+  assert.equal(secAuditUtils.validateSshPublicKey(validEcdsa).valid, true);
+
+  // Injections and malformed keys rejected
+  assert.equal(secAuditUtils.validateSshPublicKey('').valid, false);
+  assert.equal(secAuditUtils.validateSshPublicKey('   ').valid, false);
+  assert.match(secAuditUtils.validateSshPublicKey(`${validEd25519}\nrm -rf /`).error, /single line/);
+  assert.match(secAuditUtils.validateSshPublicKey(`${validEd25519}; touch /tmp/pwn`).error, /illegal shell characters/);
+  assert.match(secAuditUtils.validateSshPublicKey(`${validEd25519} \`whoami\``).error, /illegal shell characters/);
+  assert.match(secAuditUtils.validateSshPublicKey('ssh-invalidadmin AAAAC3NzaC1lZDI1NTE5AAAAI').error, /Unsupported SSH key algorithm/);
+  assert.match(secAuditUtils.validateSshPublicKey('ssh-ed25519 tooshort').error, /Invalid cryptographic base64/);
+
+  // 2. validateIpAddress - Prevents firewall command breakout
+  assert.equal(secAuditUtils.validateIpAddress('192.168.1.1').valid, true);
+  assert.equal(secAuditUtils.validateIpAddress('10.0.0.254').valid, true);
+  assert.equal(secAuditUtils.validateIpAddress('203.0.113.195').valid, true);
+  assert.equal(secAuditUtils.validateIpAddress('::1').valid, true);
+  assert.equal(secAuditUtils.validateIpAddress('2001:0db8:85a3:0000:0000:8a2e:0370:7334').valid, true);
+
+  // Injections and malformed IPs rejected
+  assert.equal(secAuditUtils.validateIpAddress('').valid, false);
+  assert.match(secAuditUtils.validateIpAddress('192.168.1.1; rm -rf /').error, /illegal characters/);
+  assert.match(secAuditUtils.validateIpAddress('10.0.0.1 && cat /etc/shadow').error, /illegal characters/);
+  assert.match(secAuditUtils.validateIpAddress('127.0.0.1|whoami').error, /illegal characters/);
+  assert.match(secAuditUtils.validateIpAddress('999.999.999.999').error, /Invalid IP address format/);
+  assert.match(secAuditUtils.validateIpAddress('hostname.example.com').error, /Invalid IP address format/);
+
+  // 3. classifyPortRisk - Attack surface threat categorization
+  // Localhost only -> safe
+  const localDb = secAuditUtils.classifyPortRisk(3306, false, 'mysqld');
+  assert.equal(localDb.riskLevel, 'safe');
+  assert.match(localDb.serviceName, /MySQL/);
+
+  // Database on 0.0.0.0 -> CRITICAL
+  const exposedRedis = secAuditUtils.classifyPortRisk(6379, true, 'redis-server');
+  assert.equal(exposedRedis.riskLevel, 'critical');
+  assert.match(exposedRedis.note, /CRITICAL/);
+
+  const exposedDocker = secAuditUtils.classifyPortRisk(2375, true, 'dockerd');
+  assert.equal(exposedDocker.riskLevel, 'critical');
+
+  const exposedMongo = secAuditUtils.classifyPortRisk(27017, true, 'mongod');
+  assert.equal(exposedMongo.riskLevel, 'critical');
+
+  // Plaintext protocol on 0.0.0.0 -> warning
+  const exposedFtp = secAuditUtils.classifyPortRisk(21, true, 'vsftpd');
+  assert.equal(exposedFtp.riskLevel, 'warning');
+
+  const exposedTelnet = secAuditUtils.classifyPortRisk(23, true, 'telnetd');
+  assert.equal(exposedTelnet.riskLevel, 'warning');
+
+  // Standard SSH on 0.0.0.0 -> normal
+  const exposedSsh = secAuditUtils.classifyPortRisk(22, true, 'sshd');
+  assert.equal(exposedSsh.riskLevel, 'normal');
+
+  // 4. parseListeningSockets - Handles both root and non-root outputs cleanly
+  const ssSample = [
+    'State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process',
+    'LISTEN 0      128    0.0.0.0:22         0.0.0.0:*    users:(("sshd",pid=850,fd=3))',
+    'LISTEN 0      100    0.0.0.0:6379       0.0.0.0:*    users:(("redis-server",pid=1200,fd=6))',
+    'LISTEN 0      4096   127.0.0.1:3306     0.0.0.0:*    users:(("mysqld",pid=1340,fd=22))',
+    'LISTEN 0      511    [::]:80            [::]:*       users:(("nginx",pid=1450,fd=7))',
+    'LISTEN 0      128    *:27017            *:*          users:(("mongod",pid=1500,fd=10))',
+    'LISTEN 0      128    127.0.0.1:8080     0.0.0.0:*' // Non-root output (no users column)
+  ].join('\n');
+
+  const parsedSockets = secAuditUtils.parseListeningSockets(ssSample);
+  assert.equal(parsedSockets.length, 6);
+
+  // Critical risk sockets must be sorted to the top
+  assert.equal(parsedSockets[0].riskLevel, 'critical');
+  assert.equal(parsedSockets[1].riskLevel, 'critical');
+  const criticalPorts = parsedSockets.filter(p => p.riskLevel === 'critical').map(p => p.port);
+  assert.ok(criticalPorts.includes(6379));
+  assert.ok(criticalPorts.includes(27017));
+
+  // Non-root socket parsed without crashing
+  const port8080 = parsedSockets.find(p => p.port === 8080);
+  assert.ok(port8080);
+  assert.equal(port8080.process, 'unknown (requires root/sudo)');
+  assert.equal(port8080.isExposed, false);
+  assert.equal(port8080.riskLevel, 'safe');
+
+  // 5. parseAuthorizedKeys - Key extraction and legacy insecure detection
+  const authKeysSample = [
+    '# DevOps deploy key',
+    'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG5NnO6a8B1h9z3p7Z8W2L3vT5eK8m9xQ4jR2y1aB9c workstation-primary',
+    'ssh-dss AAAAB3NzaC1kc3MAAACBAP legacy-dsa-key-insecure',
+    'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC4z5p6x7y8w9v0a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0 server-backup'
+  ].join('\n');
+
+  const parsedKeys = secAuditUtils.parseAuthorizedKeys(authKeysSample);
+  assert.equal(parsedKeys.length, 3);
+  assert.equal(parsedKeys[0].type, 'ssh-ed25519');
+  assert.equal(parsedKeys[0].comment, 'workstation-primary');
+  assert.equal(parsedKeys[0].isLegacyInsecure, false);
+  assert.match(parsedKeys[0].fingerprint, /^SHA256:/);
+
+  // ssh-dss marked as legacy insecure
+  assert.equal(parsedKeys[1].type, 'ssh-dss');
+  assert.equal(parsedKeys[1].isLegacyInsecure, true);
+
+  // 6. computeSecurityScore - CIS weighted scoring & critical failure capping
+  const checksPerfect = [
+    { id: '1', category: 'ssh', title: 'SSH Root', status: 'passed', severity: 'high', description: '' },
+    { id: '2', category: 'firewall', title: 'Firewall', status: 'passed', severity: 'critical', description: '' }
+  ];
+  const scorePerfect = secAuditUtils.computeSecurityScore(checksPerfect);
+  assert.equal(scorePerfect.score, 100);
+  assert.equal(scorePerfect.grade, 'A+');
+  assert.equal(scorePerfect.criticalFailures, 0);
+
+  const checksWithCriticalFail = [
+    { id: '1', category: 'ssh', title: 'Empty Pwd', status: 'failed', severity: 'critical', description: '' },
+    { id: '2', category: 'kernel', title: 'SYN Cookies', status: 'passed', severity: 'medium', description: '' },
+    { id: '3', category: 'kernel', title: 'ASLR', status: 'passed', severity: 'high', description: '' },
+    { id: '4', category: 'ssh', title: 'MaxAuth', status: 'passed', severity: 'medium', description: '' }
+  ];
+  const scoreCritical = secAuditUtils.computeSecurityScore(checksWithCriticalFail);
+  assert.equal(scoreCritical.criticalFailures, 1);
+  // Grade capped at C due to critical failure
+  assert.equal(scoreCritical.grade, 'C');
+
+  // 7. buildBlockIpCommand - Multi-backend firewall command builder
+  const ufwCmd = secAuditUtils.buildBlockIpCommand('198.51.100.42', 'ufw');
+  assert.equal(ufwCmd, 'sudo ufw insert 1 deny from 198.51.100.42 to any comment "Brute-force attacker"');
+
+  const fwdCmd = secAuditUtils.buildBlockIpCommand('198.51.100.42', 'firewalld');
+  assert.match(fwdCmd, /firewall-cmd --permanent --add-rich-rule/);
+  assert.match(fwdCmd, /198.51.100.42/);
+
+  const iptCmd = secAuditUtils.buildBlockIpCommand('198.51.100.42', 'iptables');
+  assert.equal(iptCmd, 'sudo iptables -I INPUT -s 198.51.100.42 -j DROP');
+
+  assert.throws(() => secAuditUtils.buildBlockIpCommand('10.0.0.1; rm -rf /', 'ufw'), /illegal characters/);
+
+  // 8. exportSecurityInventoryToJson & exportSecurityChecksToCsv
+  const inventoryJson = secAuditUtils.exportSecurityInventoryToJson(
+    'prod-web-01',
+    checksWithCriticalFail,
+    parsedSockets,
+    parsedKeys,
+    [{ ip: '203.0.113.88', user: 'root', attempts: 15, time: 'Recent Attack' }]
+  );
+  const parsedInv = JSON.parse(inventoryJson);
+  assert.equal(parsedInv.host, 'prod-web-01');
+  assert.equal(parsedInv.attackSurface.totalListeningPorts, 6);
+  assert.equal(parsedInv.authorizedKeys.legacyInsecureCount, 2);
+  assert.equal(parsedInv.failedLoginLog.recentOffenderCount, 1);
+  assert.equal(parsedInv.posture.criticalFailures, 1);
+
+  const checksCsv = secAuditUtils.exportSecurityChecksToCsv(checksWithCriticalFail);
+  assert.match(checksCsv, /ID,CIS Benchmark,Category,Severity,Status,Title,Description,Recommendation/);
+  assert.match(checksCsv, /"Empty Pwd"/);
+  assert.match(checksCsv, /"CRITICAL"/);
 });
