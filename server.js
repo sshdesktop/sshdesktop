@@ -4578,6 +4578,10 @@ curl -4s --connect-timeout 2 https://api.ipify.org 2>/dev/null || curl -4s --con
         res = await runRemoteExec(entry.client, `yum search "${q}" 2>/dev/null | head -n 60`, 20000);
       } else if (pm === 'pacman') {
         res = await runRemoteExec(entry.client, `pacman -Ss "${q}" 2>/dev/null | head -n 60`, 20000);
+      } else if (pm === 'zypper') {
+        res = await runRemoteExec(entry.client, `zypper search "${q}" 2>/dev/null | head -n 60`, 20000);
+      } else if (pm === 'apk') {
+        res = await runRemoteExec(entry.client, `apk search -v "${q}" 2>/dev/null | head -n 60`, 20000);
       } else {
         res = await runRemoteExec(entry.client, `apt-cache search "${q}" 2>/dev/null | head -n 60`, 15000);
       }
@@ -4612,8 +4616,11 @@ curl -4s --connect-timeout 2 https://api.ipify.org 2>/dev/null || curl -4s --con
     case 'package_install': {
       if (!entry) return '';
       const pm = await detectPkgManager(entry.client);
-      const pkg = args?.name;
-      if (!pkg || typeof pkg !== 'string') throw new Error('Invalid package name');
+      const rawPkg = String(args?.name || '').trim();
+      if (!rawPkg || rawPkg.startsWith('-') || !/^[a-zA-Z0-9.+_:@=-]{1,128}$/.test(rawPkg)) {
+        throw new Error('Invalid package name: must be 1-128 valid characters and cannot start with a hyphen.');
+      }
+      const pkg = rawPkg;
 
       const { installCmd, post } = buildInstallCommand(pm, pkg);
       let cmd = installCmd;
@@ -4633,8 +4640,11 @@ curl -4s --connect-timeout 2 https://api.ipify.org 2>/dev/null || curl -4s --con
     case 'package_remove': {
       if (!entry) return '';
       const pm = await detectPkgManager(entry.client);
-      const pkg = args?.name;
-      if (!pkg || typeof pkg !== 'string') throw new Error('Invalid package name');
+      const rawPkg = String(args?.name || '').trim();
+      if (!rawPkg || rawPkg.startsWith('-') || !/^[a-zA-Z0-9.+_:@=-]{1,128}$/.test(rawPkg)) {
+        throw new Error('Invalid package name: must be 1-128 valid characters and cannot start with a hyphen.');
+      }
+      const pkg = rawPkg;
       const safePkg = pkg.replace(/'/g, "'\\''");
       const lower = pkg.toLowerCase();
       const isMysql = lower === 'mysql-server' || lower === 'mysql' || lower === 'mariadb-server' || lower === 'mariadb' || lower === 'mariadb105-server';
@@ -4696,6 +4706,8 @@ curl -4s --connect-timeout 2 https://api.ipify.org 2>/dev/null || curl -4s --con
       if (pm === 'dnf') cmd = 'dnf check-update 2>&1';
       else if (pm === 'yum') cmd = 'yum check-update 2>&1';
       else if (pm === 'pacman') cmd = 'pacman -Sy 2>&1';
+      else if (pm === 'zypper') cmd = 'zypper refresh 2>&1';
+      else if (pm === 'apk') cmd = 'apk update 2>&1';
 
       const res = await runRemotePrivExec(entry, cmd, 180000);
       return res.stdout || res.stderr || 'Repository caches updated.';
@@ -4715,6 +4727,42 @@ curl -4s --connect-timeout 2 https://api.ipify.org 2>/dev/null || curl -4s --con
               version: parts[1],
               size: '—',
               arch: 'any',
+              description: 'Upgradable package',
+              status: 'upgradable'
+            });
+          }
+        }
+        return list;
+      }
+      if (pm === 'apk') {
+        const res = await runRemoteExec(entry.client, "apk version -v -l '<' 2>/dev/null | head -n 100");
+        const list = [];
+        for (const line of res.stdout.split('\n')) {
+          const parts = line.trim().split(/\s+/);
+          if (parts.length >= 3) {
+            list.push({
+              name: parts[0],
+              version: `${parts[1]} -> ${parts[2]}`,
+              size: '—',
+              arch: 'any',
+              description: 'Upgradable alpine package',
+              status: 'upgradable'
+            });
+          }
+        }
+        return list;
+      }
+      if (pm === 'zypper') {
+        const res = await runRemoteExec(entry.client, 'zypper list-updates 2>/dev/null | head -n 100');
+        const list = [];
+        for (const line of res.stdout.split('\n')) {
+          const parts = line.trim().split('|');
+          if (parts.length >= 5 && parts[2].trim() !== 'Name') {
+            list.push({
+              name: parts[2].trim(),
+              version: parts[4].trim(),
+              size: '—',
+              arch: parts[5]?.trim() || 'any',
               description: 'Upgradable package',
               status: 'upgradable'
             });

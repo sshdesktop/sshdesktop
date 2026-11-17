@@ -18,6 +18,15 @@ const apiUtilsOutFile = path.join(tempOutDir, 'api-utils.mjs');
 const browserGatewayOutFile = path.join(tempOutDir, 'browser-gateway.mjs');
 const cronUtilsOutFile = path.join(tempOutDir, 'cron-utils.mjs');
 const firewallUtilsOutFile = path.join(tempOutDir, 'firewall-utils.mjs');
+const packageUtilsOutFile = path.join(tempOutDir, 'package-utils.mjs');
+
+await build({
+  entryPoints: [path.resolve('src/apps/packages/package-utils.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'browser',
+  outfile: packageUtilsOutFile,
+});
 
 await build({
   entryPoints: [path.resolve('src/apps/firewall/firewall-utils.ts')],
@@ -191,6 +200,7 @@ const apiUtils = await import(pathToFileURL(apiUtilsOutFile).href);
 const browserGateway = await import(pathToFileURL(browserGatewayOutFile).href);
 const cronUtils = await import(pathToFileURL(cronUtilsOutFile).href);
 const firewallUtils = await import(pathToFileURL(firewallUtilsOutFile).href);
+const packageUtils = await import(pathToFileURL(packageUtilsOutFile).href);
 
 test('getStoredSession scrubs legacy bearer tokens and expired sessions from storage', () => {
   mockLocalStorage.clear();
@@ -1206,4 +1216,101 @@ test('firewall-utils validates ports/services, IPs/CIDR, SSH lockout risk, gener
   assert.match(shellScript, /#!\/usr\/bin\/env bash/);
   assert.match(shellScript, /set -euo pipefail/);
   assert.match(shellScript, /sudo ufw allow/);
+});
+
+test('package-utils validates package names, detects locks, resolves multi-distro apps, and exports inventories', () => {
+  // 1. validatePackageName
+  assert.equal(packageUtils.validatePackageName('nginx').valid, true);
+  assert.equal(packageUtils.validatePackageName('git').valid, true);
+  assert.equal(packageUtils.validatePackageName('python3').valid, true);
+  assert.equal(packageUtils.validatePackageName('libssl3').valid, true);
+  assert.equal(packageUtils.validatePackageName('docker.io').valid, true);
+  assert.equal(packageUtils.validatePackageName('mariadb-server').valid, true);
+  assert.equal(packageUtils.validatePackageName('build-essential').valid, true);
+  assert.equal(packageUtils.validatePackageName('g++').valid, true);
+  assert.equal(packageUtils.validatePackageName('linux-headers-6.8.0-40-generic').valid, true);
+  assert.equal(packageUtils.validatePackageName('pkg:amd64').valid, true);
+
+  // Invalid names: empty, leading hyphen (flag injection), length limit, and shell metacharacters
+  assert.equal(packageUtils.validatePackageName('').valid, false);
+  assert.equal(packageUtils.validatePackageName('   ').valid, false);
+  assert.equal(packageUtils.validatePackageName('-o').valid, false);
+  assert.equal(packageUtils.validatePackageName('--force-yes').valid, false);
+  assert.equal(packageUtils.validatePackageName('-y').valid, false);
+  assert.equal(packageUtils.validatePackageName('nginx; rm -rf /').valid, false);
+  assert.equal(packageUtils.validatePackageName('curl|bash').valid, false);
+  assert.equal(packageUtils.validatePackageName('`whoami`').valid, false);
+  assert.equal(packageUtils.validatePackageName('$(id)').valid, false);
+  assert.equal(packageUtils.validatePackageName('pkg && reboot').valid, false);
+  assert.equal(packageUtils.validatePackageName('pkg<file>').valid, false);
+  assert.equal(packageUtils.validatePackageName('a'.repeat(129)).valid, false);
+
+  // 2. buildCheckLockScript & parseLockStatus
+  const aptLockScript = packageUtils.buildCheckLockScript('apt');
+  assert.match(aptLockScript, /\/var\/lib\/dpkg\/lock-frontend/);
+  assert.match(aptLockScript, /fuser/);
+
+  const dnfLockScript = packageUtils.buildCheckLockScript('dnf');
+  assert.match(dnfLockScript, /\/var\/run\/dnf\.pid/);
+
+  const apkLockScript = packageUtils.buildCheckLockScript('apk');
+  assert.match(apkLockScript, /\/lib\/apk\/db\/lock/);
+
+  const lockSampleOutput = [
+    '=== CHECK_LOCK ===',
+    'LOCKED: /var/lib/dpkg/lock-frontend (PID: 1420, COMM: unattended-upg)',
+    '=== END_CHECK ==='
+  ].join('\n');
+  const lockStatus = packageUtils.parseLockStatus(lockSampleOutput);
+  assert.equal(lockStatus.isLocked, true);
+  assert.equal(lockStatus.lockDetails.length, 1);
+  assert.match(lockStatus.summary, /unattended-upg/);
+
+  const cleanSampleOutput = '=== CHECK_LOCK ===\n=== END_CHECK ===';
+  assert.equal(packageUtils.parseLockStatus(cleanSampleOutput).isLocked, false);
+
+  // 3. generateCleanCommand
+  assert.match(packageUtils.generateCleanCommand('apt'), /apt-get autoremove/);
+  assert.match(packageUtils.generateCleanCommand('apt'), /apt-get clean/);
+  assert.match(packageUtils.generateCleanCommand('dnf'), /dnf autoremove/);
+  assert.match(packageUtils.generateCleanCommand('pacman'), /pacman -Sc/);
+  assert.match(packageUtils.generateCleanCommand('apk'), /apk cache clean/);
+
+  // 4. isSecurityRelatedUpdate
+  const secPkg = { name: 'libssl3', version: '3.0.2', newVersion: '3.0.2-ubuntu1.14+esm1', description: 'SSL cryptography library' };
+  assert.equal(packageUtils.isSecurityRelatedUpdate(secPkg), true);
+
+  const cvePkg = { name: 'linux-image-generic', version: '5.15.0', newVersion: '5.15.0-107', description: 'Security fixes for CVE-2024-1234' };
+  assert.equal(packageUtils.isSecurityRelatedUpdate(cvePkg), true);
+
+  const regularPkg = { name: 'htop', version: '3.2.1', newVersion: '3.2.2', description: 'Interactive process viewer' };
+  assert.equal(packageUtils.isSecurityRelatedUpdate(regularPkg), false);
+
+  // 5. resolveCuratedPackageForDistro
+  assert.equal(packageUtils.resolveCuratedPackageForDistro('MySQL Server', 'apk', 'mysql-server', 'mysql-server'), 'mariadb');
+  assert.equal(packageUtils.resolveCuratedPackageForDistro('Docker Engine', 'apk', 'docker.io', 'docker'), 'docker');
+  assert.equal(packageUtils.resolveCuratedPackageForDistro('Docker Engine', 'apt', 'docker.io', 'docker'), 'docker.io');
+  assert.equal(packageUtils.resolveCuratedPackageForDistro('Docker Engine', 'pacman', 'docker.io', 'docker'), 'docker');
+  assert.equal(packageUtils.resolveCuratedPackageForDistro('PostgreSQL', 'zypper', 'postgresql', 'postgresql-server'), 'postgresql-server');
+
+  // 6. exportPackagesToJson, exportPackagesToText, exportPackagesToScript
+  const samplePkgs = [
+    { name: 'nginx', version: '1.24.0', arch: 'amd64', size: '2.4 MB', description: 'Nginx web server', upgradable: true, newVersion: '1.26.0' },
+    { name: 'git', version: '2.43.0', arch: 'amd64', size: '15.1 MB', description: 'Git version control' },
+  ];
+
+  const jsonExport = packageUtils.exportPackagesToJson(samplePkgs, 'bastion-prod-01', 'apt');
+  const parsedJson = JSON.parse(jsonExport);
+  assert.equal(parsedJson.host, 'bastion-prod-01');
+  assert.equal(parsedJson.packageCount, 2);
+  assert.equal(parsedJson.packages[0].name, 'nginx');
+  assert.equal(parsedJson.packages[0].upgradable, true);
+
+  const textExport = packageUtils.exportPackagesToText(samplePkgs);
+  assert.equal(textExport, 'git\nnginx');
+
+  const scriptExport = packageUtils.exportPackagesToScript(samplePkgs, 'apt');
+  assert.match(scriptExport, /#!\/usr\/bin\/env bash/);
+  assert.match(scriptExport, /set -euo pipefail/);
+  assert.match(scriptExport, /apt-get install -y nginx git/);
 });
