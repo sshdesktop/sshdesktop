@@ -7,9 +7,19 @@ import {
   Monitor, Volume2, Bell, Cpu, HardDrive, Wifi, Lock, Moon, 
   Sun, Search, Sparkles, SlidersHorizontal, RotateCcw, ChevronRight, 
   User, CheckCheck, X, Archive, Download, FolderArchive, Trash2, Eye, FileArchive, Folder,
-  ChevronDown, ChevronUp, FileText
+  ChevronDown, ChevronUp, FileText, Key, FileDown, ShieldAlert
 } from 'lucide-react';
 import { WALLPAPERS } from '../../shell/Desktop';
+import {
+  validateTimezone,
+  validateDateTime,
+  validateWallpaperUpload,
+  validateWallpaperUrl,
+  validateSettingsBackupPayload,
+  compareSettingsTimestamps,
+  getDefaultSettings,
+  exportSettingsSummaryToMarkdown
+} from './settings-utils';
 import {
   sshExec,
   policyGetMode,
@@ -278,6 +288,40 @@ export default function AppSettings() {
     archiveName: string;
     archivePath: string;
   } | null>(null);
+
+  // Modals for Encrypted Backup, Decrypted Restore & Factory Reset
+  const [encryptModalOpen, setEncryptModalOpen] = useState(false);
+  const [encryptPassphrase, setEncryptPassphrase] = useState('');
+  const [confirmEncryptPassphrase, setConfirmEncryptPassphrase] = useState('');
+  const [encryptError, setEncryptError] = useState<string | null>(null);
+
+  const [decryptModalData, setDecryptModalData] = useState<{ payload: any } | null>(null);
+  const [decryptPassphrase, setDecryptPassphrase] = useState('');
+  const [decryptError, setDecryptError] = useState<string | null>(null);
+
+  const [resetModalOpen, setResetModalOpen] = useState(false);
+  const [preserveConnectionsOnReset, setPreserveConnectionsOnReset] = useState(true);
+  const [wallpaperError, setWallpaperError] = useState<string | null>(null);
+
+  // Global Keyboard Navigation (Escape closes modals, Ctrl+F focuses search)
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (inspectModal) setInspectModal(null);
+        if (restoreConfirmModal) setRestoreConfirmModal(null);
+        if (deleteArchiveConfirmModal) setDeleteArchiveConfirmModal(null);
+        if (encryptModalOpen) setEncryptModalOpen(false);
+        if (decryptModalData) setDecryptModalData(null);
+        if (resetModalOpen) setResetModalOpen(false);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        const searchInput = document.querySelector('input[placeholder*="Search"]') as HTMLInputElement;
+        searchInput?.focus();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [inspectModal, restoreConfirmModal, deleteArchiveConfirmModal, encryptModalOpen, decryptModalData, resetModalOpen]);
 
   const tarUploadInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -560,12 +604,18 @@ export default function AppSettings() {
   // Set Timezone Handler
   const handleSetTimezone = async () => {
     if (!activeConnectionId || !selectedTz) return;
+    const v = validateTimezone(selectedTz);
+    if (!v.valid) {
+      setTimeMessage({ text: v.error || 'Invalid timezone identifier.', isError: true });
+      return;
+    }
     setIsTimeLoading(true);
     setTimeMessage(null);
     try {
-      const res = await sshExec(activeConnectionId, `sudo timedatectl set-timezone "${selectedTz}" || timedatectl set-timezone "${selectedTz}"`);
+      const cleanTz = v.cleanData;
+      const res = await sshExec(activeConnectionId, `sudo timedatectl set-timezone "${cleanTz}" || timedatectl set-timezone "${cleanTz}"`);
       if (res.exit_code === 0 || !res.stderr) {
-        setTimeMessage({ text: `Timezone updated to ${selectedTz} successfully!`, isError: false });
+        setTimeMessage({ text: `Timezone updated to ${cleanTz} successfully!`, isError: false });
         await fetchServerTimeInfo();
       } else {
         setTimeMessage({ text: res.stderr || 'Permission denied: Please grant sudo permissions.', isError: true });
@@ -580,10 +630,15 @@ export default function AppSettings() {
   // Set Manual Date & Time Handler
   const handleSetManualTime = async () => {
     if (!activeConnectionId || !manualDate || !manualTime) return;
+    const v = validateDateTime(manualDate, manualTime);
+    if (!v.valid) {
+      setTimeMessage({ text: v.error || 'Invalid date or time format.', isError: true });
+      return;
+    }
     setIsTimeLoading(true);
     setTimeMessage(null);
     try {
-      const formatted = `${manualDate} ${manualTime}`;
+      const formatted = v.cleanData;
       const cmd = `sudo timedatectl set-ntp false; sudo timedatectl set-time "${formatted}" || timedatectl set-time "${formatted}"`;
       const res = await sshExec(activeConnectionId, cmd);
       if (res.exit_code === 0 || !res.stderr) {
@@ -623,13 +678,19 @@ export default function AppSettings() {
     setTimeMessage(null);
     try {
       const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+      const tzVal = validateTimezone(localTz);
+      const safeTz = tzVal.valid ? tzVal.cleanData : 'UTC';
+
       const now = new Date();
       const pad = (n: number) => String(n).padStart(2, '0');
-      const formattedTime = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+      const formattedDate = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+      const formattedClock = `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+      const dtVal = validateDateTime(formattedDate, formattedClock);
+      const safeDt = dtVal.valid ? dtVal.cleanData : `${formattedDate} ${formattedClock}`;
 
-      const cmd = `sudo timedatectl set-timezone "${localTz}"; sudo timedatectl set-ntp false; sudo timedatectl set-time "${formattedTime}"`;
+      const cmd = `sudo timedatectl set-timezone "${safeTz}"; sudo timedatectl set-ntp false; sudo timedatectl set-time "${safeDt}"`;
       await sshExec(activeConnectionId, cmd);
-      setTimeMessage({ text: `Server synced with local computer time (${formattedTime} ${localTz})!`, isError: false });
+      setTimeMessage({ text: `Server synced with local computer time (${safeDt} ${safeTz})!`, isError: false });
       await fetchServerTimeInfo();
     } catch (err: any) {
       setTimeMessage({ text: err?.message || String(err), isError: true });
@@ -641,6 +702,13 @@ export default function AppSettings() {
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!e.target.files || e.target.files.length === 0) return;
     const file = e.target.files[0];
+    const val = validateWallpaperUpload({ size: file.size, type: file.type, name: file.name });
+    if (!val.valid) {
+      setWallpaperError(val.error || 'Invalid wallpaper file');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
+    setWallpaperError(null);
     const reader = new FileReader();
     reader.onload = (event) => {
       if (typeof event.target?.result === 'string') {
@@ -653,7 +721,13 @@ export default function AppSettings() {
   const handleApplyUrl = (e: React.FormEvent) => {
     e.preventDefault();
     if (!customUrl.trim()) return;
-    updateSettings({ wallpaper: customUrl.trim() });
+    const val = validateWallpaperUrl(customUrl);
+    if (!val.valid) {
+      setWallpaperError(val.error || 'Invalid wallpaper URL');
+      return;
+    }
+    setWallpaperError(null);
+    updateSettings({ wallpaper: val.cleanData });
     setCustomUrl('');
   };
 
@@ -871,15 +945,29 @@ export default function AppSettings() {
     }
   };
 
-  const handleExportEncryptedBundle = async () => {
-    const pass = window.prompt('Enter an encryption passphrase to protect your Workspace backup (.sshdesk.enc):');
-    if (!pass) return;
+  const handleExportEncryptedBundle = () => {
+    setEncryptPassphrase('');
+    setConfirmEncryptPassphrase('');
+    setEncryptError(null);
+    setEncryptModalOpen(true);
+  };
+
+  const executeExportEncryptedBundle = async () => {
+    if (!encryptPassphrase || encryptPassphrase.length < 6) {
+      setEncryptError('Passphrase must be at least 6 characters long.');
+      return;
+    }
+    if (confirmEncryptPassphrase && encryptPassphrase !== confirmEncryptPassphrase) {
+      setEncryptError('Passphrases do not match.');
+      return;
+    }
+    setEncryptError(null);
     try {
       const bundle = await backupExportConfig();
       if (!bundle) throw new Error('Backup export returned empty response');
       const salt = window.crypto.getRandomValues(new Uint8Array(16));
       const iv = window.crypto.getRandomValues(new Uint8Array(12));
-      const key = await deriveBackupAesKey(pass, salt, ['encrypt']);
+      const key = await deriveBackupAesKey(encryptPassphrase, salt, ['encrypt']);
       const pt = new TextEncoder().encode(JSON.stringify(bundle));
       const ct = new Uint8Array(await window.crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, pt));
       const payload = {
@@ -896,9 +984,10 @@ export default function AppSettings() {
       a.download = `sshdesktop-backup-encrypted-${new Date().toISOString().slice(0, 10)}.sshdesk.enc`;
       a.click();
       URL.revokeObjectURL(url);
+      setEncryptModalOpen(false);
       setPolicyStatusMsg('Encrypted workspace configuration backup downloaded.');
     } catch (e: any) {
-      setPolicyStatusMsg(e?.message || 'Failed to export encrypted backup');
+      setEncryptError(e?.message || 'Failed to export encrypted backup');
     }
   };
 
@@ -909,21 +998,73 @@ export default function AppSettings() {
       const rawText = await file.text();
       let parsed = JSON.parse(rawText);
       if (parsed.schema === 'sshdesktop-encrypted-v1') {
-        const pass = window.prompt('This backup is AES-256-GCM encrypted. Enter the decryption passphrase:');
-        if (!pass) return;
-        const salt = new Uint8Array(parsed.salt);
-        const iv = new Uint8Array(parsed.iv);
-        const key = await deriveBackupAesKey(pass, salt, ['decrypt']);
-        const pt = await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, new Uint8Array(parsed.ciphertext));
-        parsed = JSON.parse(new TextDecoder().decode(pt));
+        setDecryptModalData({ payload: parsed });
+        setDecryptPassphrase('');
+        setDecryptError(null);
+        return;
       }
-      await backupImportConfig(parsed);
+      const val = validateSettingsBackupPayload(parsed);
+      if (!val.valid) {
+        throw new Error(val.error || 'Invalid configuration backup bundle format');
+      }
+      await backupImportConfig(val.cleanData || parsed);
       setPolicyStatusMsg('Workspace configuration bundle restored cleanly.');
     } catch (err: any) {
-      setPolicyStatusMsg(err?.message || 'Invalid or failed to decrypt backup bundle');
+      setPolicyStatusMsg(err?.message || 'Invalid or corrupted backup bundle');
     } finally {
       e.target.value = '';
     }
+  };
+
+  const executeDecryptAndRestore = async () => {
+    if (!decryptModalData || !decryptPassphrase) {
+      setDecryptError('Please enter the decryption passphrase.');
+      return;
+    }
+    setDecryptError(null);
+    try {
+      const parsed = decryptModalData.payload;
+      const salt = new Uint8Array(parsed.salt);
+      const iv = new Uint8Array(parsed.iv);
+      const key = await deriveBackupAesKey(decryptPassphrase, salt, ['decrypt']);
+      const pt = await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, new Uint8Array(parsed.ciphertext));
+      const rawDecrypted = JSON.parse(new TextDecoder().decode(pt));
+      const val = validateSettingsBackupPayload(rawDecrypted);
+      if (!val.valid) {
+        throw new Error(val.error || 'Decrypted payload failed schema validation');
+      }
+      await backupImportConfig(val.cleanData || rawDecrypted);
+      setDecryptModalData(null);
+      setPolicyStatusMsg('Encrypted workspace configuration bundle decrypted and restored cleanly.');
+    } catch (err: any) {
+      setDecryptError('Decryption failed: Incorrect passphrase or corrupted backup file.');
+    }
+  };
+
+  const handleResetSettings = (preserveConnections: boolean = true) => {
+    const defaults = getDefaultSettings();
+    updateSettings(defaults);
+    if (!preserveConnections) {
+      try {
+        localStorage.removeItem('sshdesktop_desktop_stickies');
+        localStorage.removeItem('sshdesktop_desktop_icon_positions');
+      } catch {}
+    }
+    setResetModalOpen(false);
+    setPolicyStatusMsg('Workspace settings have been reset to factory defaults.');
+  };
+
+  const handleExportSummaryMarkdown = () => {
+    const currentSettings = useSettingsStore.getState();
+    const md = exportSettingsSummaryToMarkdown(currentSettings, serverFileStatus || undefined);
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `sshdesktop-settings-summary-${new Date().toISOString().slice(0, 10)}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setPolicyStatusMsg('Settings summary Markdown report downloaded.');
   };
 
   const handleDownloadSiemExport = async (format: 'cef' | 'syslog' | 'ndjson') => {
@@ -1142,11 +1283,19 @@ export default function AppSettings() {
                 />
                 <button
                   type="submit"
-                  className="px-4 py-2 bg-white/10 hover:bg-white/20 text-white text-xs font-semibold rounded-xl transition-all active:scale-95 shrink-0"
+                  className="px-4 py-2 bg-white/10 hover:bg-white/20 text-white text-xs font-semibold rounded-xl transition-all active:scale-95 shrink-0 cursor-pointer"
                 >
                   Apply URL
                 </button>
               </form>
+
+              {/* Wallpaper Validation Alert */}
+              {wallpaperError && (
+                <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs flex items-center space-x-2 animate-in fade-in duration-200">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
+                  <span>{wallpaperError}</span>
+                </div>
+              )}
 
               {/* Wallpaper Grid */}
               <div className="grid grid-cols-2 gap-3.5">
@@ -2681,6 +2830,27 @@ export default function AppSettings() {
                   </div>
                 </div>
 
+                <div className="w-full bg-[#14141e] p-4 rounded-2xl border border-white/10 text-xs text-left space-y-3">
+                  <div className="font-bold text-white flex items-center justify-between">
+                    <span>Workspace Governance &amp; Recovery</span>
+                    <span className="text-[10px] text-gray-400 font-normal">v2.4.2 Enterprise</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      onClick={handleExportSummaryMarkdown}
+                      className="px-3.5 py-1.5 rounded-xl bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/30 text-xs font-semibold cursor-pointer"
+                    >
+                      Export Settings Audit (.md)
+                    </button>
+                    <button
+                      onClick={() => setResetModalOpen(true)}
+                      className="px-3.5 py-1.5 rounded-xl bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/30 text-xs font-semibold cursor-pointer"
+                    >
+                      Reset to Factory Defaults
+                    </button>
+                  </div>
+                </div>
+
                 <div className="text-[11px] text-gray-500 leading-relaxed max-w-md">
                   Built with Tauri 2.0, Rust SSH2 Engine, and React 19. Designed with authentic macOS glassmorphism, micro-animations, and zero server agent requirements.
                 </div>
@@ -2860,6 +3030,182 @@ export default function AppSettings() {
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 <span>Confirm Delete</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 4. Modal: Export Encrypted Workspace Backup */}
+      {encryptModalOpen && (
+        <div className="fixed inset-0 z-[999999] flex items-center justify-center bg-black/75 backdrop-blur-md animate-in fade-in duration-200 p-4">
+          <div className="bg-[#181825] border border-emerald-500/30 rounded-2xl w-full max-w-md p-6 shadow-2xl space-y-4 animate-in zoom-in-95 duration-200">
+            <div className="w-12 h-12 rounded-2xl bg-emerald-500/20 text-emerald-400 flex items-center justify-center border border-emerald-500/30 mx-auto">
+              <Lock className="w-6 h-6" />
+            </div>
+
+            <div className="text-center space-y-1.5">
+              <h3 className="text-sm font-bold text-white">Export Encrypted Backup</h3>
+              <p className="text-xs text-gray-300 leading-relaxed">
+                Choose a strong passphrase to encrypt your workspace bundle with <span className="font-mono text-emerald-300 font-bold">AES-256-GCM</span> (PBKDF2 100,000 iterations).
+              </p>
+            </div>
+
+            <div className="space-y-3 pt-1">
+              <div>
+                <label className="block text-[11px] font-semibold text-gray-300 mb-1">Passphrase (min 6 characters)</label>
+                <input
+                  type="password"
+                  placeholder="Enter encryption passphrase..."
+                  value={encryptPassphrase}
+                  onChange={e => setEncryptPassphrase(e.target.value)}
+                  className="w-full bg-[#101018] border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-gray-300 mb-1">Confirm Passphrase</label>
+                <input
+                  type="password"
+                  placeholder="Confirm encryption passphrase..."
+                  value={confirmEncryptPassphrase}
+                  onChange={e => setConfirmEncryptPassphrase(e.target.value)}
+                  className="w-full bg-[#101018] border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              {encryptError && (
+                <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 text-[11px] flex items-center space-x-1.5">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
+                  <span>{encryptError}</span>
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center space-x-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEncryptModalOpen(false)}
+                className="flex-1 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={executeExportEncryptedBundle}
+                disabled={!encryptPassphrase || encryptPassphrase.length < 6}
+                className="flex-1 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center justify-center space-x-1.5 transition-all cursor-pointer shadow-lg shadow-emerald-600/30 disabled:opacity-50"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                <span>Encrypt &amp; Download</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 5. Modal: Decrypt & Restore Workspace Backup */}
+      {decryptModalData && (
+        <div className="fixed inset-0 z-[999999] flex items-center justify-center bg-black/75 backdrop-blur-md animate-in fade-in duration-200 p-4">
+          <div className="bg-[#181825] border border-indigo-500/30 rounded-2xl w-full max-w-md p-6 shadow-2xl space-y-4 animate-in zoom-in-95 duration-200">
+            <div className="w-12 h-12 rounded-2xl bg-indigo-500/20 text-indigo-400 flex items-center justify-center border border-indigo-500/30 mx-auto">
+              <Key className="w-6 h-6" />
+            </div>
+
+            <div className="text-center space-y-1.5">
+              <h3 className="text-sm font-bold text-white">Encrypted Backup Detected</h3>
+              <p className="text-xs text-gray-300 leading-relaxed">
+                This configuration file is protected with <span className="font-mono text-indigo-300 font-bold">AES-256-GCM</span>. Enter your decryption passphrase to unlock and restore.
+              </p>
+            </div>
+
+            <div className="space-y-3 pt-1">
+              <div>
+                <label className="block text-[11px] font-semibold text-gray-300 mb-1">Decryption Passphrase</label>
+                <input
+                  type="password"
+                  placeholder="Enter decryption passphrase..."
+                  value={decryptPassphrase}
+                  onChange={e => setDecryptPassphrase(e.target.value)}
+                  className="w-full bg-[#101018] border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              {decryptError && (
+                <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 text-[11px] flex items-center space-x-1.5">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
+                  <span>{decryptError}</span>
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center space-x-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setDecryptModalData(null)}
+                className="flex-1 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={executeDecryptAndRestore}
+                disabled={!decryptPassphrase}
+                className="flex-1 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center justify-center space-x-1.5 transition-all cursor-pointer shadow-lg shadow-indigo-600/30 disabled:opacity-50"
+              >
+                <Key className="w-3.5 h-3.5" />
+                <span>Decrypt &amp; Restore</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 6. Modal: Factory Reset Confirmation */}
+      {resetModalOpen && (
+        <div className="fixed inset-0 z-[999999] flex items-center justify-center bg-black/75 backdrop-blur-md animate-in fade-in duration-200 p-4">
+          <div className="bg-[#181825] border border-rose-500/30 rounded-2xl w-full max-w-md p-6 shadow-2xl space-y-4 animate-in zoom-in-95 duration-200">
+            <div className="w-12 h-12 rounded-2xl bg-rose-500/20 text-rose-400 flex items-center justify-center border border-rose-500/30 mx-auto">
+              <RotateCcw className="w-6 h-6" />
+            </div>
+
+            <div className="text-center space-y-1.5">
+              <h3 className="text-sm font-bold text-white">Reset Settings to Factory Defaults</h3>
+              <p className="text-xs text-gray-300 leading-relaxed">
+                This will reset all desktop appearance options, terminal font sizing, dock preferences, and polling intervals to standard factory defaults.
+              </p>
+            </div>
+
+            <div className="bg-[#101018] p-3.5 rounded-xl border border-white/10 space-y-2">
+              <label className="flex items-center space-x-2 text-xs text-gray-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={preserveConnectionsOnReset}
+                  onChange={e => setPreserveConnectionsOnReset(e.target.checked)}
+                  className="rounded border-white/20 bg-black/40 text-blue-500 focus:ring-0"
+                />
+                <span>Preserve saved SSH connections &amp; profiles</span>
+              </label>
+              <p className="text-[10px] text-gray-400 pl-6">
+                Recommended: Keeps your configured hosts intact while resetting visual and shell settings.
+              </p>
+            </div>
+
+            <div className="flex items-center space-x-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setResetModalOpen(false)}
+                className="flex-1 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => handleResetSettings(preserveConnectionsOnReset)}
+                className="flex-1 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold flex items-center justify-center space-x-1.5 transition-all cursor-pointer shadow-lg shadow-rose-600/30"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Confirm Reset</span>
               </button>
             </div>
           </div>

@@ -24,6 +24,15 @@ const diskUtilsOutFile = path.join(tempOutDir, 'disk-utils.mjs');
 const logsUtilsOutFile = path.join(tempOutDir, 'logs-utils.mjs');
 const envUtilsOutFile = path.join(tempOutDir, 'env-utils.mjs');
 const securityAuditUtilsOutFile = path.join(tempOutDir, 'security-audit-utils.mjs');
+const settingsUtilsOutFile = path.join(tempOutDir, 'settings-utils.mjs');
+
+await build({
+  entryPoints: [path.resolve('src/apps/settings/settings-utils.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'browser',
+  outfile: settingsUtilsOutFile,
+});
 
 await build({
   entryPoints: [path.resolve('src/apps/security/security-audit-utils.ts')],
@@ -251,6 +260,7 @@ const diskUtils = await import(pathToFileURL(diskUtilsOutFile).href);
 const logsUtils = await import(pathToFileURL(logsUtilsOutFile).href);
 const envUtils = await import(pathToFileURL(envUtilsOutFile).href);
 const secAuditUtils = await import(pathToFileURL(securityAuditUtilsOutFile).href);
+const settingsUtils = await import(pathToFileURL(settingsUtilsOutFile).href);
 
 test('getStoredSession scrubs legacy bearer tokens and expired sessions from storage', () => {
   mockLocalStorage.clear();
@@ -2079,4 +2089,107 @@ test('Security Auditor utility suite: SSH public key validation, IP validation, 
   assert.match(checksCsv, /ID,CIS Benchmark,Category,Severity,Status,Title,Description,Recommendation/);
   assert.match(checksCsv, /"Empty Pwd"/);
   assert.match(checksCsv, /"CRITICAL"/);
+});
+
+test('Settings Studio utility suite: timezone validation, date/time validation, wallpaper protection, backup schema validation, and markdown audit export', () => {
+  // 1. validateTimezone - Prevents command injection into timedatectl
+  assert.equal(settingsUtils.validateTimezone('UTC').valid, true);
+  assert.equal(settingsUtils.validateTimezone('America/New_York').valid, true);
+  assert.equal(settingsUtils.validateTimezone('Europe/London').valid, true);
+  assert.equal(settingsUtils.validateTimezone('Asia/Tokyo').valid, true);
+  assert.equal(settingsUtils.validateTimezone('Etc/GMT+5').valid, true);
+
+  // Injections rejected
+  assert.equal(settingsUtils.validateTimezone('').valid, false);
+  assert.equal(settingsUtils.validateTimezone('   ').valid, false);
+  assert.match(settingsUtils.validateTimezone('UTC; rm -rf /').error, /illegal characters/);
+  assert.match(settingsUtils.validateTimezone('America/New_York$(whoami)').error, /illegal characters/);
+  assert.match(settingsUtils.validateTimezone('UTC" && id').error, /illegal characters/);
+  assert.match(settingsUtils.validateTimezone('Invalid\\Tz').error, /illegal characters/);
+
+  // 2. validateDateTime - Prevents shell breakout in timedatectl set-time
+  assert.equal(settingsUtils.validateDateTime('2026-11-17', '10:30').valid, true);
+  assert.equal(settingsUtils.validateDateTime('2026-11-17', '14:45:30').valid, true);
+  assert.equal(settingsUtils.validateDateTime('2026-11-17', '10:30').cleanData, '2026-11-17 10:30:00');
+
+  // Metacharacters and out-of-range dates rejected
+  assert.equal(settingsUtils.validateDateTime('', '10:30').valid, false);
+  assert.match(settingsUtils.validateDateTime('2026-11-17; id', '10:30').error, /illegal characters/);
+  assert.match(settingsUtils.validateDateTime('2026-11-17', '10:30 | cat /etc/passwd').error, /illegal characters/);
+  assert.match(settingsUtils.validateDateTime('2026-13-01', '10:30').error, /out of realistic range/);
+  assert.match(settingsUtils.validateDateTime('2026-11-17', '25:00').error, /out of range/);
+
+  // 3. validateWallpaperUpload - LocalStorage QuotaExceededError protection
+  assert.equal(settingsUtils.validateWallpaperUpload({ size: 1024 * 500, type: 'image/jpeg' }).valid, true);
+  assert.equal(settingsUtils.validateWallpaperUpload({ size: 1024 * 1024, type: 'image/png' }).valid, true);
+  assert.equal(settingsUtils.validateWallpaperUpload({ size: 1024 * 800, type: 'image/webp' }).valid, true);
+
+  // Oversized files and unsupported MIME rejected
+  assert.match(settingsUtils.validateWallpaperUpload({ size: 5 * 1024 * 1024, type: 'image/jpeg' }).error, /exceeds maximum size/);
+  assert.match(settingsUtils.validateWallpaperUpload({ size: 1024, type: 'application/x-executable' }).error, /Unsupported image format/);
+
+  // 4. validateWallpaperUrl - SSRF and javascript: URI rejection
+  assert.equal(settingsUtils.validateWallpaperUrl('https://images.unsplash.com/photo-1234.jpg').valid, true);
+  assert.equal(settingsUtils.validateWallpaperUrl('http://wallpaper.internal/bg.png').valid, true);
+
+  assert.equal(settingsUtils.validateWallpaperUrl('').valid, false);
+  assert.match(settingsUtils.validateWallpaperUrl('javascript:alert(1)').error, /Invalid protocol/);
+  assert.match(settingsUtils.validateWallpaperUrl('file:///etc/passwd').error, /Invalid protocol/);
+  assert.match(settingsUtils.validateWallpaperUrl('not-a-url').error, /Invalid URL/);
+
+  // 5. validateSettingsBackupPayload - Configuration schema validation
+  const validBundle = {
+    version: '2.4.2',
+    settings: { theme: 'light', terminalFontSize: 16, dockPosition: 'left' },
+    connections: [{ id: 'srv1', name: 'Production', host: 'prod.example.com', port: 22, username: 'admin' }],
+    securityPolicy: { role: 'operator', blockMetadataEgress: true }
+  };
+  const valRes = settingsUtils.validateSettingsBackupPayload(validBundle);
+  assert.equal(valRes.valid, true);
+  assert.equal(valRes.cleanData.settings.theme, 'light');
+  assert.equal(valRes.cleanData.settings.terminalFontSize, 16);
+  assert.equal(valRes.cleanData.connections.length, 1);
+  assert.equal(valRes.cleanData.securityPolicy.role, 'operator');
+
+  // Encrypted bundle validation
+  const encBundle = {
+    schema: 'sshdesktop-encrypted-v1',
+    salt: [1, 2, 3, 4],
+    iv: [5, 6, 7, 8],
+    ciphertext: [9, 10, 11, 12]
+  };
+  assert.equal(settingsUtils.validateSettingsBackupPayload(encBundle).valid, true);
+
+  // Malformed payloads rejected
+  assert.equal(settingsUtils.validateSettingsBackupPayload(null).valid, false);
+  assert.equal(settingsUtils.validateSettingsBackupPayload('string-not-json').valid, false);
+  assert.match(settingsUtils.validateSettingsBackupPayload({ connections: 'not-an-array' }).error, /connections must be an array/);
+
+  // 6. compareSettingsTimestamps - Concurrent modification detection
+  const tLocal = '2026-11-17T10:00:00.000Z';
+  const tServerOlder = '2026-11-17T09:00:00.000Z';
+  const tServerNewer = '2026-11-17T11:00:00.000Z';
+
+  assert.equal(settingsUtils.compareSettingsTimestamps(tLocal, tServerOlder), 'local_newer');
+  assert.equal(settingsUtils.compareSettingsTimestamps(tLocal, tServerNewer), 'server_newer');
+  assert.equal(settingsUtils.compareSettingsTimestamps(tLocal, '2026-11-17T10:00:01.000Z'), 'in_sync');
+
+  // 7. getDefaultSettings - Factory defaults verification
+  const defaults = settingsUtils.getDefaultSettings();
+  assert.equal(defaults.theme, 'dark');
+  assert.equal(defaults.accentColor, '#89B4FA');
+  assert.equal(defaults.terminalFontSize, 14);
+  assert.equal(defaults.dockPosition, 'bottom');
+
+  // 8. exportSettingsSummaryToMarkdown - Audit documentation generation
+  const summaryMd = settingsUtils.exportSettingsSummaryToMarkdown(defaults, {
+    exists: true,
+    path: '/home/admin/.sshdesktop/settings.json',
+    size: 512,
+    modified: '2026-11-17 10:00:00'
+  });
+  assert.match(summaryMd, /# SSH Desktop Workspace Configuration & Governance Audit/);
+  assert.match(summaryMd, /\*\*Theme\*\*:\s*dark/);
+  assert.match(summaryMd, /Server Settings File/);
+  assert.match(summaryMd, /\/home\/admin\/\.sshdesktop\/settings\.json/);
 });
