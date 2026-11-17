@@ -13,6 +13,15 @@ const dockerSvcOutFile = path.join(tempOutDir, 'docker-service.mjs');
 const certbotOutFile = path.join(tempOutDir, 'certbot-service.mjs');
 const serviceUtilsOutFile = path.join(tempOutDir, 'service-utils.mjs');
 const monitorUtilsOutFile = path.join(tempOutDir, 'monitor-utils.mjs');
+const processUtilsOutFile = path.join(tempOutDir, 'process-utils.mjs');
+
+await build({
+  entryPoints: [path.resolve('src/apps/processes/process-utils.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'browser',
+  outfile: processUtilsOutFile,
+});
 
 await build({
   entryPoints: [path.resolve('src/apps/monitor/monitor-utils.ts')],
@@ -125,6 +134,7 @@ const dockerSvc = await import(pathToFileURL(dockerSvcOutFile).href);
 const certbotSvc = await import(pathToFileURL(certbotOutFile).href);
 const serviceUtils = await import(pathToFileURL(serviceUtilsOutFile).href);
 const monitorUtils = await import(pathToFileURL(monitorUtilsOutFile).href);
+const processUtils = await import(pathToFileURL(processUtilsOutFile).href);
 
 test('getStoredSession scrubs legacy bearer tokens and expired sessions from storage', () => {
   mockLocalStorage.clear();
@@ -517,4 +527,87 @@ test('monitor-utils validates signals, protects critical system processes, compu
   assert.equal(monitorUtils.formatThroughput(512), '512 KB/s');
   assert.equal(monitorUtils.formatThroughput(2048), '2.0 MB/s');
   assert.equal(monitorUtils.formatThroughput(2097152), '2.00 GB/s');
+});
+
+test('process-utils validates signals, builds safe commands, parses inspector output, and builds process hierarchy', () => {
+  // 1. Signal validation & normalization
+  assert.equal(processUtils.normalizeSignal('SIGTERM'), 'TERM');
+  assert.equal(processUtils.normalizeSignal('kill'), 'KILL');
+  assert.equal(processUtils.normalizeSignal('HUP'), 'HUP');
+  assert.equal(processUtils.isValidSignal('SIGTERM'), true);
+  assert.equal(processUtils.isValidSignal('KILL'), true);
+  assert.equal(processUtils.isValidSignal('STOP'), true);
+  assert.equal(processUtils.isValidSignal('CONT'), true);
+  assert.equal(processUtils.isValidSignal('INVALID_SIG'), false);
+  assert.equal(processUtils.isValidSignal('TERM; rm -rf /'), false);
+
+  // 2. PID validation
+  assert.equal(processUtils.isValidPid(1), true);
+  assert.equal(processUtils.isValidPid(65535), true);
+  assert.equal(processUtils.isValidPid(0), false);
+  assert.equal(processUtils.isValidPid(-10), false);
+  assert.equal(processUtils.isValidPid(NaN), false);
+  assert.equal(processUtils.isValidPid('123'), false);
+
+  // 3. Command builders
+  const inspectCmd = processUtils.buildInspectCommand(1234);
+  assert.match(inspectCmd, /ps -o ppid=,nlwp=,nice= -p 1234/);
+  assert.match(inspectCmd, /\/proc\/1234\/fd/);
+  assert.throws(() => processUtils.buildInspectCommand(-1), /Invalid process ID/);
+
+  const sigCmd = processUtils.buildSignalCommand(5678, 'SIGTERM');
+  assert.equal(sigCmd, 'kill -TERM 5678');
+  assert.throws(() => processUtils.buildSignalCommand(5678, 'EVIL'), /Unsupported or invalid signal/);
+
+  // 4. Critical system process detection
+  assert.equal(processUtils.isCriticalSystemProcess(1, 'systemd'), true);
+  assert.equal(processUtils.isCriticalSystemProcess(2, 'kthreadd'), true);
+  assert.equal(processUtils.isCriticalSystemProcess(101, 'sshd'), true);
+  assert.equal(processUtils.isCriticalSystemProcess(202, 'python'), false);
+
+  // 5. Inspector output parser
+  const sampleStdout = `  1  16  -2\n1 -> /dev/null\n2 -> socket:[12345]\n3 -> /var/log/app.log\nepoll_wait\n[<0>] epoll_wait+0x12/0x20\n[<0>] do_epoll_wait+0x34/0x50`;
+  const parsed = processUtils.parseInspectorOutput(sampleStdout);
+  assert.equal(parsed.ppid, 1);
+  assert.equal(parsed.threads, 16);
+  assert.equal(parsed.nice, -2);
+  assert.equal(parsed.openFiles.length, 3);
+  assert.match(parsed.openFiles[0], /1 -> \/dev\/null/);
+  assert.match(parsed.sampleStack, /epoll_wait/);
+
+  // 6. Process hierarchy building
+  const procs = [
+    { pid: 1, ppid: 0, user: 'root', cpu: 0.1, mem: 0.5, vsz: '100M', rss: '10M', stat: 'S', start: '10:00', command: '/sbin/init', name: 'init' },
+    { pid: 50, ppid: 1, user: 'root', cpu: 4.0, mem: 2.0, vsz: '300M', rss: '30M', stat: 'S', start: '10:01', command: '/usr/sbin/nginx -g daemon off;', name: 'nginx' },
+    { pid: 51, ppid: 50, user: 'www-data', cpu: 2.5, mem: 1.5, vsz: '150M', rss: '20M', stat: 'S', start: '10:01', command: 'nginx: worker process', name: 'nginx' },
+  ];
+
+  const expanded = new Set([1, 50]);
+  const hierarchy = processUtils.buildProcessHierarchy(procs, expanded, '', 'all', 'www-data');
+  assert.equal(hierarchy.length, 3);
+  assert.equal(hierarchy[0].pid, 1);
+  assert.equal(hierarchy[0].depth, 0);
+  assert.equal(hierarchy[1].pid, 50);
+  assert.equal(hierarchy[1].depth, 1);
+  assert.equal(hierarchy[2].pid, 51);
+  assert.equal(hierarchy[2].depth, 2);
+
+  // When parent (50) is collapsed, child (51) is hidden
+  const collapsedHierarchy = processUtils.buildProcessHierarchy(procs, new Set([1]), '', 'all', 'www-data');
+  assert.equal(collapsedHierarchy.length, 2);
+
+  // Search auto-expansion
+  const searchHierarchy = processUtils.buildProcessHierarchy(procs, new Set(), 'worker', 'all', 'www-data');
+  assert.equal(searchHierarchy.length, 3); // Auto-expanded ancestors 1 and 50 to reveal worker
+
+  // 7. Process filtering
+  const userFiltered = processUtils.filterProcessRows(procs, '', 'user', 'www-data');
+  assert.equal(userFiltered.length, 1);
+  assert.equal(userFiltered[0].pid, 51);
+
+  // 8. CSV export
+  const csv = processUtils.exportProcessesCsv(procs, 'web-server-01');
+  assert.match(csv, /# SSH Desktop Process Manager Export/);
+  assert.match(csv, /PID,PPID,Name,User,CPU_Percent/);
+  assert.match(csv, /51,50,"?nginx"?,"?www-data"?,2\.5/);
 });
