@@ -14,6 +14,7 @@ import {
   Clock 
 } from 'lucide-react';
 import { DbEngine, ColumnDefinition } from '../types';
+import { escapeSqlIdentifier, escapeSqlLiteral } from '../database-utils';
 import { dbExecuteQuery } from '../../../lib/tauri-bridge';
 
 export interface RowCreateModalProps {
@@ -132,34 +133,20 @@ export const RowCreateModal: React.FC<RowCreateModalProps> = ({
 
       const val = formData[col.name];
       if (val !== undefined && val !== '') {
-        const colIdentifier = ['mysql', 'mariadb'].includes(engine) 
-          ? `\`${col.name}\`` 
-          : engine === 'mssql' 
-            ? `[${col.name}]` 
-            : `"${col.name}"`;
+        const colIdentifier = escapeSqlIdentifier(col.name, engine);
         colsToInsert.push(colIdentifier);
 
         if (val === null || val === 'NULL') {
           valsToInsert.push('NULL');
         } else if (typeof val === 'number' || (!isNaN(Number(val)) && ['int', 'integer', 'bigint', 'smallint', 'tinyint', 'float', 'double', 'decimal', 'numeric', 'real'].some(t => col.type.toLowerCase().includes(t)))) {
           valsToInsert.push(String(val));
-        } else if (typeof val === 'boolean' || val === 'true' || val === 'false') {
-          if (engine === 'mssql') {
-            valsToInsert.push(val === true || val === 'true' ? '1' : '0');
-          } else {
-            valsToInsert.push(val === true || val === 'true' ? 'TRUE' : 'FALSE');
-          }
         } else {
-          valsToInsert.push(`'${String(val).replace(/'/g, "''")}'`);
+          valsToInsert.push(escapeSqlLiteral(val, engine));
         }
       }
     });
 
-    const tblIdentifier = ['mysql', 'mariadb'].includes(engine) 
-      ? `\`${tableName}\`` 
-      : engine === 'mssql' 
-        ? `[${tableName}]` 
-        : `"${tableName}"`;
+    const tblIdentifier = escapeSqlIdentifier(tableName, engine);
 
     if (colsToInsert.length === 0) {
       if (['mysql', 'mariadb'].includes(engine)) {

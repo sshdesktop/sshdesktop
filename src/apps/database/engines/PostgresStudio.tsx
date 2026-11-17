@@ -42,6 +42,13 @@ import { CreateTableModal } from '../modals/CreateTableModal';
 import { AlterTableModal } from '../modals/AlterTableModal';
 import { RowEditorModal } from '../modals/RowEditorModal';
 import { RowCreateModal } from '../modals/RowCreateModal';
+import { ConfirmModal } from '../components/ConfirmModal';
+import {
+  escapeSqlIdentifier,
+  escapeSqlLiteral,
+  detectDestructiveQueryRisk,
+  DestructiveQueryAnalysis,
+} from '../database-utils';
 import {
   QueryTabBar,
   SqlEditorPanel,
@@ -118,6 +125,11 @@ export const PostgresStudio: React.FC<PostgresStudioProps> = ({ profile, onDisco
   const [structureCols, setStructureCols] = useState<ColumnDefinition[]>([]);
   const [indexes, setIndexes] = useState<IndexItem[]>([]);
   const [foreignKeys, setForeignKeys] = useState<ForeignKeyRelation[]>([]);
+  const [destructiveWarning, setDestructiveWarning] = useState<{
+    isOpen: boolean;
+    query: string;
+    analysis: DestructiveQueryAnalysis;
+  } | null>(null);
 
   const activeQueryTab = queryTabs.find(t => t.id === activeTabId) || queryTabs[0];
 
@@ -273,7 +285,7 @@ export const PostgresStudio: React.FC<PostgresStudioProps> = ({ profile, onDisco
     setSelectedTable(tbl);
     setDataGrid(prev => ({ ...prev, table: tbl, loading: true, error: null }));
     try {
-      const q = `SELECT * FROM "${tbl}" LIMIT 100;`;
+      const q = `SELECT * FROM ${escapeSqlIdentifier(tbl, 'postgresql')} LIMIT 100;`;
       const res = await dbExecuteQuery(profile.id, q);
       setDataGrid({
         table: tbl,
@@ -310,10 +322,12 @@ export const PostgresStudio: React.FC<PostgresStudioProps> = ({ profile, onDisco
       })));
 
       // Query Indexes
+      const tblLit = escapeSqlLiteral(tbl, 'postgresql');
+      const schemaLit = escapeSqlLiteral(profile.schema || 'public', 'postgresql');
       const idxSql = `
         SELECT indexname AS name, indexdef AS def
         FROM pg_indexes
-        WHERE tablename = '${tbl}' AND (schemaname = '${profile.schema || 'public'}' OR schemaname NOT IN ('pg_catalog', 'information_schema'));
+        WHERE tablename = ${tblLit} AND (schemaname = ${schemaLit} OR schemaname NOT IN ('pg_catalog', 'information_schema'));
       `;
       const idxRes = await dbExecuteQuery(profile.id, idxSql);
       if (idxRes.rows) {
@@ -404,13 +418,7 @@ export const PostgresStudio: React.FC<PostgresStudioProps> = ({ profile, onDisco
   };
 
   // ─── 6. Execute Query (Selection or Full Buffer) ───────────────────
-  const handleExecuteQuery = async (overrideQuery?: string) => {
-    const q = (typeof overrideQuery === 'string' && overrideQuery.trim().length > 0)
-      ? overrideQuery.trim()
-      : activeQueryTab.query.trim();
-
-    if (!q) return;
-
+  const executeQueryCore = async (q: string) => {
     setIsExecuting(true);
     setQueryTabs(prev => prev.map(t => t.id === activeTabId ? { ...t, isExecuting: true, error: null } : t));
 
@@ -462,6 +470,28 @@ export const PostgresStudio: React.FC<PostgresStudioProps> = ({ profile, onDisco
     }
   };
 
+  const handleExecuteQuery = async (overrideQuery?: string, bypassRiskCheck = false) => {
+    const q = (typeof overrideQuery === 'string' && overrideQuery.trim().length > 0)
+      ? overrideQuery.trim()
+      : activeQueryTab.query.trim();
+
+    if (!q) return;
+
+    if (!bypassRiskCheck) {
+      const risk = detectDestructiveQueryRisk(q);
+      if (risk.isDestructive && (risk.riskLevel === 'critical' || risk.riskLevel === 'high')) {
+        setDestructiveWarning({
+          isOpen: true,
+          query: q,
+          analysis: risk,
+        });
+        return;
+      }
+    }
+
+    await executeQueryCore(q);
+  };
+
   // ─── 7. Table Actions: Delete Row, Truncate, Drop, Rename ─────────
   const handleDeleteRow = async (row: any) => {
     if (!selectedTable) return;
@@ -471,9 +501,11 @@ export const PostgresStudio: React.FC<PostgresStudioProps> = ({ profile, onDisco
       return;
     }
     const val = row[pkCol.name];
-    const whereVal = typeof val === 'number' ? val : `'${String(val).replace(/'/g, "''")}'`;
+    const tblId = escapeSqlIdentifier(selectedTable, 'postgresql');
+    const colId = escapeSqlIdentifier(pkCol.name, 'postgresql');
+    const whereVal = escapeSqlLiteral(val, 'postgresql');
     try {
-      await dbExecuteQuery(profile.id, `DELETE FROM "${selectedTable}" WHERE "${pkCol.name}" = ${whereVal};`);
+      await dbExecuteQuery(profile.id, `DELETE FROM ${tblId} WHERE ${colId} = ${whereVal};`);
       loadTableDataGrid(selectedTable);
     } catch (e: any) {
       alert(`Delete Error: ${e?.message || e}`);
@@ -482,7 +514,7 @@ export const PostgresStudio: React.FC<PostgresStudioProps> = ({ profile, onDisco
 
   const handleTruncateTable = async (tbl: string) => {
     try {
-      await dbExecuteQuery(profile.id, `TRUNCATE TABLE "${tbl}" CASCADE;`);
+      await dbExecuteQuery(profile.id, `TRUNCATE TABLE ${escapeSqlIdentifier(tbl, 'postgresql')} CASCADE;`);
       loadTableDataGrid(tbl);
     } catch (e: any) {
       alert(`Truncate Error: ${e?.message || e}`);
@@ -491,7 +523,7 @@ export const PostgresStudio: React.FC<PostgresStudioProps> = ({ profile, onDisco
 
   const handleDropTable = async (tbl: string) => {
     try {
-      await dbExecuteQuery(profile.id, `DROP TABLE IF EXISTS "${tbl}" CASCADE;`);
+      await dbExecuteQuery(profile.id, `DROP TABLE IF EXISTS ${escapeSqlIdentifier(tbl, 'postgresql')} CASCADE;`);
       loadPostgresSchema();
       if (selectedTable === tbl) setSelectedTable(null);
     } catch (e: any) {
@@ -501,15 +533,17 @@ export const PostgresStudio: React.FC<PostgresStudioProps> = ({ profile, onDisco
 
   const handleDropObject = async (name: string, type: 'table' | 'view' | 'procedure' | 'function' | 'trigger') => {
     try {
+      const escName = escapeSqlIdentifier(name, 'postgresql');
+      const escTbl = escapeSqlIdentifier(selectedTable || 'table_name', 'postgresql');
       const sql = type === 'procedure'
-        ? `DROP PROCEDURE IF EXISTS "${name}" CASCADE;`
+        ? `DROP PROCEDURE IF EXISTS ${escName} CASCADE;`
         : type === 'function'
-        ? `DROP FUNCTION IF EXISTS "${name}" CASCADE;`
+        ? `DROP FUNCTION IF EXISTS ${escName} CASCADE;`
         : type === 'trigger'
-        ? `DROP TRIGGER IF EXISTS "${name}" ON "${selectedTable || 'table_name'}" CASCADE;`
+        ? `DROP TRIGGER IF EXISTS ${escName} ON ${escTbl} CASCADE;`
         : type === 'view'
-        ? `DROP VIEW IF EXISTS "${name}" CASCADE;`
-        : `DROP TABLE IF EXISTS "${name}" CASCADE;`;
+        ? `DROP VIEW IF EXISTS ${escName} CASCADE;`
+        : `DROP TABLE IF EXISTS ${escName} CASCADE;`;
       await dbExecuteQuery(profile.id, sql);
       loadPostgresSchema();
       if (selectedTable === name) setSelectedTable(null);
@@ -971,6 +1005,25 @@ export const PostgresStudio: React.FC<PostgresStudioProps> = ({ profile, onDisco
           columns={structureCols}
           initialRow={rowToEdit}
           onSaved={() => loadTableDataGrid(selectedTable)}
+        />
+      )}
+
+      {destructiveWarning?.isOpen && (
+        <ConfirmModal
+          isOpen={destructiveWarning.isOpen}
+          title={destructiveWarning.analysis.operation || 'Confirm Destructive SQL'}
+          message={destructiveWarning.analysis.warningMessage || 'Are you sure you want to execute this destructive query?'}
+          details={destructiveWarning.query}
+          confirmLabel="Execute Destructive Query"
+          confirmStyle="danger"
+          danger={true}
+          onConfirm={() => {
+            const q = destructiveWarning.query;
+            setDestructiveWarning(null);
+            void handleExecuteQuery(q, true);
+          }}
+          onCancel={() => setDestructiveWarning(null)}
+          onClose={() => setDestructiveWarning(null)}
         />
       )}
 

@@ -26,6 +26,15 @@ const envUtilsOutFile = path.join(tempOutDir, 'env-utils.mjs');
 const securityAuditUtilsOutFile = path.join(tempOutDir, 'security-audit-utils.mjs');
 const settingsUtilsOutFile = path.join(tempOutDir, 'settings-utils.mjs');
 const desktopUtilsOutFile = path.join(tempOutDir, 'desktop-utils.mjs');
+const dbUtilsOutFile = path.join(tempOutDir, 'database-utils.mjs');
+
+await build({
+  entryPoints: [path.resolve('src/apps/database/database-utils.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'browser',
+  outfile: dbUtilsOutFile,
+});
 
 await build({
   entryPoints: [path.resolve('src/shell/desktop-utils.ts')],
@@ -271,6 +280,7 @@ const envUtils = await import(pathToFileURL(envUtilsOutFile).href);
 const secAuditUtils = await import(pathToFileURL(securityAuditUtilsOutFile).href);
 const settingsUtils = await import(pathToFileURL(settingsUtilsOutFile).href);
 const desktopUtils = await import(pathToFileURL(desktopUtilsOutFile).href);
+const dbUtils = await import(pathToFileURL(dbUtilsOutFile).href);
 
 test('getStoredSession scrubs legacy bearer tokens and expired sessions from storage', () => {
   mockLocalStorage.clear();
@@ -2355,4 +2365,180 @@ test('Desktop Shell utility suite: boundary clamping, grid snapping, collision r
   assert.equal(stats.files, 2);
   assert.equal(stats.totalSizeBytes, 3 * 1024 * 1024);
   assert.equal(stats.humanTotalSize, '3 MB');
+});
+
+test('Database Studio enterprise utilities: dialect identifier quoting, literal escaping, SQL statement splitting, connection string parsing, destructive query risk detection, CSV formula injection defense, and profile validation', async () => {
+  // 1. sanitizeIdentifierName & escapeSqlIdentifier across dialects
+  assert.equal(dbUtils.sanitizeIdentifierName('my\0_tab\nle\r'), 'my_table');
+  assert.equal(dbUtils.escapeSqlIdentifier('users', 'postgresql'), '"users"');
+  assert.equal(dbUtils.escapeSqlIdentifier('us"ers', 'postgresql'), '"us""ers"');
+  assert.equal(dbUtils.escapeSqlIdentifier('orders', 'mysql'), '`orders`');
+  assert.equal(dbUtils.escapeSqlIdentifier('ord`ers', 'mariadb'), '`ord``ers`');
+  assert.equal(dbUtils.escapeSqlIdentifier('customers', 'mssql'), '[customers]');
+  assert.equal(dbUtils.escapeSqlIdentifier('cust]omers', 'mssql'), '[cust]]omers]');
+  assert.equal(dbUtils.escapeSqlIdentifier('sqlite_tbl', 'sqlite'), '"sqlite_tbl"');
+
+  // 2. escapeSqlLiteral for multiple data types & dialects
+  assert.equal(dbUtils.escapeSqlLiteral(null), 'NULL');
+  assert.equal(dbUtils.escapeSqlLiteral(undefined), 'NULL');
+  assert.equal(dbUtils.escapeSqlLiteral(true, 'postgresql'), 'TRUE');
+  assert.equal(dbUtils.escapeSqlLiteral(false, 'postgresql'), 'FALSE');
+  assert.equal(dbUtils.escapeSqlLiteral(true, 'mssql'), '1');
+  assert.equal(dbUtils.escapeSqlLiteral(false, 'mssql'), '0');
+  assert.equal(dbUtils.escapeSqlLiteral(12345), '12345');
+  assert.equal(dbUtils.escapeSqlLiteral(NaN), 'NULL');
+  assert.equal(dbUtils.escapeSqlLiteral(Infinity), 'NULL');
+  assert.equal(dbUtils.escapeSqlLiteral("O'Reilly"), "'O''Reilly'");
+  const dateObj = new Date('2026-01-01T00:00:00.000Z');
+  assert.equal(dbUtils.escapeSqlLiteral(dateObj), "'2026-01-01T00:00:00.000Z'");
+  assert.equal(dbUtils.escapeSqlLiteral({ role: "admin's" }), "'{\"role\":\"admin''s\"}'");
+
+  // 3. splitSqlStatements - State machine parser with quotes, dollar quotes, comments
+  const complexSql = `
+    -- Line comment with semicolon;
+    SELECT * FROM users WHERE note = 'quote;inside';
+    /* Block comment with ; */
+    INSERT INTO audit (msg) VALUES ("double;quote");
+    CREATE FUNCTION get_data() RETURNS text AS $$
+    BEGIN
+      RETURN 'semi;inside;dollar;quote';
+    END;
+    $$ LANGUAGE plpgsql;
+    SELECT 123;
+  `;
+  const statements = dbUtils.splitSqlStatements(complexSql);
+  assert.equal(statements.length, 4);
+  assert.match(statements[0], /^-- Line comment[\s\S]*WHERE note = 'quote;inside'$/);
+  assert.match(statements[1], /INSERT INTO audit[\s\S]*VALUES \("double;quote"\)$/);
+  assert.match(statements[2], /CREATE FUNCTION get_data\(\)[\s\S]*\$\$ LANGUAGE plpgsql$/);
+  assert.equal(statements[3], 'SELECT 123');
+
+  // 4. detectDestructiveQueryRisk - High/Critical risk detection
+  const dropDbRisk = dbUtils.detectDestructiveQueryRisk('DROP DATABASE production;');
+  assert.equal(dropDbRisk.isDestructive, true);
+  assert.equal(dropDbRisk.riskLevel, 'critical');
+  assert.match(dropDbRisk.warningMessage, /CRITICAL RISK/);
+
+  const dropTableRisk = dbUtils.detectDestructiveQueryRisk('DROP TABLE users CASCADE;');
+  assert.equal(dropTableRisk.isDestructive, true);
+  assert.equal(dropTableRisk.riskLevel, 'critical');
+
+  const truncateRisk = dbUtils.detectDestructiveQueryRisk('TRUNCATE TABLE logs;');
+  assert.equal(truncateRisk.isDestructive, true);
+  assert.equal(truncateRisk.riskLevel, 'critical');
+
+  const unboundedDeleteRisk = dbUtils.detectDestructiveQueryRisk('DELETE FROM users;');
+  assert.equal(unboundedDeleteRisk.isDestructive, true);
+  assert.equal(unboundedDeleteRisk.riskLevel, 'high');
+  assert.equal(unboundedDeleteRisk.operation, 'UNBOUNDED DELETE');
+
+  const boundedDeleteRisk = dbUtils.detectDestructiveQueryRisk('DELETE FROM users WHERE id = 42;');
+  assert.equal(boundedDeleteRisk.isDestructive, false);
+  assert.equal(boundedDeleteRisk.riskLevel, 'none');
+
+  const unboundedUpdateRisk = dbUtils.detectDestructiveQueryRisk('UPDATE users SET status = "inactive";');
+  assert.equal(unboundedUpdateRisk.isDestructive, true);
+  assert.equal(unboundedUpdateRisk.riskLevel, 'high');
+
+  const safeSelectRisk = dbUtils.detectDestructiveQueryRisk('SELECT * FROM users WHERE active = true;');
+  assert.equal(safeSelectRisk.isDestructive, false);
+  assert.equal(safeSelectRisk.riskLevel, 'none');
+
+  // 5. parseDatabaseConnectionString - Multi-dialect URI quick parser
+  const pgUri = 'postgresql://admin:secret123@db.example.com:5433/mydb?sslmode=require&search_path=custom_schema';
+  const parsedPg = dbUtils.parseDatabaseConnectionString(pgUri);
+  assert.ok(parsedPg);
+  assert.equal(parsedPg.engine, 'postgresql');
+  assert.equal(parsedPg.host, 'db.example.com');
+  assert.equal(parsedPg.port, 5433);
+  assert.equal(parsedPg.username, 'admin');
+  assert.equal(parsedPg.password, 'secret123');
+  assert.equal(parsedPg.database, 'mydb');
+  assert.equal(parsedPg.schema, 'custom_schema');
+  assert.equal(parsedPg.useSsl, true);
+
+  const mysqlUri = 'mysql://appuser:secPass%21@10.0.0.4:3306/ecommerce';
+  const parsedMysql = dbUtils.parseDatabaseConnectionString(mysqlUri);
+  assert.ok(parsedMysql);
+  assert.equal(parsedMysql.engine, 'mysql');
+  assert.equal(parsedMysql.username, 'appuser');
+  assert.equal(parsedMysql.password, 'secPass!');
+  assert.equal(parsedMysql.database, 'ecommerce');
+
+  const redisUri = 'redis://:redisPass@127.0.0.1:6379/2';
+  const parsedRedis = dbUtils.parseDatabaseConnectionString(redisUri);
+  assert.ok(parsedRedis);
+  assert.equal(parsedRedis.engine, 'redis');
+  assert.equal(parsedRedis.port, 6379);
+  assert.equal(parsedRedis.database, '2');
+
+  const sqliteUri = 'sqlite:///var/data/production.db';
+  const parsedSqlite = dbUtils.parseDatabaseConnectionString(sqliteUri);
+  assert.ok(parsedSqlite);
+  assert.equal(parsedSqlite.engine, 'sqlite');
+  assert.equal(parsedSqlite.sqlitePath, '/var/data/production.db');
+
+  assert.equal(dbUtils.parseDatabaseConnectionString('invalid-uri-scheme://foo'), null);
+  assert.equal(dbUtils.parseDatabaseConnectionString(''), null);
+
+  // 6. validateDbProfilePayload & validateProfilesArray
+  const validProfileRaw = {
+    id: 'prof-test-1',
+    name: 'Production PostgreSQL',
+    engine: 'postgresql',
+    host: '127.0.0.1',
+    port: 5432,
+    username: 'postgres',
+    database: 'analytics',
+    useSsl: true,
+  };
+  const valResult = dbUtils.validateDbProfilePayload(validProfileRaw);
+  assert.equal(valResult.valid, true);
+  assert.equal(valResult.cleanProfile.id, 'prof-test-1');
+  assert.equal(valResult.cleanProfile.engine, 'postgresql');
+
+  assert.equal(dbUtils.validateDbProfilePayload(null).valid, false);
+  assert.equal(dbUtils.validateDbProfilePayload({ id: '' }).valid, false);
+  assert.equal(dbUtils.validateDbProfilePayload({ id: 'p1', name: 'n', engine: 'invalid_engine' }).valid, false);
+
+  const arrayResult = dbUtils.validateProfilesArray([
+    validProfileRaw,
+    { id: 'corrupt-1' }, // Missing name & engine
+    { id: 'corrupt-2', name: 'bad', engine: 'not_real' },
+    { id: 'prof-test-2', name: 'MySQL Node', engine: 'mysql', port: 3306 },
+  ]);
+  assert.equal(arrayResult.valid, true);
+  assert.equal(arrayResult.profiles.length, 2);
+  assert.equal(arrayResult.droppedCount, 2);
+
+  // 7. sanitizeCsvCell & exportRowsToCsv - CSV Injection / Formula Execution Defense
+  assert.equal(dbUtils.sanitizeCsvCell('Normal Text'), '"Normal Text"');
+  assert.equal(dbUtils.sanitizeCsvCell('With "quotes"'), '"With ""quotes"""');
+  // Formula injection prefix neutralized with leading single quote
+  assert.equal(dbUtils.sanitizeCsvCell("=cmd|' /C calc'!A0"), '"\'=cmd|\' /C calc\'!A0"');
+  assert.equal(dbUtils.sanitizeCsvCell('+SUM(1,2)'), '"\'+SUM(1,2)"');
+  assert.equal(dbUtils.sanitizeCsvCell('-100'), '"\'-100"');
+  assert.equal(dbUtils.sanitizeCsvCell('@special'), '"\'@special"');
+
+  const csvRows = [
+    { id: 1, name: 'Alice', notes: '=1+1' },
+    { id: 2, name: 'Bob', notes: 'Safe text' },
+  ];
+  const exportedCsv = dbUtils.exportRowsToCsv(['id', 'name', 'notes'], csvRows);
+  assert.match(exportedCsv, /"id","name","notes"/);
+  assert.match(exportedCsv, /"1","Alice","'=1\+1"/);
+  assert.match(exportedCsv, /"2","Bob","Safe text"/);
+
+  // 8. exportRowsToJson & exportRowsToSqlInsert
+  const jsonExport = dbUtils.exportRowsToJson(csvRows, false);
+  assert.equal(jsonExport, JSON.stringify(csvRows));
+
+  const sqlInserts = dbUtils.exportRowsToSqlInsert('users', ['id', 'name'], [{ id: 10, name: "O'Conner" }], 'postgresql');
+  assert.equal(sqlInserts, `INSERT INTO "users" ("id", "name") VALUES (10, 'O''Conner');`);
+
+  // 9. formatDatabaseSize - Metrics formatting
+  assert.equal(dbUtils.formatDatabaseSize(0), '0 B');
+  assert.equal(dbUtils.formatDatabaseSize(1024), '1.0 KB');
+  assert.equal(dbUtils.formatDatabaseSize(1048576 * 2.5), '2.5 MB');
+  assert.equal(dbUtils.formatDatabaseSize(1073741824 * 10), '10.0 GB');
 });

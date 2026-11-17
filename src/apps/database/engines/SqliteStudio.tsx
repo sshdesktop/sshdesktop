@@ -34,6 +34,13 @@ import { CreateTableModal } from '../modals/CreateTableModal';
 import { AlterTableModal } from '../modals/AlterTableModal';
 import { RowEditorModal } from '../modals/RowEditorModal';
 import { RowCreateModal } from '../modals/RowCreateModal';
+import { ConfirmModal } from '../components/ConfirmModal';
+import {
+  escapeSqlIdentifier,
+  escapeSqlLiteral,
+  detectDestructiveQueryRisk,
+  DestructiveQueryAnalysis,
+} from '../database-utils';
 import {
   QueryTabBar,
   SqlEditorPanel,
@@ -107,6 +114,11 @@ export const SqliteStudio: React.FC<SqliteStudioProps> = ({ profile, onDisconnec
 
   const [structureCols, setStructureCols] = useState<ColumnDefinition[]>([]);
   const [indexes, setIndexes] = useState<IndexItem[]>([]);
+  const [destructiveWarning, setDestructiveWarning] = useState<{
+    isOpen: boolean;
+    query: string;
+    analysis: DestructiveQueryAnalysis;
+  } | null>(null);
 
   const activeQueryTab = queryTabs.find(t => t.id === activeTabId) || queryTabs[0];
 
@@ -175,7 +187,7 @@ export const SqliteStudio: React.FC<SqliteStudioProps> = ({ profile, onDisconnec
     setSelectedTable(tableName);
     setDataGrid(prev => ({ ...prev, table: tableName, loading: true, error: null }));
     try {
-      const q = `SELECT * FROM "${tableName}" LIMIT 100;`;
+      const q = `SELECT * FROM ${escapeSqlIdentifier(tableName, 'sqlite')} LIMIT 100;`;
       const res = await dbExecuteQuery(profile.id, q);
 
       setDataGrid({
@@ -220,7 +232,7 @@ export const SqliteStudio: React.FC<SqliteStudioProps> = ({ profile, onDisconnec
 
       // Load indexes for SQLite
       try {
-        const idxRes = await dbExecuteQuery(profile.id, `PRAGMA index_list("${tableName}");`);
+        const idxRes = await dbExecuteQuery(profile.id, `PRAGMA index_list(${escapeSqlLiteral(tableName, 'sqlite')});`);
         if (idxRes.rows) {
           setIndexes(idxRes.rows.map((r: any) => ({
             name: r.name,
@@ -312,13 +324,7 @@ export const SqliteStudio: React.FC<SqliteStudioProps> = ({ profile, onDisconnec
   };
 
   // ─── 4. Execute Query ─────────────────────────────────────────────
-  const handleExecuteQuery = async (overrideQuery?: string) => {
-    const q = (typeof overrideQuery === 'string' && overrideQuery.trim().length > 0)
-      ? overrideQuery.trim()
-      : activeQueryTab.query.trim();
-
-    if (!q) return;
-
+  const executeQueryCore = async (q: string) => {
     setIsExecuting(true);
     setQueryTabs(prev => prev.map(t => t.id === activeTabId ? { ...t, isExecuting: true, error: null } : t));
 
@@ -364,6 +370,28 @@ export const SqliteStudio: React.FC<SqliteStudioProps> = ({ profile, onDisconnec
     }
   };
 
+  const handleExecuteQuery = async (overrideQuery?: string, bypassRiskCheck = false) => {
+    const q = (typeof overrideQuery === 'string' && overrideQuery.trim().length > 0)
+      ? overrideQuery.trim()
+      : activeQueryTab.query.trim();
+
+    if (!q) return;
+
+    if (!bypassRiskCheck) {
+      const risk = detectDestructiveQueryRisk(q);
+      if (risk.isDestructive && (risk.riskLevel === 'critical' || risk.riskLevel === 'high')) {
+        setDestructiveWarning({
+          isOpen: true,
+          query: q,
+          analysis: risk,
+        });
+        return;
+      }
+    }
+
+    await executeQueryCore(q);
+  };
+
   // ─── 5. Table Actions ─────────────────────────────────────────────
   const handleDeleteRow = async (row: any) => {
     if (!selectedTable) return;
@@ -373,9 +401,11 @@ export const SqliteStudio: React.FC<SqliteStudioProps> = ({ profile, onDisconnec
       return;
     }
     const val = row[pkCol.name];
-    const whereVal = typeof val === 'number' ? val : `'${String(val).replace(/'/g, "''")}'`;
+    const tblId = escapeSqlIdentifier(selectedTable, 'sqlite');
+    const colId = escapeSqlIdentifier(pkCol.name, 'sqlite');
+    const whereVal = escapeSqlLiteral(val, 'sqlite');
     try {
-      await dbExecuteQuery(profile.id, `DELETE FROM "${selectedTable}" WHERE "${pkCol.name}" = ${whereVal};`);
+      await dbExecuteQuery(profile.id, `DELETE FROM ${tblId} WHERE ${colId} = ${whereVal};`);
       loadTableDataGrid(selectedTable);
     } catch (e: any) {
       alert(`Delete Error: ${e?.message || e}`);
@@ -384,7 +414,7 @@ export const SqliteStudio: React.FC<SqliteStudioProps> = ({ profile, onDisconnec
 
   const handleTruncateTable = async (tbl: string) => {
     try {
-      await dbExecuteQuery(profile.id, `DELETE FROM "${tbl}";`);
+      await dbExecuteQuery(profile.id, `DELETE FROM ${escapeSqlIdentifier(tbl, 'sqlite')};`);
       loadTableDataGrid(tbl);
     } catch (e: any) {
       alert(`Truncate Error: ${e?.message || e}`);
@@ -393,7 +423,7 @@ export const SqliteStudio: React.FC<SqliteStudioProps> = ({ profile, onDisconnec
 
   const handleDropTable = async (tbl: string) => {
     try {
-      await dbExecuteQuery(profile.id, `DROP TABLE IF EXISTS "${tbl}";`);
+      await dbExecuteQuery(profile.id, `DROP TABLE IF EXISTS ${escapeSqlIdentifier(tbl, 'sqlite')};`);
       loadSqliteSchema();
       if (selectedTable === tbl) setSelectedTable(null);
     } catch (e: any) {
@@ -405,7 +435,7 @@ export const SqliteStudio: React.FC<SqliteStudioProps> = ({ profile, onDisconnec
     const newName = prompt(`Enter new name for table "${tbl}":`, tbl);
     if (!newName || newName === tbl) return;
     try {
-      await dbExecuteQuery(profile.id, `ALTER TABLE "${tbl}" RENAME TO "${newName}";`);
+      await dbExecuteQuery(profile.id, `ALTER TABLE ${escapeSqlIdentifier(tbl, 'sqlite')} RENAME TO ${escapeSqlIdentifier(newName, 'sqlite')};`);
       loadSqliteSchema();
       if (selectedTable === tbl) setSelectedTable(newName);
     } catch (e: any) {
@@ -414,13 +444,14 @@ export const SqliteStudio: React.FC<SqliteStudioProps> = ({ profile, onDisconnec
   };
 
   const handleGenerateSql = (type: 'SELECT' | 'INSERT', tbl: string) => {
-    const cols = structureCols.map(c => `"${c.name}"`).join(', ') || '*';
+    const escTbl = escapeSqlIdentifier(tbl, 'sqlite');
+    const cols = structureCols.map(c => escapeSqlIdentifier(c.name, 'sqlite')).join(', ') || '*';
     let sql = '';
     if (type === 'SELECT') {
-      sql = `SELECT ${cols} FROM "${tbl}" LIMIT 100;`;
+      sql = `SELECT ${cols} FROM ${escTbl} LIMIT 100;`;
     } else {
       const placeholders = structureCols.map(() => '?').join(', ');
-      sql = `INSERT INTO "${tbl}" (${cols})\nVALUES (${placeholders});`;
+      sql = `INSERT INTO ${escTbl} (${cols})\nVALUES (${placeholders});`;
     }
 
     const newId = `tab-${Date.now()}`;
@@ -806,6 +837,25 @@ export const SqliteStudio: React.FC<SqliteStudioProps> = ({ profile, onDisconnec
           columns={structureCols}
           initialRow={rowToEdit}
           onSaved={() => loadTableDataGrid(selectedTable)}
+        />
+      )}
+
+      {destructiveWarning?.isOpen && (
+        <ConfirmModal
+          isOpen={destructiveWarning.isOpen}
+          title={destructiveWarning.analysis.operation || 'Confirm Destructive SQL'}
+          message={destructiveWarning.analysis.warningMessage || 'Are you sure you want to execute this destructive query?'}
+          details={destructiveWarning.query}
+          confirmLabel="Execute Destructive Query"
+          confirmStyle="danger"
+          danger={true}
+          onConfirm={() => {
+            const q = destructiveWarning.query;
+            setDestructiveWarning(null);
+            void handleExecuteQuery(q, true);
+          }}
+          onCancel={() => setDestructiveWarning(null)}
+          onClose={() => setDestructiveWarning(null)}
         />
       )}
     </div>

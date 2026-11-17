@@ -40,6 +40,13 @@ import { CreateTableModal } from '../modals/CreateTableModal';
 import { AlterTableModal } from '../modals/AlterTableModal';
 import { RowEditorModal } from '../modals/RowEditorModal';
 import { RowCreateModal } from '../modals/RowCreateModal';
+import { ConfirmModal } from '../components/ConfirmModal';
+import {
+  escapeSqlIdentifier,
+  escapeSqlLiteral,
+  detectDestructiveQueryRisk,
+  DestructiveQueryAnalysis,
+} from '../database-utils';
 import {
   QueryTabBar,
   SqlEditorPanel,
@@ -115,6 +122,11 @@ export const MysqlStudio: React.FC<MysqlStudioProps> = ({ profile, onDisconnect 
   const [structureCols, setStructureCols] = useState<ColumnDefinition[]>([]);
   const [indexes, setIndexes] = useState<IndexItem[]>([]);
   const [foreignKeys, setForeignKeys] = useState<ForeignKeyRelation[]>([]);
+  const [destructiveWarning, setDestructiveWarning] = useState<{
+    isOpen: boolean;
+    query: string;
+    analysis: DestructiveQueryAnalysis;
+  } | null>(null);
 
   const activeQueryTab = queryTabs.find(t => t.id === activeTabId) || queryTabs[0];
 
@@ -226,7 +238,7 @@ export const MysqlStudio: React.FC<MysqlStudioProps> = ({ profile, onDisconnect 
   const handleSelectDatabase = async (dbName: string) => {
     setCurrentDb(dbName);
     try {
-      await dbExecuteQuery(profile.id, `USE \`${dbName}\`;`);
+      await dbExecuteQuery(profile.id, `USE ${escapeSqlIdentifier(dbName, 'mysql')};`);
     } catch {
       // Ignore
     }
@@ -238,7 +250,7 @@ export const MysqlStudio: React.FC<MysqlStudioProps> = ({ profile, onDisconnect 
     setSelectedTable(tbl);
     setDataGrid(prev => ({ ...prev, table: tbl, loading: true, error: null }));
     try {
-      const q = `SELECT * FROM \`${tbl}\` LIMIT 100;`;
+      const q = `SELECT * FROM ${escapeSqlIdentifier(tbl, 'mysql')} LIMIT 100;`;
       const res = await dbExecuteQuery(profile.id, q);
       setDataGrid({
         table: tbl,
@@ -275,7 +287,7 @@ export const MysqlStudio: React.FC<MysqlStudioProps> = ({ profile, onDisconnect 
       })));
 
       // Query Indexes
-      const idxSql = `SHOW INDEX FROM \`${tbl}\`;`;
+      const idxSql = `SHOW INDEX FROM ${escapeSqlIdentifier(tbl, 'mysql')};`;
       const idxRes = await dbExecuteQuery(profile.id, idxSql);
       if (idxRes.rows) {
         setIndexes(idxRes.rows.map((r: any) => ({
@@ -365,13 +377,7 @@ export const MysqlStudio: React.FC<MysqlStudioProps> = ({ profile, onDisconnect 
   };
 
   // ─── 6. Execute Query (Selection or Full Buffer) ───────────────────
-  const handleExecuteQuery = async (overrideQuery?: string) => {
-    const q = (typeof overrideQuery === 'string' && overrideQuery.trim().length > 0)
-      ? overrideQuery.trim()
-      : activeQueryTab.query.trim();
-
-    if (!q) return;
-
+  const executeQueryCore = async (q: string) => {
     setIsExecuting(true);
     setQueryTabs(prev => prev.map(t => t.id === activeTabId ? { ...t, isExecuting: true, error: null } : t));
 
@@ -425,6 +431,28 @@ export const MysqlStudio: React.FC<MysqlStudioProps> = ({ profile, onDisconnect 
     }
   };
 
+  const handleExecuteQuery = async (overrideQuery?: string, bypassRiskCheck = false) => {
+    const q = (typeof overrideQuery === 'string' && overrideQuery.trim().length > 0)
+      ? overrideQuery.trim()
+      : activeQueryTab.query.trim();
+
+    if (!q) return;
+
+    if (!bypassRiskCheck) {
+      const risk = detectDestructiveQueryRisk(q);
+      if (risk.isDestructive && (risk.riskLevel === 'critical' || risk.riskLevel === 'high')) {
+        setDestructiveWarning({
+          isOpen: true,
+          query: q,
+          analysis: risk,
+        });
+        return;
+      }
+    }
+
+    await executeQueryCore(q);
+  };
+
   // ─── 7. Table Actions: Delete Row, Truncate, Drop, Rename ─────────
   const handleDeleteRow = async (row: any) => {
     if (!selectedTable) return;
@@ -434,9 +462,11 @@ export const MysqlStudio: React.FC<MysqlStudioProps> = ({ profile, onDisconnect 
       return;
     }
     const val = row[pkCol.name];
-    const whereVal = typeof val === 'number' ? val : `'${String(val).replace(/'/g, "''")}'`;
+    const tblId = escapeSqlIdentifier(selectedTable, 'mysql');
+    const colId = escapeSqlIdentifier(pkCol.name, 'mysql');
+    const whereVal = escapeSqlLiteral(val, 'mysql');
     try {
-      await dbExecuteQuery(profile.id, `DELETE FROM \`${selectedTable}\` WHERE \`${pkCol.name}\` = ${whereVal};`);
+      await dbExecuteQuery(profile.id, `DELETE FROM ${tblId} WHERE ${colId} = ${whereVal};`);
       loadTableDataGrid(selectedTable);
     } catch (e: any) {
       alert(`Delete Error: ${e?.message || e}`);
@@ -445,7 +475,7 @@ export const MysqlStudio: React.FC<MysqlStudioProps> = ({ profile, onDisconnect 
 
   const handleTruncateTable = async (tbl: string) => {
     try {
-      await dbExecuteQuery(profile.id, `TRUNCATE TABLE \`${tbl}\`;`);
+      await dbExecuteQuery(profile.id, `TRUNCATE TABLE ${escapeSqlIdentifier(tbl, 'mysql')};`);
       loadTableDataGrid(tbl);
     } catch (e: any) {
       alert(`Truncate Error: ${e?.message || e}`);
@@ -454,7 +484,7 @@ export const MysqlStudio: React.FC<MysqlStudioProps> = ({ profile, onDisconnect 
 
   const handleDropTable = async (tbl: string) => {
     try {
-      await dbExecuteQuery(profile.id, `DROP TABLE IF EXISTS \`${tbl}\`;`);
+      await dbExecuteQuery(profile.id, `DROP TABLE IF EXISTS ${escapeSqlIdentifier(tbl, 'mysql')};`);
       loadMysqlSchema();
       if (selectedTable === tbl) setSelectedTable(null);
     } catch (e: any) {
@@ -464,15 +494,17 @@ export const MysqlStudio: React.FC<MysqlStudioProps> = ({ profile, onDisconnect 
 
   const handleDropObject = async (name: string, type: 'table' | 'view' | 'procedure' | 'function' | 'trigger') => {
     try {
+      const escName = escapeSqlIdentifier(name, 'mysql');
+      const escTbl = escapeSqlIdentifier(selectedTable || 'table_name', 'mysql');
       const sql = type === 'procedure'
-        ? `DROP PROCEDURE IF EXISTS \`${name}\`;`
+        ? `DROP PROCEDURE IF EXISTS ${escName};`
         : type === 'function'
-        ? `DROP FUNCTION IF EXISTS \`${name}\`;`
+        ? `DROP FUNCTION IF EXISTS ${escName};`
         : type === 'trigger'
-        ? `DROP TRIGGER IF EXISTS \`${name}\`;`
+        ? `DROP TRIGGER IF EXISTS ${escName};`
         : type === 'view'
-        ? `DROP VIEW IF EXISTS \`${name}\`;`
-        : `DROP TABLE IF EXISTS \`${name}\`;`;
+        ? `DROP VIEW IF EXISTS ${escName};`
+        : `DROP TABLE IF EXISTS ${escName};`;
       await dbExecuteQuery(profile.id, sql);
       loadMysqlSchema();
       if (selectedTable === name) setSelectedTable(null);
@@ -886,6 +918,25 @@ export const MysqlStudio: React.FC<MysqlStudioProps> = ({ profile, onDisconnect 
           columns={structureCols}
           initialRow={rowToEdit}
           onSaved={() => loadTableDataGrid(selectedTable)}
+        />
+      )}
+
+      {destructiveWarning?.isOpen && (
+        <ConfirmModal
+          isOpen={destructiveWarning.isOpen}
+          title={destructiveWarning.analysis.operation || 'Confirm Destructive SQL'}
+          message={destructiveWarning.analysis.warningMessage || 'Are you sure you want to execute this destructive query?'}
+          details={destructiveWarning.query}
+          confirmLabel="Execute Destructive Query"
+          confirmStyle="danger"
+          danger={true}
+          onConfirm={() => {
+            const q = destructiveWarning.query;
+            setDestructiveWarning(null);
+            void handleExecuteQuery(q, true);
+          }}
+          onCancel={() => setDestructiveWarning(null)}
+          onClose={() => setDestructiveWarning(null)}
         />
       )}
 

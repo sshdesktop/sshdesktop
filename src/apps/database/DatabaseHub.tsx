@@ -17,6 +17,7 @@ import {
   Loader2
 } from 'lucide-react';
 import { DbConnectionProfile, DbEngine } from './types';
+import { validateProfilesArray } from './database-utils';
 import { ConnectModal } from './modals/ConnectModal';
 import { PostgresStudio } from './engines/PostgresStudio';
 import { MysqlStudio } from './engines/MysqlStudio';
@@ -109,15 +110,16 @@ export const DatabaseHub: React.FC = () => {
     try {
       const saved = localStorage.getItem('sshdesktop_db_profiles_v2') || localStorage.getItem('clouddesk_db_profiles_v2');
       if (saved) {
-        const parsed: DbConnectionProfile[] = JSON.parse(saved);
-        if (Array.isArray(parsed)) {
+        const parsed = JSON.parse(saved);
+        const validated = validateProfilesArray(parsed);
+        if (validated.valid && validated.profiles.length > 0) {
           // One-time migration: move any legacy plaintext secrets from localStorage into the vault
-          parsed.forEach((p) => {
+          validated.profiles.forEach((p) => {
             if (p.password || p.accessKeyId || p.secretAccessKey) {
               void saveProfileSecretsToVault(p);
             }
           });
-          const sanitized = parsed.map(stripProfileSecrets);
+          const sanitized = validated.profiles.map(stripProfileSecrets);
           localStorage.setItem('sshdesktop_db_profiles_v2', JSON.stringify(sanitized));
           localStorage.removeItem('clouddesk_db_profiles_v2');
           return sanitized;
@@ -210,10 +212,11 @@ export const DatabaseHub: React.FC = () => {
         }
         if (text) {
           const parsed = JSON.parse(text);
-          if (Array.isArray(parsed) && parsed.length > 0) {
+          const validated = validateProfilesArray(parsed);
+          if (validated.valid && validated.profiles.length > 0) {
             setProfiles(prev => {
               const map = new Map(prev.map(p => [p.id, stripProfileSecrets(p)]));
-              parsed.forEach((p: DbConnectionProfile) => map.set(p.id, stripProfileSecrets(p)));
+              validated.profiles.forEach((p: DbConnectionProfile) => map.set(p.id, stripProfileSecrets(p)));
               return Array.from(map.values());
             });
           }

@@ -13,9 +13,11 @@ import {
   Layers,
   FileCode2,
   HardDrive,
-  Network
+  Network,
+  Link2
 } from 'lucide-react';
 import { DbEngine, DbConnectionProfile } from '../types';
+import { parseDatabaseConnectionString } from '../database-utils';
 import { dbConnect, dbTestConnection } from '../../../lib/tauri-bridge';
 import { useConnectionStore } from '../../../lib/store';
 
@@ -83,6 +85,8 @@ export const ConnectModal: React.FC<ConnectModalProps> = ({
   const [isConnecting, setIsConnecting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [testSuccess, setTestSuccess] = useState<string | null>(null);
+  const [uriInput, setUriInput] = useState('');
+  const [uriNotice, setUriNotice] = useState<string | null>(null);
 
   if (!isOpen) return null;
 
@@ -97,6 +101,34 @@ export const ConnectModal: React.FC<ConnectModalProps> = ({
     else setSchema('');
     setErrorMessage(null);
     setTestSuccess(null);
+  };
+
+  const handleApplyUri = (rawUri: string) => {
+    setUriInput(rawUri);
+    if (!rawUri.trim()) {
+      setUriNotice(null);
+      return;
+    }
+    const parsed = parseDatabaseConnectionString(rawUri);
+    if (parsed && parsed.engine) {
+      handleEngineChange(parsed.engine);
+      if (parsed.host) setHost(parsed.host);
+      if (parsed.port) setPort(parsed.port);
+      if (parsed.username !== undefined) setUsername(parsed.username);
+      if (parsed.password !== undefined) setPassword(parsed.password);
+      if (parsed.database) setDatabase(parsed.database);
+      if (parsed.schema !== undefined) setSchema(parsed.schema);
+      if (parsed.useSsl !== undefined) setUseSsl(parsed.useSsl);
+      if (parsed.sslVerify !== undefined) setSslVerify(parsed.sslVerify);
+      if (parsed.sqlitePath) setSqlitePath(parsed.sqlitePath);
+      if (!name.trim()) {
+        setName(`${ENGINE_DEFAULTS[parsed.engine]?.label || parsed.engine} (${parsed.host || 'local'})`);
+      }
+      setUriNotice(`Parsed ${ENGINE_DEFAULTS[parsed.engine]?.label || parsed.engine} URI (${parsed.host}:${parsed.port}/${parsed.database})`);
+      setErrorMessage(null);
+    } else {
+      setUriNotice('Unrecognized URI format. Supports postgresql://, mysql://, redis://, mongodb://, mssql://, sqlite://');
+    }
   };
 
   const validateInputs = (): string | null => {
@@ -314,6 +346,40 @@ export const ConnectModal: React.FC<ConnectModalProps> = ({
               <div className="flex-1">{testSuccess}</div>
             </div>
           )}
+
+          {/* Quick Import from Connection URI */}
+          <div className="p-3 bg-white/[0.03] border border-white/10 rounded-xl space-y-2">
+            <div className="flex items-center justify-between">
+              <label className="text-xs font-medium text-gray-300 flex items-center gap-1.5">
+                <Link2 className="w-3.5 h-3.5 text-blue-400" />
+                <span>Quick Import from Connection URI</span>
+              </label>
+              <span className="text-[10px] text-gray-500 font-mono">postgres://, mysql://, redis://, mongodb://</span>
+            </div>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={uriInput}
+                onChange={(e) => handleApplyUri(e.target.value)}
+                placeholder="postgresql://user:pass@host:5432/dbname?sslmode=require"
+                className="flex-1 px-3 py-1.5 bg-black/40 border border-white/10 rounded-lg text-xs text-white placeholder-gray-500 font-mono focus:outline-none focus:ring-1 focus:ring-blue-500"
+              />
+              {uriInput && (
+                <button
+                  type="button"
+                  onClick={() => handleApplyUri('')}
+                  className="px-2 py-1 text-xs text-gray-400 hover:text-white bg-white/5 hover:bg-white/10 rounded-lg transition-colors"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+            {uriNotice && (
+              <div className="text-[11px] text-blue-300/90 font-mono px-1">
+                {uriNotice}
+              </div>
+            )}
+          </div>
 
           {/* Profile Name */}
           <div>
