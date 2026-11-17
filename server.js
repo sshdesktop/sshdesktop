@@ -4105,23 +4105,61 @@ curl -4s --connect-timeout 2 https://api.ipify.org 2>/dev/null || curl -4s --con
       if (!entry) return '';
       const lines = validateInt(args?.lines ?? 100, 1, 10000, 'lines');
       const unit = args?.unit ? `-u ${shellQuote(validateSafeToken(args.unit, /^[A-Za-z0-9@._:-]+$/, 'unit'))}` : '';
-      const res = await runRemoteExec(entry.client, `journalctl --no-pager -n ${lines} ${unit} 2>&1`);
-      return res.stdout || res.stderr;
+      let priorityFlag = '';
+      if (args?.priority) {
+        const cleanPri = String(args.priority).trim().toLowerCase();
+        const validPri = ['emerg', 'alert', 'crit', 'err', 'warning', 'notice', 'info', 'debug', '0', '1', '2', '3', '4', '5', '6', '7'];
+        if (validPri.includes(cleanPri)) {
+          priorityFlag = `-p ${shellQuote(cleanPri)}`;
+        }
+      }
+      let sinceFlag = '';
+      if (args?.since && typeof args.since === 'string') {
+        const cleanSince = args.since.trim();
+        if (cleanSince.length <= 64 && !/[\r\n\0`$]/.test(cleanSince)) {
+          sinceFlag = `--since ${shellQuote(cleanSince)}`;
+        }
+      }
+      let grepFlag = '';
+      if (args?.grep && typeof args.grep === 'string') {
+        const cleanGrep = args.grep.trim();
+        if (cleanGrep.length <= 256 && !/[\r\n\0`$]/.test(cleanGrep)) {
+          grepFlag = `-g ${shellQuote(cleanGrep)}`;
+        }
+      }
+      const bootFlag = args?.boot ? '-b' : '';
+      const cmd = `journalctl --no-pager -n ${lines} ${bootFlag} ${unit} ${priorityFlag} ${sinceFlag} ${grepFlag} 2>&1`.replace(/\s+/g, ' ').trim();
+      const res = await runRemoteExec(entry.client, cmd);
+      const out = (res.stdout || res.stderr || '').trim();
+      if (!out) {
+        const target = args?.unit || 'system';
+        return `-- No journal entries found for ${target} --`;
+      }
+      return out;
     }
 
     case 'logs_file': {
       if (!entry) return '';
       const lines = validateInt(args?.lines ?? 100, 1, 10000, 'lines');
       if (!args?.path || typeof args.path !== 'string') throw new Error('Invalid log file path');
-      const res = await runRemoteExec(entry.client, `tail -n ${lines} -- ${shellQuote(args.path)} 2>&1`);
-      return res.stdout || res.stderr;
+      const p = args.path.trim();
+      if (!p.startsWith('/') || p.length > 4096 || /[\r\n\0\x00-\x1f\x7f]/.test(p)) {
+        throw new Error('Path must be absolute, at most 4096 characters, and contain no control characters.');
+      }
+      const res = await runRemoteExec(entry.client, `tail -n ${lines} -- ${shellQuote(p)} 2>&1`);
+      const out = (res.stdout || res.stderr || '').trim();
+      if (!out && res.code === 0) {
+        return `(File '${p}' is empty)`;
+      }
+      return out;
     }
 
     case 'logs_dmesg': {
       if (!entry) return '';
       const lines = validateInt(args?.lines ?? 100, 1, 10000, 'lines');
-      const res = await runRemoteExec(entry.client, `dmesg -T 2>/dev/null | tail -n ${lines}`);
-      return res.stdout || res.stderr;
+      // Try dmesg -T first; fallback to journalctl -k if kernel.dmesg_restrict=1
+      const res = await runRemoteExec(entry.client, `dmesg -T 2>/dev/null | tail -n ${lines} || journalctl -k -n ${lines} --no-pager 2>&1`);
+      return (res.stdout || res.stderr || '').trim();
     }
 
     // ==========================================

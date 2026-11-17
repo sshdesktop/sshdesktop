@@ -832,16 +832,23 @@ export async function cronRollback(connId: string): Promise<string> {
   return safeInvoke<string>('cron_rollback', { connId }, 'Crontab restored from previous snapshot.');
 }
 
-export async function logsJournal(connId: string, unit?: string, lines: number = 100): Promise<string> {
-  return safeInvoke<string>('logs_journal', { connId, unit, lines }, '');
+export async function logsJournal(
+  connId: string,
+  unit?: string,
+  lines: number = 100,
+  priority?: string,
+  since?: string,
+  boot?: boolean
+): Promise<string> {
+  return safeInvoke<string>('logs_journal', { connId, unit, lines, priority, since, boot }, '');
 }
 
-export async function logsFile(connId: string, path: string): Promise<string> {
-  return safeInvoke<string>('logs_file', { connId, path }, '');
+export async function logsFile(connId: string, path: string, lines: number = 200): Promise<string> {
+  return safeInvoke<string>('logs_file', { connId, path, lines }, '');
 }
 
-export async function logsDmesg(connId: string): Promise<string> {
-  return safeInvoke<string>('logs_dmesg', { connId }, '');
+export async function logsDmesg(connId: string, lines: number = 200): Promise<string> {
+  return safeInvoke<string>('logs_dmesg', { connId, lines }, '');
 }
 
 export interface FirewallStatusInfo {

@@ -3,28 +3,31 @@ import {
   ScrollText, Play, Pause, Trash2, Download, Search, Filter, ArrowDown, 
   RefreshCw, FileText, Server, AlertCircle, AlertTriangle, Shield, Check, 
   Copy, Terminal, Info, CheckCircle2, X, ChevronRight, FolderOpen, Zap, 
-  Sliders, ArrowUpRight, Flame, Database, Globe, Layers, Eye
+  Sliders, ArrowUpRight, Flame, Database, Globe, Layers, Eye, Code,
+  Clock, Hash, FileSpreadsheet, FileJson, Bug, Activity
 } from 'lucide-react';
 import { logsJournal, logsFile, logsDmesg, sshExec } from '../../lib/tauri-bridge';
 import { useConnectionStore } from '../../lib/store';
 import { useUserPrivilege } from '../../lib/permissions';
 import PermissionAlertBanner from '../../components/PermissionAlertBanner';
 import { redactSensitiveLogText } from '../../lib/security-utils';
-
-interface LogEntry {
-  id: string;
-  timestamp: string;
-  level: 'info' | 'warn' | 'error' | 'debug';
-  subsystem: string;
-  pid?: string;
-  message: string;
-  raw: string;
-}
+import {
+  LogEntry,
+  LogSeverity,
+  parseLogLine,
+  filterLogEntries,
+  computeLogTelemetry,
+  validateLogFilePath,
+  exportLogsToJson,
+  exportLogsToCsv,
+  exportLogsToPlaintext,
+  buildTailLogCommand
+} from './logs-utils';
 
 interface LogSourceItem {
   id: string;
   name: string;
-  category: 'system' | 'services' | 'security' | 'custom';
+  category: 'system' | 'services' | 'security' | 'web' | 'database';
   icon: React.ElementType;
   path?: string;
   unit?: string;
@@ -32,90 +35,71 @@ interface LogSourceItem {
 }
 
 const PRESET_SOURCES: LogSourceItem[] = [
+  // System
   { id: 'journalctl', name: 'Unified Systemd', category: 'system', icon: Layers, desc: 'Real-time Linux systemd journal logs' },
-  { id: 'dmesg', name: 'Kernel Ring Buffer (dmesg)', category: 'system', icon: Terminal, desc: 'Hardware & kernel level diagnostic events' },
-  { id: 'syslog', name: 'System Log (/var/log/syslog)', category: 'system', icon: FileText, path: '/var/log/syslog', desc: 'General system messages and daemon activities' },
-  { id: 'auth', name: 'SSH & Auth (/var/log/auth.log)', category: 'security', icon: Shield, path: '/var/log/auth.log', desc: 'User authentications, sudo commands & SSH sessions' },
+  { id: 'dmesg', name: 'Kernel Ring Buffer', category: 'system', icon: Terminal, desc: 'Hardware & kernel level diagnostic events' },
   { id: 'boot', name: 'Current Boot (journalctl -b)', category: 'system', icon: Zap, desc: 'Boot sequence initialization logs' },
-  { id: 'nginx_access', name: 'Nginx Access Log', category: 'services', icon: Globe, path: '/var/log/nginx/access.log', desc: 'HTTP request headers, client IPs & response status' },
-  { id: 'nginx_error', name: 'Nginx Error Log', category: 'services', icon: AlertTriangle, path: '/var/log/nginx/error.log', desc: 'Web server connection warnings & failures' },
+  { id: 'syslog', name: 'System Log (/var/log/syslog)', category: 'system', icon: FileText, path: '/var/log/syslog', desc: 'General system messages and daemon activities' },
+  
+  // Security
+  { id: 'auth', name: 'SSH & Auth (/var/log/auth.log)', category: 'security', icon: Shield, path: '/var/log/auth.log', desc: 'User logins, sudo commands & SSH sessions' },
+  { id: 'fail2ban', name: 'Fail2ban Jail Log', category: 'security', icon: Shield, path: '/var/log/fail2ban.log', desc: 'IP bans and brute-force mitigation' },
+  { id: 'ufw', name: 'UFW Firewall Log', category: 'security', icon: Shield, path: '/var/log/ufw.log', desc: 'Blocked packet drops and firewall events' },
+  
+  // Web & Reverse Proxies
+  { id: 'nginx_access', name: 'Nginx Access Log', category: 'web', icon: Globe, path: '/var/log/nginx/access.log', desc: 'HTTP request headers, client IPs & status' },
+  { id: 'nginx_error', name: 'Nginx Error Log', category: 'web', icon: AlertTriangle, path: '/var/log/nginx/error.log', desc: 'Web server connection warnings & failures' },
+  { id: 'apache_access', name: 'Apache Access Log', category: 'web', icon: Globe, path: '/var/log/apache2/access.log', desc: 'Apache HTTP request logs' },
+  { id: 'apache_error', name: 'Apache Error Log', category: 'web', icon: AlertTriangle, path: '/var/log/apache2/error.log', desc: 'Apache runtime error messages' },
+
+  // Daemons & Databases
   { id: 'docker', name: 'Docker Daemon Service', category: 'services', icon: Layers, unit: 'docker', desc: 'Container engine startup and execution logs' },
   { id: 'cron', name: 'Cron Scheduled Jobs', category: 'services', icon: ScrollText, unit: 'cron', desc: 'Automated crontab execution history' },
+  { id: 'redis', name: 'Redis Key-Value Store', category: 'database', icon: Database, path: '/var/log/redis/redis-server.log', desc: 'Redis server snapshots and commands' },
+  { id: 'postgresql', name: 'PostgreSQL Server', category: 'database', icon: Database, path: '/var/log/postgresql/postgresql.log', desc: 'Database engine queries and errors' },
+  { id: 'mysql', name: 'MySQL / MariaDB', category: 'database', icon: Database, path: '/var/log/mysql/error.log', desc: 'Database crash recovery and warnings' }
 ];
 
 const MAX_LOG_LINES = 5000;
-
-function parseLogLine(line: string, idx: number): LogEntry {
-  const trimmed = line.trim();
-  let level: 'info' | 'warn' | 'error' | 'debug' = 'info';
-  const lower = trimmed.toLowerCase();
-
-  if (lower.includes('err') || lower.includes('failed') || lower.includes('fatal') || lower.includes('crit') || lower.includes('panic') || lower.includes('segfault')) {
-    level = 'error';
-  } else if (lower.includes('warn') || lower.includes('conflict') || lower.includes('deprecated') || lower.includes('timeout')) {
-    level = 'warn';
-  } else if (lower.includes('debug') || lower.includes('trace')) {
-    level = 'debug';
-  }
-
-  // Common syslog / journalctl format: "Month Day HH:MM:SS host unit[pid]: message"
-  const syslogMatch = trimmed.match(/^([A-Z][a-z]{2}\s+\d+\s+\d+:\d+:\d+)\s+(\S+)\s+([^:\[]+)(?:\[(\d+)\])?:\s*(.*)$/);
-  if (syslogMatch) {
-    return {
-      id: `${Date.now()}-${idx}`,
-      timestamp: syslogMatch[1],
-      level,
-      subsystem: syslogMatch[3],
-      pid: syslogMatch[4],
-      message: syslogMatch[5],
-      raw: trimmed
-    };
-  }
-
-  // Systemd iso timestamp format: "2026-10-02T15:20:00+0000 host unit[pid]: message"
-  const isoMatch = trimmed.match(/^(\d{4}-\d{2}-\d{2}T[\d:]+)\S*\s+\S+\s+([^:\[]+)(?:\[(\d+)\])?:\s*(.*)$/);
-  if (isoMatch) {
-    return {
-      id: `${Date.now()}-${idx}`,
-      timestamp: isoMatch[1].replace('T', ' '),
-      level,
-      subsystem: isoMatch[2],
-      pid: isoMatch[3],
-      message: isoMatch[4],
-      raw: trimmed
-    };
-  }
-
-  // Fallback split
-  return {
-    id: `${Date.now()}-${idx}`,
-    timestamp: new Date().toLocaleTimeString(),
-    level,
-    subsystem: 'system',
-    message: trimmed,
-    raw: trimmed
-  };
-}
 
 export default function LogViewer() {
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [selectedLog, setSelectedLog] = useState<LogEntry | null>(null);
   const [isStreaming, setIsStreaming] = useState(true);
-  const [filterLevel, setFilterLevel] = useState<'all' | 'error' | 'warn' | 'info' | 'debug'>('all');
+  const [filterLevel, setFilterLevel] = useState<'all' | LogSeverity>('all');
   const [activeSourceId, setActiveSourceId] = useState<string>('journalctl');
   const [customPath, setCustomPath] = useState('');
   const [showCustomModal, setShowCustomModal] = useState(false);
+  const [customPathError, setCustomPathError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
+  const [isRegex, setIsRegex] = useState(false);
+  const [selectedSubsystem, setSelectedSubsystem] = useState<string>('all');
+  const [excludePattern, setExcludePattern] = useState('');
   const [autoScroll, setAutoScroll] = useState(true);
   const [tailLines, setTailLines] = useState<number>(200);
+  const [journalSince, setJournalSince] = useState<string>('all');
   const [redactSecrets, setRedactSecrets] = useState<boolean>(true);
   const [loading, setLoading] = useState(false);
-  const [copiedNotification, setCopiedNotification] = useState(false);
+  const [copiedNotification, setCopiedNotification] = useState<string | null>(null);
+  const [showExportMenu, setShowExportMenu] = useState(false);
+  const [refreshIntervalSec, setRefreshIntervalSec] = useState<number>(5);
 
   const scrollRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const isFetchingRef = useRef(false);
   const activeConnId = useConnectionStore(s => s.activeConnectionId) || 'default';
-  const { hasSudo, isRoot, username } = useUserPrivilege();
+  const { username } = useUserPrivilege();
+
+  // Test regex validity
+  const regexError = useMemo(() => {
+    if (!search || !isRegex) return null;
+    try {
+      new RegExp(search);
+      return null;
+    } catch (e: any) {
+      return e.message || 'Invalid Regular Expression';
+    }
+  }, [search, isRegex]);
 
   // Fetch Logs from Server
   const fetchLogs = useCallback(async () => {
@@ -126,21 +110,25 @@ export default function LogViewer() {
       let raw = '';
 
       if (activeSourceId === 'journalctl') {
-        raw = await logsJournal(activeConnId, undefined, tailLines);
+        const sinceVal = journalSince === '15m' ? '15 minutes ago'
+          : journalSince === '1h' ? '1 hour ago'
+          : journalSince === '24h' ? '24 hours ago'
+          : undefined;
+        raw = await logsJournal(activeConnId, undefined, tailLines, undefined, sinceVal);
       } else if (activeSourceId === 'dmesg') {
-        raw = await logsDmesg(activeConnId);
+        raw = await logsDmesg(activeConnId, tailLines);
       } else if (activeSourceId === 'boot') {
-        const res = await sshExec(activeConnId, `journalctl -b -n ${tailLines} --no-pager`);
-        raw = res.stdout || '';
+        raw = await logsJournal(activeConnId, undefined, tailLines, undefined, undefined, true);
       } else if (selectedSource?.unit) {
         raw = await logsJournal(activeConnId, selectedSource.unit, tailLines);
       } else if (selectedSource?.path) {
-        raw = await logsFile(activeConnId, selectedSource.path);
+        raw = await logsFile(activeConnId, selectedSource.path, tailLines);
       } else if (customPath) {
-        const safeLines = Math.max(1, Math.min(10000, Math.floor(Number(tailLines) || 100)));
-        const qPath = `'${String(customPath).replace(/'/g, "'\\''")}'`;
-        const res = await sshExec(activeConnId, `tail -n ${safeLines} -- ${qPath}`);
-        raw = res.stdout || '';
+        const v = validateLogFilePath(customPath);
+        if (!v.valid) {
+          throw new Error(v.error);
+        }
+        raw = await logsFile(activeConnId, customPath.trim(), tailLines);
       }
 
       if (raw && raw.trim().length > 0) {
@@ -148,13 +136,20 @@ export default function LogViewer() {
         const cap = Math.min(tailLines, MAX_LOG_LINES);
         const parsed = lines.slice(-cap).map((l, i) => parseLogLine(l, i));
         setLogs(parsed);
+
+        // Keep selectedLog synchronized if it exists in the new payload
+        setSelectedLog(prevSelected => {
+          if (!prevSelected) return null;
+          const match = parsed.find(p => p.id === prevSelected.id);
+          return match || prevSelected;
+        });
       } else if (!raw) {
         setLogs([]);
       }
     } catch (err: any) {
       console.warn('Failed to fetch logs:', err);
       const errStr = String(err?.message || err);
-      if (errStr.includes('Permission denied') || errStr.includes('permission denied')) {
+      if (errStr.toLowerCase().includes('permission denied')) {
         setLogs([{
           id: 'perm-err',
           timestamp: new Date().toLocaleTimeString(),
@@ -167,7 +162,7 @@ export default function LogViewer() {
     } finally {
       isFetchingRef.current = false;
     }
-  }, [activeConnId, activeSourceId, customPath, tailLines]);
+  }, [activeConnId, activeSourceId, customPath, tailLines, journalSince, username]);
 
   // Initial load
   useEffect(() => {
@@ -177,13 +172,13 @@ export default function LogViewer() {
 
   // Live polling when streaming is active
   useEffect(() => {
-    if (!isStreaming) return;
+    if (!isStreaming || refreshIntervalSec <= 0) return;
     const interval = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       fetchLogs();
-    }, 5000);
+    }, refreshIntervalSec * 1000);
     return () => clearInterval(interval);
-  }, [isStreaming, fetchLogs]);
+  }, [isStreaming, refreshIntervalSec, fetchLogs]);
 
   // Auto-scroll to bottom
   useEffect(() => {
@@ -192,42 +187,105 @@ export default function LogViewer() {
     }
   }, [logs, autoScroll]);
 
+  // Keyboard Shortcuts: Ctrl+R (refresh), Ctrl+F (search), Ctrl+L (clear), Space (stream toggle), Escape (clear selection)
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      // Skip if typing in an input
+      const target = e.target as HTMLElement;
+      const isInput = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT');
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'r') {
+        e.preventDefault();
+        setLoading(true);
+        fetchLogs().finally(() => setLoading(false));
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'l') {
+        e.preventDefault();
+        setLogs([]);
+        setSelectedLog(null);
+      } else if (e.key === 'Escape') {
+        if (showCustomModal) {
+          setShowCustomModal(false);
+        } else if (selectedLog) {
+          setSelectedLog(null);
+        } else if (search) {
+          setSearch('');
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [fetchLogs, showCustomModal, selectedLog, search]);
+
+  // Available unique subsystems for filtering
+  const availableSubsystems = useMemo(() => {
+    const subs = new Set<string>();
+    for (const log of logs) {
+      if (log.subsystem && log.subsystem !== 'system') {
+        subs.add(log.subsystem);
+      }
+    }
+    return Array.from(subs).sort();
+  }, [logs]);
+
   // Filtered Logs
   const filtered = useMemo(() => {
-    return logs.filter(log => {
-      const matchesLevel = filterLevel === 'all' || log.level === filterLevel;
-      const matchesSearch = !search || 
-        log.message.toLowerCase().includes(search.toLowerCase()) || 
-        log.subsystem.toLowerCase().includes(search.toLowerCase()) ||
-        (log.pid && log.pid.includes(search));
-      return matchesLevel && matchesSearch;
+    return filterLogEntries(logs, {
+      level: filterLevel,
+      search,
+      isRegex,
+      subsystem: selectedSubsystem,
+      exclude: excludePattern
     });
-  }, [logs, filterLevel, search]);
+  }, [logs, filterLevel, search, isRegex, selectedSubsystem, excludePattern]);
 
-  // Error and Warning counts for stats banner
-  const errorCount = useMemo(() => logs.filter(l => l.level === 'error').length, [logs]);
-  const warnCount = useMemo(() => logs.filter(l => l.level === 'warn').length, [logs]);
+  // Real-time Telemetry & Anomaly Analytics
+  const telemetry = useMemo(() => computeLogTelemetry(logs), [logs]);
 
-  // Export Log File
-  const handleExportLogs = () => {
-    const fmt = (s: string) => (redactSecrets ? redactSensitiveLogText(s) : s);
-    const textContent = filtered.map(l => `[${l.timestamp}] [${l.level.toUpperCase()}] ${l.subsystem}${l.pid ? `[${l.pid}]` : ''}: ${fmt(l.message)}`).join('\n');
-    const blob = new Blob([textContent], { type: 'text/plain;charset=utf-8' });
+  // Export handlers
+  const handleExportJson = () => {
+    const jsonStr = exportLogsToJson(activeConnId, filtered, redactSecrets);
+    downloadFile(jsonStr, `logs-${activeSourceId}-${Date.now()}.json`, 'application/json');
+    setShowExportMenu(false);
+  };
+
+  const handleExportCsv = () => {
+    const csvStr = exportLogsToCsv(filtered, redactSecrets);
+    downloadFile(csvStr, `logs-${activeSourceId}-${Date.now()}.csv`, 'text/csv');
+    setShowExportMenu(false);
+  };
+
+  const handleExportLogFile = () => {
+    const logStr = exportLogsToPlaintext(filtered, redactSecrets);
+    downloadFile(logStr, `server-console-${activeSourceId}-${Date.now()}.log`, 'text/plain');
+    setShowExportMenu(false);
+  };
+
+  const downloadFile = (content: string, filename: string, mime: string) => {
+    const blob = new Blob([content], { type: `${mime};charset=utf-8` });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `server-console-${activeSourceId}-${Date.now()}.log`;
+    a.download = filename;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
+    showCopyToast(`Exported ${filename}`);
+  };
+
+  const showCopyToast = (msg: string) => {
+    setCopiedNotification(msg);
+    setTimeout(() => setCopiedNotification(null), 2200);
   };
 
   // Copy Selected Log
-  const handleCopyLog = (text: string) => {
+  const handleCopyLog = (text: string, label: string = 'Copied to clipboard') => {
     navigator.clipboard.writeText(redactSecrets ? redactSensitiveLogText(text) : text);
-    setCopiedNotification(true);
-    setTimeout(() => setCopiedNotification(false), 2000);
+    showCopyToast(label);
   };
 
   return (
@@ -241,7 +299,7 @@ export default function LogViewer() {
         <div className="fixed top-12 right-6 z-50 animate-in fade-in slide-in-from-top-4 duration-300">
           <div className="px-4 py-2 rounded-2xl shadow-2xl backdrop-blur-xl border border-emerald-500/40 bg-emerald-950/85 text-emerald-200 text-xs font-medium flex items-center space-x-2">
             <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-            <span>Copied to clipboard</span>
+            <span>{copiedNotification}</span>
           </div>
         </div>
       )}
@@ -258,11 +316,11 @@ export default function LogViewer() {
             <div className="flex items-center space-x-2">
               <span className="text-sm font-semibold tracking-tight text-white">Console Log Studio</span>
               <span className="flex items-center space-x-1 px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-[10px] text-emerald-400 font-medium">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                <span>Live Feed</span>
+                <span className={`w-1.5 h-1.5 rounded-full ${isStreaming ? 'bg-emerald-400 animate-pulse' : 'bg-gray-400'}`} />
+                <span>{isStreaming ? 'Live Feed' : 'Paused'}</span>
               </span>
             </div>
-            <p className="text-[11px] text-gray-400 leading-none mt-0.5">macOS Unified System & Kernel Log Inspector</p>
+            <p className="text-[11px] text-gray-400 leading-none mt-0.5">Enterprise Systemd Journal & Daemon Telemetry</p>
           </div>
         </div>
 
@@ -276,7 +334,7 @@ export default function LogViewer() {
                 : 'text-gray-400 hover:text-white hover:bg-white/5'
             }`}
           >
-            All Logs ({logs.length})
+            All ({telemetry.total})
           </button>
 
           <button
@@ -290,7 +348,7 @@ export default function LogViewer() {
             <span className="w-2 h-2 rounded-full bg-rose-500" />
             <span>Errors</span>
             <span className={`px-1.5 py-0.2 rounded-full text-[10px] ${filterLevel === 'error' ? 'bg-white/20' : 'bg-rose-500/20 text-rose-300'}`}>
-              {errorCount}
+              {telemetry.errorCount}
             </span>
           </button>
 
@@ -305,7 +363,7 @@ export default function LogViewer() {
             <span className="w-2 h-2 rounded-full bg-amber-500" />
             <span>Warnings</span>
             <span className={`px-1.5 py-0.2 rounded-full text-[10px] ${filterLevel === 'warn' ? 'bg-white/20' : 'bg-amber-500/20 text-amber-300'}`}>
-              {warnCount}
+              {telemetry.warnCount}
             </span>
           </button>
 
@@ -318,7 +376,19 @@ export default function LogViewer() {
             }`}
           >
             <span className="w-2 h-2 rounded-full bg-sky-400" />
-            <span>Info</span>
+            <span>Info ({telemetry.infoCount})</span>
+          </button>
+
+          <button
+            onClick={() => setFilterLevel('debug')}
+            className={`px-3 py-1.5 rounded-xl text-xs font-medium transition-all flex items-center space-x-1.5 ${
+              filterLevel === 'debug'
+                ? 'bg-purple-600 text-white shadow-md shadow-purple-600/30 font-semibold'
+                : 'text-gray-400 hover:text-purple-400 hover:bg-white/5'
+            }`}
+          >
+            <span className="w-2 h-2 rounded-full bg-purple-400" />
+            <span>Debug ({telemetry.debugCount})</span>
           </button>
         </div>
 
@@ -332,10 +402,29 @@ export default function LogViewer() {
                 ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border-amber-500/40 shadow-sm'
                 : 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border-emerald-500/40 shadow-sm'
             }`}
+            title="Toggle live log streaming (Space)"
           >
             {isStreaming ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 fill-current" />}
-            <span>{isStreaming ? 'Pause Stream' : 'Live Stream'}</span>
+            <span>{isStreaming ? 'Pause' : 'Stream'}</span>
           </button>
+
+          {/* Timeframe selector (for systemd journal) */}
+          {activeSourceId === 'journalctl' && (
+            <select
+              value={journalSince}
+              onChange={e => {
+                setJournalSince(e.target.value);
+                setTimeout(() => fetchLogs(), 50);
+              }}
+              className="bg-[#1e1e2e] border border-white/10 rounded-xl px-2.5 py-1.5 text-xs text-gray-300 focus:outline-none cursor-pointer"
+              title="Filter journalctl by timeframe (--since)"
+            >
+              <option value="all">All Recent</option>
+              <option value="15m">Last 15 min</option>
+              <option value="1h">Last 1 hour</option>
+              <option value="24h">Last 24 hours</option>
+            </select>
+          )}
 
           {/* Lines Tail Selector */}
           <select
@@ -345,7 +434,7 @@ export default function LogViewer() {
               setTimeout(() => fetchLogs(), 50);
             }}
             className="bg-[#1e1e2e] border border-white/10 rounded-xl px-2.5 py-1.5 text-xs text-gray-300 focus:outline-none cursor-pointer"
-            title="Max log lines to retain"
+            title="Max log lines to fetch (-n)"
           >
             <option value={100}>100 lines</option>
             <option value={200}>200 lines</option>
@@ -354,6 +443,20 @@ export default function LogViewer() {
             <option value={2000}>2000 lines</option>
           </select>
 
+          {/* Refresh Interval Selector */}
+          <select
+            value={refreshIntervalSec}
+            onChange={e => setRefreshIntervalSec(Number(e.target.value))}
+            className="bg-[#1e1e2e] border border-white/10 rounded-xl px-2.5 py-1.5 text-xs text-gray-300 focus:outline-none cursor-pointer"
+            title="Polling Refresh Frequency"
+          >
+            <option value={2}>Every 2s</option>
+            <option value={5}>Every 5s</option>
+            <option value={10}>Every 10s</option>
+            <option value={30}>Every 30s</option>
+          </select>
+
+          {/* Secret Redaction Toggle */}
           <button
             onClick={() => setRedactSecrets(prev => !prev)}
             className={`flex items-center space-x-1 px-2.5 py-1.5 rounded-xl text-xs font-medium border transition-all cursor-pointer ${
@@ -364,17 +467,45 @@ export default function LogViewer() {
             title="Mask bearer tokens, passwords, AWS keys, and private keys in log display and exports"
           >
             <Shield className="w-3.5 h-3.5" />
-            <span>{redactSecrets ? 'Secrets Redacted' : 'Raw Unredacted'}</span>
+            <span className="hidden sm:inline">{redactSecrets ? 'Redacted' : 'Raw'}</span>
           </button>
 
-          {/* Export / Download */}
-          <button
-            onClick={handleExportLogs}
-            className="p-2 bg-white/5 hover:bg-white/10 active:scale-95 text-gray-300 hover:text-white rounded-xl transition-all border border-white/10"
-            title="Download Logs as File"
-          >
-            <Download className="w-3.5 h-3.5" />
-          </button>
+          {/* Export Dropdown Menu */}
+          <div className="relative">
+            <button
+              onClick={() => setShowExportMenu(!showExportMenu)}
+              className="p-2 bg-white/5 hover:bg-white/10 active:scale-95 text-gray-300 hover:text-white rounded-xl transition-all border border-white/10 flex items-center space-x-1"
+              title="Export Log Records"
+            >
+              <Download className="w-3.5 h-3.5" />
+            </button>
+
+            {showExportMenu && (
+              <div className="absolute right-0 mt-2 w-48 bg-[#1e1e2e] border border-white/15 rounded-2xl shadow-2xl p-1.5 z-40 animate-in fade-in zoom-in-95 duration-150">
+                <button
+                  onClick={handleExportJson}
+                  className="w-full text-left px-3 py-2 rounded-xl text-xs hover:bg-white/10 flex items-center space-x-2.5 text-gray-200"
+                >
+                  <FileJson className="w-4 h-4 text-amber-400" />
+                  <span>Export as JSON</span>
+                </button>
+                <button
+                  onClick={handleExportCsv}
+                  className="w-full text-left px-3 py-2 rounded-xl text-xs hover:bg-white/10 flex items-center space-x-2.5 text-gray-200"
+                >
+                  <FileSpreadsheet className="w-4 h-4 text-emerald-400" />
+                  <span>Export as CSV</span>
+                </button>
+                <button
+                  onClick={handleExportLogFile}
+                  className="w-full text-left px-3 py-2 rounded-xl text-xs hover:bg-white/10 flex items-center space-x-2.5 text-gray-200"
+                >
+                  <FileText className="w-4 h-4 text-blue-400" />
+                  <span>Export as .log File</span>
+                </button>
+              </div>
+            )}
+          </div>
 
           {/* Clear Buffer */}
           <button
@@ -383,7 +514,7 @@ export default function LogViewer() {
               setSelectedLog(null);
             }}
             className="p-2 bg-white/5 hover:bg-white/10 active:scale-95 text-gray-300 hover:text-rose-400 rounded-xl transition-all border border-white/10"
-            title="Clear Current Log Buffer"
+            title="Clear Current View Buffer (Ctrl+L)"
           >
             <Trash2 className="w-3.5 h-3.5" />
           </button>
@@ -396,7 +527,7 @@ export default function LogViewer() {
             }}
             disabled={loading}
             className="p-2 bg-white/5 hover:bg-white/10 active:scale-95 text-gray-300 hover:text-white rounded-xl transition-all border border-white/10"
-            title="Refresh Logs Now"
+            title="Refresh Logs Now (Ctrl+R)"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-blue-400' : ''}`} />
           </button>
@@ -410,10 +541,13 @@ export default function LogViewer() {
         <aside className="w-64 bg-[#14141e]/70 border-r border-white/[0.08] flex flex-col shrink-0">
           <div className="p-3 border-b border-white/[0.06] flex items-center justify-between">
             <span className="text-[11px] font-bold text-gray-400 uppercase tracking-wider font-mono">
-              Log Channels
+              Channels
             </span>
             <button
-              onClick={() => setShowCustomModal(true)}
+              onClick={() => {
+                setCustomPathError(null);
+                setShowCustomModal(true);
+              }}
               className="text-[11px] text-blue-400 hover:text-blue-300 flex items-center space-x-1"
             >
               <FolderOpen className="w-3 h-3" />
@@ -471,29 +605,62 @@ export default function LogViewer() {
         {/* Center / Right: Logs Canvas & Table */}
         <main className="flex-1 flex flex-col min-w-0 bg-[#161622]">
           
-          {/* Subheader: Filter & Live Stats Bar */}
-          <div className="px-4 py-2.5 bg-[#12121c] border-b border-white/[0.08] flex items-center justify-between gap-4 shrink-0">
-            {/* Search Input */}
-            <div className="relative flex-1 max-w-md">
-              <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
-              <input
-                type="text"
-                placeholder="Filter logs by message, subsystem, or PID..."
-                value={search}
-                onChange={e => setSearch(e.target.value)}
-                className="w-full bg-[#1e1e2e] border border-white/10 rounded-xl pl-8 pr-8 py-1.5 text-xs text-white placeholder-gray-500 focus:outline-none focus:border-blue-500 font-mono"
-              />
-              {search && (
-                <button
-                  onClick={() => setSearch('')}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-white"
+          {/* Subheader: Search, RegEx, Subsystem Filter, and Live Stats */}
+          <div className="px-4 py-2 bg-[#12121c] border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-3 shrink-0">
+            {/* Search Input with RegEx Toggle */}
+            <div className="flex items-center space-x-2 flex-1 max-w-lg">
+              <div className="relative flex-1">
+                <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  placeholder={isRegex ? 'Regex filter (e.g. status=(?:500|502)|failed)...' : 'Filter message, subsystem, or PID (Ctrl+F)...'}
+                  value={search}
+                  onChange={e => setSearch(e.target.value)}
+                  className={`w-full bg-[#1e1e2e] border rounded-xl pl-8 pr-8 py-1.5 text-xs text-white placeholder-gray-500 focus:outline-none font-mono ${
+                    regexError ? 'border-rose-500 focus:border-rose-500' : 'border-white/10 focus:border-blue-500'
+                  }`}
+                />
+                {search && (
+                  <button
+                    onClick={() => setSearch('')}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-white"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              {/* RegEx Toggle */}
+              <button
+                onClick={() => setIsRegex(!isRegex)}
+                className={`px-2.5 py-1.5 rounded-xl text-xs font-mono font-bold border transition-all ${
+                  isRegex
+                    ? 'bg-indigo-600 text-white border-indigo-500 shadow-sm'
+                    : 'bg-white/5 text-gray-400 border-white/10 hover:text-white'
+                }`}
+                title="Toggle Regular Expression Mode"
+              >
+                .*
+              </button>
+
+              {/* Subsystem quick-filter */}
+              {availableSubsystems.length > 0 && (
+                <select
+                  value={selectedSubsystem}
+                  onChange={e => setSelectedSubsystem(e.target.value)}
+                  className="bg-[#1e1e2e] border border-white/10 rounded-xl px-2.5 py-1.5 text-xs text-gray-300 focus:outline-none cursor-pointer max-w-[130px] truncate"
+                  title="Filter by Subsystem / Daemon"
                 >
-                  <X className="w-3.5 h-3.5" />
-                </button>
+                  <option value="all">All Daemons</option>
+                  {availableSubsystems.map(sub => (
+                    <option key={sub} value={sub}>{sub}</option>
+                  ))}
+                </select>
               )}
             </div>
 
-            {/* Quick Metrics */}
+            {/* Quick Metrics & Auto-Scroll */}
             <div className="flex items-center space-x-3 text-xs font-mono">
               <span className="text-gray-400">
                 Displaying <span className="text-white font-bold">{filtered.length}</span> of {logs.length}
@@ -513,7 +680,61 @@ export default function LogViewer() {
             </div>
           </div>
 
-          <div className="px-4 pt-3 shrink-0">
+          {/* Regex Error Badge */}
+          {regexError && (
+            <div className="px-4 py-1.5 bg-rose-950/60 border-b border-rose-500/30 text-rose-300 text-xs flex items-center space-x-2">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0 text-rose-400" />
+              <span>Regex Error: {regexError}</span>
+            </div>
+          )}
+
+          {/* Telemetry Insight & Breakdown Bar */}
+          {logs.length > 0 && (
+            <div className="px-4 py-2 bg-[#101018] border-b border-white/[0.06] flex items-center justify-between gap-4 text-xs">
+              {/* Visual severity distribution bar */}
+              <div className="flex items-center space-x-2 flex-1 max-w-sm">
+                <span className="text-[10px] uppercase font-bold text-gray-500 font-mono">Health</span>
+                <div className="h-2 flex-1 rounded-full bg-white/10 overflow-hidden flex">
+                  {telemetry.errorPercentage > 0 && (
+                    <div style={{ width: `${telemetry.errorPercentage}%` }} className="bg-rose-500 h-full" title={`Errors: ${telemetry.errorPercentage}%`} />
+                  )}
+                  {telemetry.warnPercentage > 0 && (
+                    <div style={{ width: `${telemetry.warnPercentage}%` }} className="bg-amber-400 h-full" title={`Warnings: ${telemetry.warnPercentage}%`} />
+                  )}
+                  <div className="bg-sky-500 h-full flex-1" title="Info / Debug" />
+                </div>
+                <span className="text-[10px] font-mono text-gray-400">{telemetry.errorPercentage}% err</span>
+              </div>
+
+              {/* Top Error Subsystems */}
+              {telemetry.topErrorSubsystems.length > 0 && (
+                <div className="hidden md:flex items-center space-x-1.5 text-[11px]">
+                  <span className="text-gray-500 font-mono text-[10px]">Top Failures:</span>
+                  {telemetry.topErrorSubsystems.slice(0, 3).map(item => (
+                    <button
+                      key={item.subsystem}
+                      onClick={() => setSelectedSubsystem(item.subsystem)}
+                      className="px-2 py-0.5 rounded-md bg-rose-950/50 hover:bg-rose-900/60 text-rose-300 border border-rose-500/30 text-[10px] font-mono flex items-center space-x-1"
+                      title={`Filter logs for ${item.subsystem}`}
+                    >
+                      <span>{item.subsystem}</span>
+                      <span className="font-bold">({item.count})</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Sudden Error Spike Anomaly Badge */}
+              {telemetry.isSpike && (
+                <div className="px-2.5 py-0.5 rounded-full bg-rose-600/20 border border-rose-500/40 text-rose-300 text-[10px] font-semibold flex items-center space-x-1.5 animate-pulse">
+                  <Flame className="w-3 h-3 text-rose-400" />
+                  <span>Degraded Health: Error Density Spike</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="px-4 pt-2 shrink-0">
             <PermissionAlertBanner appName="System Log Viewer" />
           </div>
 
@@ -523,8 +744,8 @@ export default function LogViewer() {
               <thead className="bg-[#11111a] text-gray-400 border-b border-white/10 sticky top-0 z-10 text-[10px] uppercase tracking-wider font-mono">
                 <tr>
                   <th className="py-2 px-3 w-10 text-center">Type</th>
-                  <th className="py-2 px-3 w-32">Timestamp</th>
-                  <th className="py-2 px-3 w-36">Subsystem</th>
+                  <th className="py-2 px-3 w-36">Timestamp</th>
+                  <th className="py-2 px-3 w-40">Subsystem</th>
                   <th className="py-2 px-3">Log Message</th>
                 </tr>
               </thead>
@@ -567,7 +788,7 @@ export default function LogViewer() {
                         </td>
 
                         {/* Subsystem & PID */}
-                        <td className={`py-1.5 px-3 truncate max-w-[140px] text-[11px] font-semibold ${
+                        <td className={`py-1.5 px-3 truncate max-w-[150px] text-[11px] font-semibold ${
                           isSelected ? 'text-white' : 'text-purple-400'
                         }`}>
                           {log.subsystem}{log.pid ? `[${log.pid}]` : ''}
@@ -595,7 +816,7 @@ export default function LogViewer() {
 
           {/* 3. Detail Inspector Bottom Drawer (macOS Console Inspector) */}
           {selectedLog && (
-            <div className="h-44 bg-[#12121a] border-t border-white/10 p-4 flex flex-col shrink-0 animate-in slide-in-from-bottom-2 duration-200">
+            <div className="h-48 bg-[#12121a] border-t border-white/10 p-3.5 flex flex-col shrink-0 animate-in slide-in-from-bottom-2 duration-200">
               <div className="flex items-center justify-between pb-2 border-b border-white/10 mb-2">
                 <div className="flex items-center space-x-2">
                   <span className={`px-2 py-0.5 rounded text-[10px] uppercase font-bold tracking-wider ${
@@ -603,22 +824,38 @@ export default function LogViewer() {
                       ? 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
                       : selectedLog.level === 'warn'
                       ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
+                      : selectedLog.level === 'debug'
+                      ? 'bg-purple-500/20 text-purple-400 border border-purple-500/30'
                       : 'bg-blue-500/20 text-blue-400 border border-blue-500/30'
                   }`}>
                     {selectedLog.level}
                   </span>
                   <span className="font-mono text-xs text-white font-bold">{selectedLog.subsystem}</span>
-                  {selectedLog.pid && <span className="font-mono text-xs text-gray-500">PID: {selectedLog.pid}</span>}
+                  {selectedLog.pid && <span className="font-mono text-xs text-gray-400">PID: {selectedLog.pid}</span>}
+                  {selectedLog.httpStatus && (
+                    <span className={`font-mono text-xs px-1.5 py-0.2 rounded font-bold ${
+                      selectedLog.httpStatus >= 500 ? 'bg-rose-500/20 text-rose-300' : 'bg-emerald-500/20 text-emerald-300'
+                    }`}>
+                      HTTP {selectedLog.httpStatus}
+                    </span>
+                  )}
                   <span className="font-mono text-[11px] text-gray-500">· {selectedLog.timestamp}</span>
                 </div>
 
                 <div className="flex items-center space-x-2">
                   <button
-                    onClick={() => handleCopyLog(selectedLog.raw)}
+                    onClick={() => setSelectedSubsystem(selectedLog.subsystem)}
+                    className="px-2 py-1 bg-white/5 hover:bg-white/10 rounded-lg text-xs text-gray-300 hover:text-white border border-white/10"
+                    title="Filter table to only show this subsystem"
+                  >
+                    Filter Subsystem
+                  </button>
+                  <button
+                    onClick={() => handleCopyLog(selectedLog.raw, 'Raw log line copied')}
                     className="flex items-center space-x-1 px-2.5 py-1 bg-white/5 hover:bg-white/10 rounded-lg text-xs text-gray-300 hover:text-white border border-white/10"
                   >
                     <Copy className="w-3 h-3" />
-                    <span>Copy</span>
+                    <span>Copy Raw</span>
                   </button>
                   <button
                     onClick={() => setSelectedLog(null)}
@@ -659,9 +896,43 @@ export default function LogViewer() {
                 type="text"
                 placeholder="e.g. /var/log/redis/redis-server.log"
                 value={customPath}
-                onChange={e => setCustomPath(e.target.value)}
-                className="w-full bg-[#13131c] border border-white/10 rounded-xl px-3.5 py-2 text-xs text-white placeholder-gray-500 font-mono focus:outline-none focus:border-blue-500"
+                onChange={e => {
+                  setCustomPath(e.target.value);
+                  setCustomPathError(null);
+                }}
+                className={`w-full bg-[#13131c] border rounded-xl px-3.5 py-2 text-xs text-white placeholder-gray-500 font-mono focus:outline-none ${
+                  customPathError ? 'border-rose-500' : 'border-white/10 focus:border-blue-500'
+                }`}
               />
+              {customPathError && (
+                <p className="text-[11px] text-rose-400 mt-1">{customPathError}</p>
+              )}
+            </div>
+
+            {/* Quick Presets */}
+            <div>
+              <span className="text-[10px] font-mono uppercase text-gray-400 block mb-1.5">Common Log Presets</span>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  '/var/log/mail.log',
+                  '/var/log/secure',
+                  '/var/log/messages',
+                  '/var/log/kern.log',
+                  '/var/log/dpkg.log'
+                ].map(preset => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => {
+                      setCustomPath(preset);
+                      setCustomPathError(null);
+                    }}
+                    className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white text-[11px] font-mono border border-white/5"
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="pt-2 flex items-center justify-end space-x-2.5">
@@ -673,11 +944,14 @@ export default function LogViewer() {
               </button>
               <button
                 onClick={() => {
-                  if (customPath.trim()) {
-                    setActiveSourceId('custom');
-                    setShowCustomModal(false);
-                    fetchLogs();
+                  const v = validateLogFilePath(customPath);
+                  if (!v.valid) {
+                    setCustomPathError(v.error || 'Invalid file path');
+                    return;
                   }
+                  setActiveSourceId('custom');
+                  setShowCustomModal(false);
+                  fetchLogs();
                 }}
                 disabled={!customPath.trim()}
                 className="px-5 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold shadow-md active:scale-95 transition-all"

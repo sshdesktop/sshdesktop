@@ -21,6 +21,15 @@ const firewallUtilsOutFile = path.join(tempOutDir, 'firewall-utils.mjs');
 const packageUtilsOutFile = path.join(tempOutDir, 'package-utils.mjs');
 const networkUtilsOutFile = path.join(tempOutDir, 'network-utils.mjs');
 const diskUtilsOutFile = path.join(tempOutDir, 'disk-utils.mjs');
+const logsUtilsOutFile = path.join(tempOutDir, 'logs-utils.mjs');
+
+await build({
+  entryPoints: [path.resolve('src/apps/logs/logs-utils.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'browser',
+  outfile: logsUtilsOutFile,
+});
 
 await build({
   entryPoints: [path.resolve('src/apps/disk/disk-utils.ts')],
@@ -221,6 +230,7 @@ const firewallUtils = await import(pathToFileURL(firewallUtilsOutFile).href);
 const packageUtils = await import(pathToFileURL(packageUtilsOutFile).href);
 const networkUtils = await import(pathToFileURL(networkUtilsOutFile).href);
 const diskUtils = await import(pathToFileURL(diskUtilsOutFile).href);
+const logsUtils = await import(pathToFileURL(logsUtilsOutFile).href);
 
 test('getStoredSession scrubs legacy bearer tokens and expired sessions from storage', () => {
   mockLocalStorage.clear();
@@ -1613,4 +1623,158 @@ test('Disk Utility suite: device/mount validation, SATA/NVMe SMART parsing, inod
   assert.match(csvParts, /^Name,Device Path,Size,Type,Filesystem,Mount Point,UUID,OS System/m);
   assert.match(csvParts, /sda,\/dev\/sda,500 GB,disk,,,,YES/);
   assert.match(csvParts, /sda1,\/dev\/sda1,100 GB,part,ext4,\/,,YES/);
+});
+
+test('Console Log Studio utility suite: syslog/ISO/JSON/Nginx parsing, word-boundary triage, regex filtering, telemetry, and SIEM export', async () => {
+  // 1. validateLogFilePath
+  assert.equal(logsUtils.validateLogFilePath('/var/log/syslog').valid, true);
+  assert.equal(logsUtils.validateLogFilePath('/var/log/nginx/access.log').valid, true);
+  assert.equal(logsUtils.validateLogFilePath('/var/log/auth.log').valid, true);
+  assert.equal(logsUtils.validateLogFilePath('/var/log/redis/redis-server.log').valid, true);
+  assert.equal(logsUtils.validateLogFilePath('').valid, false);
+  assert.equal(logsUtils.validateLogFilePath('   ').valid, false);
+  assert.equal(logsUtils.validateLogFilePath('var/log/relative.log').valid, false);
+  assert.equal(logsUtils.validateLogFilePath('/var/log/file; rm -rf /').valid, false);
+  assert.equal(logsUtils.validateLogFilePath('/var/log/file$(id)').valid, false);
+  assert.equal(logsUtils.validateLogFilePath('/var/log/file\0null').valid, false);
+  assert.equal(logsUtils.validateLogFilePath('/dev/sda').valid, false);
+
+  // 2. detectLogSeverity - Word boundary & false positive prevention
+  // Substrings like 'err' inside 'referral', 'carrier', 'terry', 'interrupted' must NOT trigger error
+  assert.equal(logsUtils.detectLogSeverity('referral link accepted for user terry'), 'info');
+  assert.equal(logsUtils.detectLogSeverity('call interrupted by carrier'), 'info');
+  assert.equal(logsUtils.detectLogSeverity('warning: disk usage at 85%'), 'warn');
+  assert.equal(logsUtils.detectLogSeverity('[WARN] connection retry attempt 2'), 'warn');
+  assert.equal(logsUtils.detectLogSeverity('database connection failed to connect: connection refused'), 'error');
+  assert.equal(logsUtils.detectLogSeverity('kernel: segfault at 00000000 ip 00007f'), 'error');
+  assert.equal(logsUtils.detectLogSeverity('[ERROR] out of memory killed process 42'), 'error');
+  assert.equal(logsUtils.detectLogSeverity('{"level":"error","msg":"disk full"}'), 'error');
+  assert.equal(logsUtils.detectLogSeverity('{"level":"warn","msg":"deprecated parameter"}'), 'warn');
+  assert.equal(logsUtils.detectLogSeverity('[DEBUG] query executed in 2ms'), 'debug');
+  assert.equal(logsUtils.detectLogSeverity('HTTP request processed', 502), 'error');
+  assert.equal(logsUtils.detectLogSeverity('HTTP request processed', 404), 'warn');
+  assert.equal(logsUtils.detectLogSeverity('HTTP request processed', 200), 'info');
+
+  // 3. parseLogLine - RFC 3164 Syslog format
+  const syslogLine = 'Nov 17 06:45:12 bastion sshd[1234]: Accepted publickey for admin from 192.168.1.5 port 52342 ssh2';
+  const parsedSyslog = logsUtils.parseLogLine(syslogLine, 0);
+  assert.equal(parsedSyslog.timestamp, 'Nov 17 06:45:12');
+  assert.equal(parsedSyslog.subsystem, 'sshd');
+  assert.equal(parsedSyslog.pid, '1234');
+  assert.equal(parsedSyslog.level, 'info');
+  assert.match(parsedSyslog.message, /Accepted publickey for admin/);
+
+  // 4. parseLogLine - RFC 5424 ISO format
+  const isoLine = '2026-11-17T06:45:12.123+00:00 bastion kernel: [1234.56] usb 1-1: USB disconnect';
+  const parsedIso = logsUtils.parseLogLine(isoLine, 1);
+  assert.equal(parsedIso.timestamp, '2026-11-17 06:45:12.123');
+  assert.equal(parsedIso.subsystem, 'kernel');
+  assert.equal(parsedIso.level, 'info');
+
+  // 5. parseLogLine - Nginx Combined Access Log (200 OK vs 500 Error)
+  const nginxOkLine = '192.168.1.50 - - [17/Nov/2026:10:00:00 +0000] "GET /api/v1/metrics HTTP/1.1" 200 4523';
+  const parsedNginxOk = logsUtils.parseLogLine(nginxOkLine, 2);
+  assert.equal(parsedNginxOk.subsystem, 'nginx-access');
+  assert.equal(parsedNginxOk.level, 'info');
+  assert.equal(parsedNginxOk.httpStatus, 200);
+  assert.equal(parsedNginxOk.httpMethod, 'GET');
+
+  const nginxErrLine = '192.168.1.50 - - [17/Nov/2026:10:00:01 +0000] "POST /api/v1/checkout HTTP/1.1" 500 128';
+  const parsedNginxErr = logsUtils.parseLogLine(nginxErrLine, 3);
+  assert.equal(parsedNginxErr.subsystem, 'nginx-access');
+  assert.equal(parsedNginxErr.level, 'error');
+  assert.equal(parsedNginxErr.httpStatus, 500);
+
+  // 6. parseLogLine - Structured JSON Log
+  const jsonLine = JSON.stringify({
+    timestamp: '2026-11-17 10:05:00',
+    level: 'error',
+    message: 'PostgreSQL connection pool exhausted',
+    subsystem: 'pg_pool',
+    pid: 9876
+  });
+  const parsedJsonLog = logsUtils.parseLogLine(jsonLine, 4);
+  assert.equal(parsedJsonLog.level, 'error');
+  assert.equal(parsedJsonLog.subsystem, 'pg_pool');
+  assert.equal(parsedJsonLog.pid, '9876');
+  assert.equal(parsedJsonLog.message, 'PostgreSQL connection pool exhausted');
+
+  // 7. Deterministic Line ID Generation (preserving selection across polling)
+  const idA = logsUtils.computeLineId('10:00:00', 'sshd', 'Accepted key', 5);
+  const idB = logsUtils.computeLineId('10:00:00', 'sshd', 'Accepted key', 5);
+  const idC = logsUtils.computeLineId('10:00:01', 'sshd', 'Accepted key', 5);
+  assert.equal(idA, idB, 'Deterministic IDs for identical lines must match');
+  assert.notEqual(idA, idC, 'Different timestamps must generate distinct IDs');
+
+  // 8. filterLogEntries - Level, regex, subsystem, and exclude filters
+  const sampleEntries = [
+    parsedSyslog,
+    parsedIso,
+    parsedNginxOk,
+    parsedNginxErr,
+    parsedJsonLog
+  ];
+
+  // Level filter
+  const errorsOnly = logsUtils.filterLogEntries(sampleEntries, { level: 'error' });
+  assert.equal(errorsOnly.length, 2); // nginx 500 + json pg_pool
+
+  // Subsystem filter
+  const sshdOnly = logsUtils.filterLogEntries(sampleEntries, { subsystem: 'sshd' });
+  assert.equal(sshdOnly.length, 1);
+  assert.equal(sshdOnly[0].subsystem, 'sshd');
+
+  // RegEx search filter
+  const regexMatch = logsUtils.filterLogEntries(sampleEntries, { search: 'HTTP\\s+500|checkout', isRegex: true });
+  assert.equal(regexMatch.length, 1);
+  assert.equal(regexMatch[0].httpStatus, 500);
+
+  // Exclude filter
+  const withoutNginx = logsUtils.filterLogEntries(sampleEntries, { exclude: 'nginx-access' });
+  assert.equal(withoutNginx.length, 3);
+
+  // 9. computeLogTelemetry - Metrics, top failures & anomaly spike
+  const telemetry = logsUtils.computeLogTelemetry(sampleEntries);
+  assert.equal(telemetry.total, 5);
+  assert.equal(telemetry.errorCount, 2);
+  assert.equal(telemetry.infoCount, 3);
+  assert.equal(telemetry.errorPercentage, 40);
+  assert.equal(telemetry.topErrorSubsystems.length, 2);
+  assert.equal(telemetry.topErrorSubsystems[0].count, 1);
+
+  // 10. Command Builders (journalctl, dmesg, tail)
+  const jCmd = logsUtils.buildJournalCommand({
+    unit: 'nginx.service',
+    priority: 'err',
+    since: '1 hour ago',
+    lines: 250,
+    boot: true
+  });
+  assert.match(jCmd, /journalctl --no-pager/);
+  assert.match(jCmd, /-n 250/);
+  assert.match(jCmd, /-b/);
+  assert.match(jCmd, /-u 'nginx\.service'/);
+  assert.match(jCmd, /-p 'err'/);
+  assert.match(jCmd, /--since '1 hour ago'/);
+
+  const dmesgCmd = logsUtils.buildDmesgCommand(300);
+  assert.match(dmesgCmd, /dmesg -T/);
+  assert.match(dmesgCmd, /journalctl -k -n 300/);
+
+  const tailCmd = logsUtils.buildTailLogCommand('/var/log/redis/redis-server.log', 150);
+  assert.match(tailCmd, /tail -n 150 -- '\/var\/log\/redis\/redis-server\.log'/);
+
+  // 11. SIEM JSON, CSV, and Plaintext Export
+  const jsonExport = logsUtils.exportLogsToJson('prod-bastion-01', sampleEntries, true);
+  const parsedExport = JSON.parse(jsonExport);
+  assert.equal(parsedExport.host, 'prod-bastion-01');
+  assert.equal(parsedExport.summary.total, 5);
+  assert.equal(parsedExport.entries.length, 5);
+
+  const csvExport = logsUtils.exportLogsToCsv(sampleEntries, true);
+  assert.match(csvExport, /^ID,Timestamp,Level,Subsystem,PID,Message/m);
+  assert.match(csvExport, /"sshd","1234"/);
+
+  const logExport = logsUtils.exportLogsToPlaintext(sampleEntries, true);
+  assert.match(logExport, /\[Nov 17 06:45:12\] \[INFO\] sshd\[1234\]: Accepted publickey/);
 });
