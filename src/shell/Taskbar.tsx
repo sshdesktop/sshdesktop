@@ -5,7 +5,8 @@ import {
   Palette, Sun, Moon, Minimize2, Eye, EyeOff, Server, ChevronDown, Check, Plus, X, Lock,
   Trash2, Search, Key, Upload, FileCode, ArrowRight, Shield, Globe, RefreshCw,
   Folder, Activity, Container, Database, HardDrive, Flame, ScrollText, Package,
-  Users, Clock, StickyNote, Variable, KeyRound, Compass, Send, LayoutGrid, Monitor, Workflow
+  Users, Clock, StickyNote, Variable, KeyRound, Compass, Send, LayoutGrid, Monitor, Workflow,
+  Columns, SplitSquareVertical, Layers
 } from 'lucide-react';
 import { useConnectionStore, useSettingsStore, useWindowStore, useTelemetryStore } from '../lib/store';
 import { useWindowManager } from '../lib/hooks/useWindowManager';
@@ -71,6 +72,8 @@ export default function Taskbar({
 
   const [time, setTime] = useState('');
   const [showAppleMenu, setShowAppleMenu] = useState(false);
+  const [showLayoutMenu, setShowLayoutMenu] = useState(false);
+  const layoutMenuRef = useRef<HTMLDivElement | null>(null);
   const [showAddServerModal, setShowAddServerModal] = useState(false);
   const [modalTab, setModalTab] = useState<'saved' | 'new'>('saved');
   const [isConnecting, setIsConnecting] = useState(false);
@@ -122,6 +125,25 @@ export default function Taskbar({
     const interval = setInterval(updateTime, 1000);
     return () => clearInterval(interval);
   }, []);
+
+  // Close Layout Menu on outside click or Escape
+  useEffect(() => {
+    if (!showLayoutMenu) return;
+    const handleDown = (e: MouseEvent) => {
+      if (layoutMenuRef.current && !layoutMenuRef.current.contains(e.target as Node)) {
+        setShowLayoutMenu(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowLayoutMenu(false);
+    };
+    document.addEventListener('mousedown', handleDown);
+    window.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handleDown);
+      window.removeEventListener('keydown', handleKey);
+    };
+  }, [showLayoutMenu]);
 
   const handleSelectKeyFile = async () => {
     const selectedPath = await pickKeyFile();
@@ -411,6 +433,108 @@ export default function Taskbar({
         >
           {theme === 'dark' ? <Sun className="w-3.5 h-3.5 text-amber-400" /> : <Moon className="w-3.5 h-3.5 text-blue-400" />}
         </button>
+
+        {/* Window Layouts Menu Button */}
+        <div className="relative" ref={layoutMenuRef}>
+          <button
+            onClick={() => setShowLayoutMenu(!showLayoutMenu)}
+            className={`p-1 rounded transition-colors flex items-center space-x-1 cursor-pointer ${
+              showLayoutMenu ? 'bg-blue-600 text-white' : 'hover:bg-white/10 text-gray-300 hover:text-white'
+            }`}
+            title="Window Layouts & Workspace Arrangement"
+          >
+            <LayoutGrid className="w-3.5 h-3.5 text-emerald-400" />
+            <span className="font-sans text-[10px] hidden sm:inline">Layout</span>
+          </button>
+
+          {showLayoutMenu && (
+            <div className={`absolute right-0 top-8 w-60 rounded-2xl shadow-[0_20px_50px_rgba(0,0,0,0.8)] border p-2 z-[999999] backdrop-blur-2xl text-xs font-sans animate-in fade-in zoom-in-95 duration-100 ${
+              isLight ? 'bg-white/95 border-black/15 text-slate-800' : 'bg-[#181825]/98 border-white/15 text-gray-200'
+            }`}>
+              <div className="text-[10px] font-semibold text-gray-400 uppercase tracking-wider px-2 py-1">
+                Window Arrangement
+              </div>
+
+              <button
+                onClick={() => { useWindowStore.getState().cascadeWindows(); setShowLayoutMenu(false); }}
+                className="w-full px-2.5 py-1.5 rounded-lg hover:bg-blue-600 hover:text-white flex items-center space-x-2 text-left cursor-pointer transition-colors"
+              >
+                <SplitSquareVertical className="w-3.5 h-3.5 text-amber-400" />
+                <span>Cascade Windows</span>
+              </button>
+
+              <button
+                onClick={() => { useWindowStore.getState().tileWindowsGrid(); setShowLayoutMenu(false); }}
+                className="w-full px-2.5 py-1.5 rounded-lg hover:bg-blue-600 hover:text-white flex items-center space-x-2 text-left cursor-pointer transition-colors"
+              >
+                <LayoutGrid className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Tile 2x2 Grid Matrix</span>
+              </button>
+
+              <button
+                onClick={() => { useWindowStore.getState().tileWindowsVertically(); setShowLayoutMenu(false); }}
+                className="w-full px-2.5 py-1.5 rounded-lg hover:bg-blue-600 hover:text-white flex items-center space-x-2 text-left cursor-pointer transition-colors"
+              >
+                <Columns className="w-3.5 h-3.5 text-blue-400" />
+                <span>Tile Side-by-Side</span>
+              </button>
+
+              <button
+                onClick={() => { useWindowStore.getState().tileWindowsHorizontally(); setShowLayoutMenu(false); }}
+                className="w-full px-2.5 py-1.5 rounded-lg hover:bg-blue-600 hover:text-white flex items-center space-x-2 text-left cursor-pointer transition-colors"
+              >
+                <Layers className="w-3.5 h-3.5 text-cyan-400" />
+                <span>Tile Stacked Rows</span>
+              </button>
+
+              <button
+                onClick={() => { useWindowStore.getState().rebalanceWindows(); setShowLayoutMenu(false); }}
+                className="w-full px-2.5 py-1.5 rounded-lg hover:bg-blue-600 hover:text-white flex items-center space-x-2 text-left cursor-pointer transition-colors"
+              >
+                <RefreshCw className="w-3.5 h-3.5 text-teal-400" />
+                <span>Rebalance to Screen</span>
+              </button>
+
+              <div className="my-1.5 border-t border-white/10" />
+
+              <div className="text-[10px] font-semibold text-gray-400 uppercase tracking-wider px-2 py-1">
+                Workspace Presets
+              </div>
+
+              <button
+                onClick={() => { useWindowStore.getState().applyWorkspacePreset('devops'); setShowLayoutMenu(false); }}
+                className="w-full px-2.5 py-1.5 rounded-lg hover:bg-blue-600 hover:text-white flex items-center justify-between text-left cursor-pointer transition-colors"
+              >
+                <span className="font-medium">DevOps (Terminal + Editor)</span>
+                <span className="text-[10px] text-gray-400">50/50</span>
+              </button>
+
+              <button
+                onClick={() => { useWindowStore.getState().applyWorkspacePreset('sre'); setShowLayoutMenu(false); }}
+                className="w-full px-2.5 py-1.5 rounded-lg hover:bg-blue-600 hover:text-white flex items-center justify-between text-left cursor-pointer transition-colors"
+              >
+                <span className="font-medium">SRE Matrix (4 Apps)</span>
+                <span className="text-[10px] text-gray-400">Quad</span>
+              </button>
+
+              <button
+                onClick={() => { useWindowStore.getState().applyWorkspacePreset('data_api'); setShowLayoutMenu(false); }}
+                className="w-full px-2.5 py-1.5 rounded-lg hover:bg-blue-600 hover:text-white flex items-center justify-between text-left cursor-pointer transition-colors"
+              >
+                <span className="font-medium">Database & API Studio</span>
+                <span className="text-[10px] text-gray-400">50/50</span>
+              </button>
+
+              <button
+                onClick={() => { useWindowStore.getState().applyWorkspacePreset('secops'); setShowLayoutMenu(false); }}
+                className="w-full px-2.5 py-1.5 rounded-lg hover:bg-blue-600 hover:text-white flex items-center justify-between text-left cursor-pointer transition-colors"
+              >
+                <span className="font-medium">SecOps & Firewall</span>
+                <span className="text-[10px] text-gray-400">50/50</span>
+              </button>
+            </div>
+          )}
+        </div>
 
         {/* Glance Desktop button */}
         <button

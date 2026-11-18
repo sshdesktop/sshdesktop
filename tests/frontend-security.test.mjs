@@ -29,6 +29,15 @@ const desktopUtilsOutFile = path.join(tempOutDir, 'desktop-utils.mjs');
 const dbUtilsOutFile = path.join(tempOutDir, 'database-utils.mjs');
 const dockUtilsOutFile = path.join(tempOutDir, 'dock-utils.mjs');
 const notesUtilsOutFile = path.join(tempOutDir, 'notes-utils.mjs');
+const windowLayoutUtilsOutFile = path.join(tempOutDir, 'window-layout-utils.mjs');
+
+await build({
+  entryPoints: [path.resolve('src/shell/window-layout-utils.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'browser',
+  outfile: windowLayoutUtilsOutFile,
+});
 
 await build({
   entryPoints: [path.resolve('src/apps/notes/notes-utils.ts')],
@@ -301,6 +310,7 @@ const desktopUtils = await import(pathToFileURL(desktopUtilsOutFile).href);
 const dbUtils = await import(pathToFileURL(dbUtilsOutFile).href);
 const dockUtils = await import(pathToFileURL(dockUtilsOutFile).href);
 const notesUtils = await import(pathToFileURL(notesUtilsOutFile).href);
+const layoutUtils = await import(pathToFileURL(windowLayoutUtilsOutFile).href);
 
 test('getStoredSession scrubs legacy bearer tokens and expired sessions from storage', () => {
   mockLocalStorage.clear();
@@ -2904,4 +2914,150 @@ test('Notes & Markdown Studio utility suite: schema validation, PBKDF2/AES-256-G
   const parsedJson = JSON.parse(jsonExport);
   assert.equal(parsedJson.schema, 'sshdesktop-notes-json-v1');
   assert.equal(parsedJson.count, 1);
+});
+
+test('Application Window Layout & Workspace Geometry utility suite: usable desktop area, boundary clamping, cascade, horizontal/vertical/grid tiling, Aero Snap, z-index compaction, rebalancing, and presets', () => {
+  // 1. calculateUsableDesktopArea
+  const standardArea = layoutUtils.calculateUsableDesktopArea({ w: 1920, h: 1080 });
+  assert.equal(standardArea.top, 32);
+  assert.equal(standardArea.left, 0);
+  assert.equal(standardArea.width, 1920);
+  assert.equal(standardArea.height, 1080 - 32 - 76);
+  assert.equal(standardArea.bottom, 1080 - 76);
+
+  const autoHideArea = layoutUtils.calculateUsableDesktopArea({ w: 1920, h: 1080 }, { autoHideDock: true });
+  assert.equal(autoHideArea.height, 1080 - 32);
+
+  const leftDockArea = layoutUtils.calculateUsableDesktopArea({ w: 1920, h: 1080 }, { dockPosition: 'left' });
+  assert.equal(leftDockArea.left, 68);
+  assert.equal(leftDockArea.width, 1920 - 68);
+
+  // 2. clampWindowDimensions
+  const clampedSize = layoutUtils.clampWindowDimensions(2500, 1500, standardArea);
+  assert.equal(clampedSize.width, standardArea.width);
+  assert.equal(clampedSize.height, standardArea.height);
+
+  const minClamped = layoutUtils.clampWindowDimensions(200, 100, standardArea);
+  assert.equal(minClamped.width, layoutUtils.MIN_WINDOW_WIDTH);
+  assert.equal(minClamped.height, layoutUtils.MIN_WINDOW_HEIGHT);
+
+  // 3. clampWindowCoordinates
+  const clampedCoords = layoutUtils.clampWindowCoordinates(2500, 1500, 850, 600, standardArea);
+  assert.ok(clampedCoords.x <= standardArea.right - 80);
+  assert.ok(clampedCoords.y <= standardArea.bottom - 40);
+  assert.ok(clampedCoords.y >= standardArea.top);
+
+  // 4. calculateCascadeLayout
+  const mockWindows = [
+    { id: 'w1', appId: 'terminal', x: 100, y: 100, width: 850, height: 600, minimized: false, maximized: false },
+    { id: 'w2', appId: 'editor', x: 150, y: 150, width: 850, height: 600, minimized: false, maximized: false },
+    { id: 'w3', appId: 'monitor', x: 200, y: 200, width: 850, height: 600, minimized: false, maximized: false },
+  ];
+  const cascaded = layoutUtils.calculateCascadeLayout(mockWindows, standardArea, 34);
+  assert.equal(cascaded.length, 3);
+  assert.equal(cascaded[1].x - cascaded[0].x, 34);
+  assert.equal(cascaded[1].y - cascaded[0].y, 34);
+  assert.equal(cascaded[2].x - cascaded[1].x, 34);
+  assert.equal(cascaded[2].y - cascaded[1].y, 34);
+
+  // 5. calculateTileHorizontalLayout
+  const horizTiled = layoutUtils.calculateTileHorizontalLayout(mockWindows, standardArea);
+  assert.equal(horizTiled.length, 3);
+  assert.equal(horizTiled[0].x, standardArea.left);
+  assert.equal(horizTiled[0].width, standardArea.width);
+  assert.ok(horizTiled[1].y > horizTiled[0].y);
+
+  // 6. calculateTileVerticalLayout
+  const vertTiled = layoutUtils.calculateTileVerticalLayout(mockWindows, standardArea);
+  assert.equal(vertTiled.length, 3);
+  assert.equal(vertTiled[0].y, standardArea.top);
+  assert.equal(vertTiled[0].height, standardArea.height);
+  assert.ok(vertTiled[1].x > vertTiled[0].x);
+
+  // 7. calculateTileGridLayout
+  const fourWindows = [
+    ...mockWindows,
+    { id: 'w4', appId: 'logs', x: 250, y: 250, width: 850, height: 600, minimized: false, maximized: false }
+  ];
+  const gridTiled = layoutUtils.calculateTileGridLayout(fourWindows, standardArea);
+  assert.equal(gridTiled.length, 4);
+  // Row 0
+  assert.equal(gridTiled[0].x, standardArea.left);
+  assert.equal(gridTiled[0].y, standardArea.top);
+  assert.ok(gridTiled[1].x > gridTiled[0].x);
+  assert.equal(gridTiled[1].y, standardArea.top);
+  // Row 1
+  assert.equal(gridTiled[2].x, standardArea.left);
+  assert.ok(gridTiled[2].y > gridTiled[0].y);
+  assert.ok(gridTiled[3].x > gridTiled[2].x);
+
+  // 8. calculateAeroSnapLayout
+  const maxSnap = layoutUtils.calculateAeroSnapLayout('maximize', standardArea);
+  assert.equal(maxSnap.x, standardArea.left);
+  assert.equal(maxSnap.y, standardArea.top);
+  assert.equal(maxSnap.width, standardArea.width);
+  assert.equal(maxSnap.height, standardArea.height);
+
+  const leftSnap = layoutUtils.calculateAeroSnapLayout('left', standardArea);
+  assert.equal(leftSnap.x, standardArea.left);
+  assert.equal(leftSnap.width, Math.floor(standardArea.width / 2));
+
+  const rightSnap = layoutUtils.calculateAeroSnapLayout('right', standardArea);
+  assert.equal(rightSnap.x, standardArea.left + Math.floor(standardArea.width / 2));
+
+  const quadSnap = layoutUtils.calculateAeroSnapLayout('top-left', standardArea);
+  assert.equal(quadSnap.x, standardArea.left);
+  assert.equal(quadSnap.y, standardArea.top);
+  assert.equal(quadSnap.width, Math.floor(standardArea.width / 2));
+  assert.equal(quadSnap.height, Math.floor(standardArea.height / 2));
+
+  // 9. normalizeZIndices
+  const sparseZWindows = [
+    { id: '1', zIndex: 99999 },
+    { id: '2', zIndex: 50 },
+    { id: '3', zIndex: 1200 }
+  ];
+  const normalized = layoutUtils.normalizeZIndices(sparseZWindows);
+  assert.equal(normalized.find(w => w.id === '2').zIndex, 100);
+  assert.equal(normalized.find(w => w.id === '3').zIndex, 101);
+  assert.equal(normalized.find(w => w.id === '1').zIndex, 102);
+
+  // 10. rebalanceOffscreenWindows
+  const offscreenWindows = [
+    { id: 'lost', appId: 'terminal', x: 2500, y: 1500, width: 850, height: 600, minimized: false, maximized: false }
+  ];
+  const rebalanced = layoutUtils.rebalanceOffscreenWindows(offscreenWindows, standardArea);
+  assert.ok(rebalanced[0].x <= standardArea.right - 80);
+  assert.ok(rebalanced[0].y <= standardArea.bottom - 40);
+
+  // 11. Workspace Presets (devops & sre)
+  const devopsPreset = layoutUtils.WORKSPACE_PRESETS.devops;
+  assert.ok(devopsPreset);
+  const devopsGeometries = layoutUtils.buildPresetWindowGeometries(devopsPreset, standardArea);
+  assert.equal(devopsGeometries.length, 2);
+  assert.equal(devopsGeometries[0].appId, 'terminal');
+  assert.equal(devopsGeometries[1].appId, 'editor');
+
+  const srePreset = layoutUtils.WORKSPACE_PRESETS.sre;
+  assert.ok(srePreset);
+  const sreGeometries = layoutUtils.buildPresetWindowGeometries(srePreset, standardArea);
+  assert.equal(sreGeometries.length, 4);
+
+  // 12. validateWorkspaceLayoutsPayload & JSON Export/Import
+  const rawLayouts = {
+    'Incident Layout': [
+      { id: 'w1', appId: 'terminal', x: 0, y: 32, width: 900, height: 600 },
+      { invalid: true }
+    ],
+    '': [] // empty name dropped
+  };
+  const validatedLayouts = layoutUtils.validateWorkspaceLayoutsPayload(rawLayouts);
+  assert.ok(validatedLayouts['Incident Layout']);
+  assert.equal(validatedLayouts['Incident Layout'].length, 1);
+  assert.equal(validatedLayouts['Incident Layout'][0].appId, 'terminal');
+
+  const exported = layoutUtils.exportWorkspaceLayoutsToJson(validatedLayouts);
+  assert.match(exported, /Incident Layout/);
+  const imported = layoutUtils.importWorkspaceLayoutsFromJson(exported);
+  assert.equal(imported['Incident Layout'].length, 1);
 });

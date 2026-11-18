@@ -8,6 +8,11 @@ import {
   RefreshCw, Maximize2, Minimize2, SplitSquareVertical, 
   LayoutGrid, Columns, Monitor, X
 } from 'lucide-react';
+import {
+  calculateUsableDesktopArea,
+  calculateAeroSnapLayout,
+  clampWindowCoordinates
+} from './window-layout-utils';
 
 export default function Window({ window: win, children }: { window: WindowState; children: React.ReactNode }) {
   const { 
@@ -16,7 +21,7 @@ export default function Window({ window: win, children }: { window: WindowState;
     restoreToNormal
   } = useWindowStore();
   const launchingAppId = useWindowStore((state) => state.launchingAppId);
-  const { theme, autoHideDock } = useSettingsStore();
+  const { theme, autoHideDock, dockPosition } = useSettingsStore();
   const isLight = theme === 'light';
 
   const [controlsHovered, setControlsHovered] = useState(false);
@@ -30,19 +35,28 @@ export default function Window({ window: win, children }: { window: WindowState;
     h: typeof window !== 'undefined' ? window.innerHeight : 800,
   });
 
-  useEffect(() => {
-    const handleResize = () => {
-      setViewport({ w: window.innerWidth, h: window.innerHeight });
-    };
-    window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
-  }, []);
-
   const isBusy = launchingAppId === win.appId;
   const isFullScreen = !!win.fullscreen;
   const isMaximized = !!win.maximized || win.snapState === 'maximize';
   const isSnapped = !!win.snapState && win.snapState !== 'none';
   const isFixedLayout = isFullScreen || isMaximized || isSnapped;
+
+  // Viewport resize tracking and off-screen window reclamation
+  useEffect(() => {
+    const handleResize = () => {
+      const newVp = { w: window.innerWidth, h: window.innerHeight };
+      setViewport(newVp);
+      if (!isFixedLayout && !win.minimized) {
+        const usableArea = calculateUsableDesktopArea(newVp, { autoHideDock, dockPosition });
+        const { x: clampedX, y: clampedY } = clampWindowCoordinates(win.x, win.y, win.width, win.height, usableArea);
+        if (clampedX !== win.x || clampedY !== win.y) {
+          updatePosition(win.id, clampedX, clampedY);
+        }
+      }
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, [isFixedLayout, win.minimized, win.x, win.y, win.width, win.height, autoHideDock, dockPosition, win.id, updatePosition]);
 
   // Listen for Escape to exit full screen
   useEffect(() => {
@@ -56,14 +70,10 @@ export default function Window({ window: win, children }: { window: WindowState;
     return () => window.removeEventListener('keydown', handleWindowKeyDown);
   }, [win.focused, isFullScreen, win.id, toggleFullscreen]);
 
-  // Exact desktop boundary geometry:
-  // Top Taskbar is 32px height.
-  // When Dock is auto-hidden, application layout expands to full bottom edge (0px dock reservation)
-  const topBarH = 32;
-  const bottomDockH = autoHideDock ? 0 : 76;
-  const usableH = Math.max(200, viewport.h - topBarH - bottomDockH);
-  const halfW = Math.floor(viewport.w / 2);
-  const halfH = Math.floor(usableH / 2);
+  // Exact desktop boundary geometry using layout engine
+  const usableArea = calculateUsableDesktopArea(viewport, { autoHideDock, dockPosition });
+  const topBarH = usableArea.top;
+  const usableH = usableArea.height;
 
   let currentSize = { width: win.width, height: win.height };
   let currentPos = { x: win.x, y: win.y };
@@ -71,27 +81,14 @@ export default function Window({ window: win, children }: { window: WindowState;
   if (isFullScreen) {
     currentSize = { width: viewport.w, height: viewport.h };
     currentPos = { x: 0, y: 0 };
-  } else if (win.snapState === 'left') {
-    currentSize = { width: halfW, height: usableH };
-    currentPos = { x: 0, y: topBarH };
-  } else if (win.snapState === 'right') {
-    currentSize = { width: viewport.w - halfW, height: usableH };
-    currentPos = { x: halfW, y: topBarH };
-  } else if (win.snapState === 'top-left') {
-    currentSize = { width: halfW, height: halfH };
-    currentPos = { x: 0, y: topBarH };
-  } else if (win.snapState === 'top-right') {
-    currentSize = { width: viewport.w - halfW, height: halfH };
-    currentPos = { x: halfW, y: topBarH };
-  } else if (win.snapState === 'bottom-left') {
-    currentSize = { width: halfW, height: usableH - halfH };
-    currentPos = { x: 0, y: topBarH + halfH };
-  } else if (win.snapState === 'bottom-right') {
-    currentSize = { width: viewport.w - halfW, height: usableH - halfH };
-    currentPos = { x: halfW, y: topBarH + halfH };
+  } else if (win.snapState && win.snapState !== 'none') {
+    const snapBounds = calculateAeroSnapLayout(win.snapState, usableArea);
+    currentSize = { width: snapBounds.width, height: snapBounds.height };
+    currentPos = { x: snapBounds.x, y: snapBounds.y };
   } else if (isMaximized) {
-    currentSize = { width: viewport.w, height: usableH };
-    currentPos = { x: 0, y: topBarH };
+    const maxBounds = calculateAeroSnapLayout('maximize', usableArea);
+    currentSize = { width: maxBounds.width, height: maxBounds.height };
+    currentPos = { x: maxBounds.x, y: maxBounds.y };
   }
 
   const [snapPreview, setSnapPreview] = useState<'none' | 'maximize' | 'left' | 'right' | 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right'>('none');
@@ -118,27 +115,20 @@ export default function Window({ window: win, children }: { window: WindowState;
     }, 350);
   };
 
+  const previewBounds = snapPreview !== 'none' ? calculateAeroSnapLayout(snapPreview, usableArea) : null;
+
   return (
     <>
       {/* Windows-style Aero Snap Preview Box on Screen Edges */}
-      {snapPreview !== 'none' && (
+      {previewBounds && (
         <div 
           className="fixed pointer-events-none z-[99990] bg-blue-500/25 border-2 border-blue-400 rounded-2xl shadow-[0_0_40px_rgba(59,130,246,0.3)] transition-all duration-100"
-          style={
-            snapPreview === 'maximize'
-              ? { top: topBarH, left: 0, width: viewport.w, height: usableH }
-              : snapPreview === 'left'
-              ? { top: topBarH, left: 0, width: halfW, height: usableH }
-              : snapPreview === 'right'
-              ? { top: topBarH, left: halfW, width: viewport.w - halfW, height: usableH }
-              : snapPreview === 'top-left'
-              ? { top: topBarH, left: 0, width: halfW, height: halfH }
-              : snapPreview === 'top-right'
-              ? { top: topBarH, left: halfW, width: viewport.w - halfW, height: halfH }
-              : snapPreview === 'bottom-left'
-              ? { top: topBarH + halfH, left: 0, width: halfW, height: usableH - halfH }
-              : { top: topBarH + halfH, left: halfW, width: viewport.w - halfW, height: usableH - halfH }
-          }
+          style={{
+            top: previewBounds.y,
+            left: previewBounds.x,
+            width: previewBounds.width,
+            height: previewBounds.height,
+          }}
         />
       )}
 
@@ -485,6 +475,31 @@ export default function Window({ window: win, children }: { window: WindowState;
                         </div>
                         <span className="text-[10px] text-gray-400 font-mono">F11</span>
                       </button>
+                    </div>
+
+                    {/* 4. Desktop-Wide Tiling & Cascading */}
+                    <div className="pt-1 border-t border-white/10 space-y-1">
+                      <div className="text-[10px] font-semibold text-gray-400 uppercase tracking-wider px-1">
+                        Arrange All Windows
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5 p-1 bg-black/30 rounded-xl border border-white/5">
+                        <button
+                          onClick={() => { useWindowStore.getState().tileWindowsGrid(); setShowSnapMenu(false); }}
+                          className="h-8 rounded-lg bg-white/5 hover:bg-emerald-600/50 border border-white/10 hover:border-emerald-400 flex items-center justify-center space-x-1.5 text-[9px] text-gray-300 hover:text-white transition-all cursor-pointer"
+                          title="Tile all open windows into a 2D grid matrix"
+                        >
+                          <LayoutGrid className="w-3 h-3 text-emerald-400" />
+                          <span>Tile Grid</span>
+                        </button>
+                        <button
+                          onClick={() => { useWindowStore.getState().cascadeWindows(); setShowSnapMenu(false); }}
+                          className="h-8 rounded-lg bg-white/5 hover:bg-amber-600/50 border border-white/10 hover:border-amber-400 flex items-center justify-center space-x-1.5 text-[9px] text-gray-300 hover:text-white transition-all cursor-pointer"
+                          title="Cascade all windows diagonally across desktop"
+                        >
+                          <SplitSquareVertical className="w-3 h-3 text-amber-400" />
+                          <span>Cascade</span>
+                        </button>
+                      </div>
                     </div>
                   </motion.div>
                 )}

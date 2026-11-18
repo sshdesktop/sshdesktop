@@ -9,6 +9,16 @@ import {
   markConnectionClosed, markConnectionOpened, isConnectionClosed
 } from './tauri-bridge';
 import { ensureServerDirectories } from './server-init';
+import {
+  calculateUsableDesktopArea,
+  calculateCascadeLayout,
+  calculateTileHorizontalLayout,
+  calculateTileVerticalLayout,
+  calculateTileGridLayout,
+  rebalanceOffscreenWindows,
+  WORKSPACE_PRESETS,
+  buildPresetWindowGeometries,
+} from '../shell/window-layout-utils';
 
 interface ConnectionState {
   connections: SavedConnection[];
@@ -535,6 +545,12 @@ interface WindowStoreState {
   restoreAllWindows: () => void;
   restoreToNormal: (id: string, x?: number, y?: number) => void;
   closeAllWindows: (serverId?: string) => void;
+  cascadeWindows: (serverId?: string) => void;
+  tileWindowsHorizontally: (serverId?: string) => void;
+  tileWindowsVertically: (serverId?: string) => void;
+  tileWindowsGrid: (serverId?: string) => void;
+  applyWorkspacePreset: (presetId: 'devops' | 'sre' | 'data_api' | 'secops', serverId?: string) => void;
+  rebalanceWindows: (viewportW?: number, viewportH?: number) => void;
 }
 
 export const useWindowStore = create<WindowStoreState>((set, get) => ({
@@ -587,15 +603,26 @@ export const useWindowStore = create<WindowStoreState>((set, get) => ({
     }
     set((state) => ({ windows: state.windows.filter(w => w.id !== id) }));
   },
-  focusWindow: (id) => set((state) => ({
-    windows: state.windows.map(w => ({
+  focusWindow: (id) => set((state) => {
+    const rawWindows = state.windows.map(w => ({
       ...w,
       focused: w.id === id,
       minimized: w.id === id ? false : w.minimized,
       zIndex: w.id === id ? Math.max(state.nextZIndex, 100) : Math.max(w.zIndex || 100, 100)
-    })),
-    nextZIndex: state.nextZIndex + 1
-  })),
+    }));
+    if (state.nextZIndex > 1000 || rawWindows.length > 8) {
+      const sorted = [...rawWindows].sort((a, b) => (a.zIndex || 100) - (b.zIndex || 100));
+      const compacted = sorted.map((w, idx) => ({ ...w, zIndex: 100 + idx }));
+      return {
+        windows: compacted,
+        nextZIndex: 100 + compacted.length
+      };
+    }
+    return {
+      windows: rawWindows,
+      nextZIndex: state.nextZIndex + 1
+    };
+  }),
   minimizeWindow: (id) => set((state) => ({
     windows: state.windows.map(w => w.id === id ? { ...w, minimized: true, focused: false } : w)
   })),
@@ -668,7 +695,175 @@ export const useWindowStore = create<WindowStoreState>((set, get) => ({
       focused: w.id === id
     })),
     nextZIndex: state.nextZIndex + 1
-  }))
+  })),
+  cascadeWindows: (serverId) => {
+    const state = get();
+    const activeServer = serverId || useConnectionStore.getState().activeConnectionId;
+    const targetWindows = state.windows.filter(w => !activeServer || !w.serverId || w.serverId === activeServer);
+    const viewport = {
+      w: typeof window !== 'undefined' ? window.innerWidth : 1920,
+      h: typeof window !== 'undefined' ? window.innerHeight : 1080
+    };
+    const { autoHideDock, dockPosition } = useSettingsStore.getState();
+    const usable = calculateUsableDesktopArea(viewport, { autoHideDock, dockPosition });
+    const layouts = calculateCascadeLayout(targetWindows, usable);
+    const layoutMap = new Map(layouts.map(l => [l.id, l]));
+
+    set((s) => ({
+      windows: s.windows.map(w => {
+        const layout = layoutMap.get(w.id);
+        if (!layout) return w;
+        return {
+          ...w,
+          x: layout.x,
+          y: layout.y,
+          width: layout.width,
+          height: layout.height,
+          maximized: false,
+          snapState: 'none',
+          minimized: false,
+        };
+      })
+    }));
+  },
+  tileWindowsHorizontally: (serverId) => {
+    const state = get();
+    const activeServer = serverId || useConnectionStore.getState().activeConnectionId;
+    const targetWindows = state.windows.filter(w => !activeServer || !w.serverId || w.serverId === activeServer);
+    const viewport = {
+      w: typeof window !== 'undefined' ? window.innerWidth : 1920,
+      h: typeof window !== 'undefined' ? window.innerHeight : 1080
+    };
+    const { autoHideDock, dockPosition } = useSettingsStore.getState();
+    const usable = calculateUsableDesktopArea(viewport, { autoHideDock, dockPosition });
+    const layouts = calculateTileHorizontalLayout(targetWindows, usable);
+    const layoutMap = new Map(layouts.map(l => [l.id, l]));
+
+    set((s) => ({
+      windows: s.windows.map(w => {
+        const layout = layoutMap.get(w.id);
+        if (!layout) return w;
+        return {
+          ...w,
+          x: layout.x,
+          y: layout.y,
+          width: layout.width,
+          height: layout.height,
+          maximized: false,
+          snapState: 'none',
+          minimized: false,
+        };
+      })
+    }));
+  },
+  tileWindowsVertically: (serverId) => {
+    const state = get();
+    const activeServer = serverId || useConnectionStore.getState().activeConnectionId;
+    const targetWindows = state.windows.filter(w => !activeServer || !w.serverId || w.serverId === activeServer);
+    const viewport = {
+      w: typeof window !== 'undefined' ? window.innerWidth : 1920,
+      h: typeof window !== 'undefined' ? window.innerHeight : 1080
+    };
+    const { autoHideDock, dockPosition } = useSettingsStore.getState();
+    const usable = calculateUsableDesktopArea(viewport, { autoHideDock, dockPosition });
+    const layouts = calculateTileVerticalLayout(targetWindows, usable);
+    const layoutMap = new Map(layouts.map(l => [l.id, l]));
+
+    set((s) => ({
+      windows: s.windows.map(w => {
+        const layout = layoutMap.get(w.id);
+        if (!layout) return w;
+        return {
+          ...w,
+          x: layout.x,
+          y: layout.y,
+          width: layout.width,
+          height: layout.height,
+          maximized: false,
+          snapState: 'none',
+          minimized: false,
+        };
+      })
+    }));
+  },
+  tileWindowsGrid: (serverId) => {
+    const state = get();
+    const activeServer = serverId || useConnectionStore.getState().activeConnectionId;
+    const targetWindows = state.windows.filter(w => !activeServer || !w.serverId || w.serverId === activeServer);
+    const viewport = {
+      w: typeof window !== 'undefined' ? window.innerWidth : 1920,
+      h: typeof window !== 'undefined' ? window.innerHeight : 1080
+    };
+    const { autoHideDock, dockPosition } = useSettingsStore.getState();
+    const usable = calculateUsableDesktopArea(viewport, { autoHideDock, dockPosition });
+    const layouts = calculateTileGridLayout(targetWindows, usable);
+    const layoutMap = new Map(layouts.map(l => [l.id, l]));
+
+    set((s) => ({
+      windows: s.windows.map(w => {
+        const layout = layoutMap.get(w.id);
+        if (!layout) return w;
+        return {
+          ...w,
+          x: layout.x,
+          y: layout.y,
+          width: layout.width,
+          height: layout.height,
+          maximized: false,
+          snapState: 'none',
+          minimized: false,
+        };
+      })
+    }));
+  },
+  applyWorkspacePreset: (presetId, serverId) => {
+    const preset = WORKSPACE_PRESETS[presetId];
+    if (!preset) return;
+    const activeServer = serverId || useConnectionStore.getState().activeConnectionId;
+    const viewport = {
+      w: typeof window !== 'undefined' ? window.innerWidth : 1920,
+      h: typeof window !== 'undefined' ? window.innerHeight : 1080
+    };
+    const { autoHideDock, dockPosition } = useSettingsStore.getState();
+    const usable = calculateUsableDesktopArea(viewport, { autoHideDock, dockPosition });
+    const geometries = buildPresetWindowGeometries(preset, usable);
+
+    set((state) => {
+      const otherWindows = state.windows.filter(w => activeServer && w.serverId && w.serverId !== activeServer);
+      const newWindows: WindowState[] = geometries.map((geo, idx) => ({
+        id: `win-${Date.now()}-${idx}`,
+        appId: geo.appId,
+        title: geo.title,
+        serverId: activeServer ?? undefined,
+        x: geo.x,
+        y: geo.y,
+        width: geo.width,
+        height: geo.height,
+        minimized: false,
+        maximized: false,
+        fullscreen: false,
+        snapState: 'none',
+        focused: idx === geometries.length - 1,
+        zIndex: 100 + idx,
+      }));
+
+      return {
+        windows: [...otherWindows, ...newWindows],
+        nextZIndex: 100 + newWindows.length + 1
+      };
+    });
+  },
+  rebalanceWindows: (viewportW, viewportH) => {
+    const state = get();
+    const viewport = {
+      w: viewportW || (typeof window !== 'undefined' ? window.innerWidth : 1920),
+      h: viewportH || (typeof window !== 'undefined' ? window.innerHeight : 1080)
+    };
+    const { autoHideDock, dockPosition } = useSettingsStore.getState();
+    const usable = calculateUsableDesktopArea(viewport, { autoHideDock, dockPosition });
+    const rebalanced = rebalanceOffscreenWindows(state.windows, usable);
+    set({ windows: rebalanced });
+  }
 }));
 
 export interface PinnedItem {

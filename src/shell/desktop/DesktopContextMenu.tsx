@@ -3,10 +3,10 @@ import {
   Folder, FileCode, Plus, Sliders, RefreshCw, Layers3, Check,
   LayoutGrid, Palette, Sun, Moon, Minimize2, Lock, Terminal,
   Copy, Scissors, ClipboardPaste, Trash2, Layers, Archive,
-  Eye, Info, FileArchive, CheckSquare
+  Eye, Info, FileArchive, CheckSquare, Columns, SplitSquareVertical
 } from 'lucide-react';
 import { DesktopItem, DesktopContextMenuState, DesktopItemMenuState } from './types';
-import { useSettingsStore, useFileClipboardStore } from '../../lib/store';
+import { useSettingsStore, useFileClipboardStore, useWindowStore } from '../../lib/store';
 import { clampContextMenuPosition } from '../desktop-utils';
 
 interface DesktopContextMenuProps {
@@ -121,7 +121,7 @@ export default function DesktopContextMenu({
   // 1. Desktop Canvas Context Menu
   if (desktopMenu) {
     const menuWidth = 260;
-    const menuHeight = 540;
+    const menuHeight = 680;
     const { x: clampedX, y: clampedY } = clampContextMenuPosition(
       desktopMenu.x,
       desktopMenu.y,
@@ -334,6 +334,46 @@ export default function DesktopContextMenu({
         >
           {theme === 'dark' ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-blue-400" />}
           <span>Toggle {theme === 'dark' ? 'Light Mode' : 'Dark Mode'}</span>
+        </div>
+
+        <div className={`my-1.5 border-t mx-2 ${isLight ? 'border-slate-200' : 'border-white/10'}`} />
+
+        {/* Window Layout Management */}
+        <div className={`px-3.5 py-1 text-[10px] font-semibold uppercase tracking-wider flex items-center justify-between ${isLight ? 'text-slate-500' : 'text-gray-400'}`}>
+          <span>Window Layouts</span>
+          <LayoutGrid className="w-3 h-3 text-emerald-400" />
+        </div>
+        
+        <div
+          onClick={() => { useWindowStore.getState().cascadeWindows(); onClose(); }}
+          className="px-3.5 py-1.5 hover:bg-blue-600 hover:text-white rounded-lg mx-1 flex items-center space-x-2.5 cursor-pointer"
+        >
+          <SplitSquareVertical className="w-4 h-4 text-amber-400" />
+          <span>Cascade Windows</span>
+        </div>
+
+        <div
+          onClick={() => { useWindowStore.getState().tileWindowsVertically(); onClose(); }}
+          className="px-3.5 py-1.5 hover:bg-blue-600 hover:text-white rounded-lg mx-1 flex items-center space-x-2.5 cursor-pointer"
+        >
+          <Columns className="w-4 h-4 text-blue-400" />
+          <span>Tile Side-by-Side (Columns)</span>
+        </div>
+
+        <div
+          onClick={() => { useWindowStore.getState().tileWindowsHorizontally(); onClose(); }}
+          className="px-3.5 py-1.5 hover:bg-blue-600 hover:text-white rounded-lg mx-1 flex items-center space-x-2.5 cursor-pointer"
+        >
+          <Layers className="w-4 h-4 text-cyan-400" />
+          <span>Tile Stacked (Rows)</span>
+        </div>
+
+        <div
+          onClick={() => { useWindowStore.getState().tileWindowsGrid(); onClose(); }}
+          className="px-3.5 py-1.5 hover:bg-blue-600 hover:text-white rounded-lg mx-1 flex items-center space-x-2.5 cursor-pointer"
+        >
+          <LayoutGrid className="w-4 h-4 text-emerald-400" />
+          <span>Tile 2x2 Grid Matrix</span>
         </div>
 
         {/* Show Desktop */}
