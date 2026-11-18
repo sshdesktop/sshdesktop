@@ -149,11 +149,25 @@ export default function App() {
       }
     };
 
+    // Direct store hookup for universal alert helpers
+    (window as any).__sshdesktop_add_notification = (notif: any) => {
+      useNotificationStore.getState().addNotification(notif);
+    };
+
+    // User gesture listener for OS native desktop notification permissions
+    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
+      const handleUserClick = () => {
+        Notification.requestPermission().catch(() => {});
+      };
+      window.addEventListener('click', handleUserClick, { once: true });
+    }
+
     window.addEventListener('sshdesktop-ssh-disconnected', handleDisconnectEvent);
     window.addEventListener('clouddesk-ssh-disconnected', handleDisconnectEvent);
     window.addEventListener('sshdesktop-security-alert', handleSecurityAlertEvent);
     window.addEventListener('sshdesktop:notify', handleGenericNotify);
     return () => {
+      delete (window as any).__sshdesktop_add_notification;
       window.removeEventListener('sshdesktop-ssh-disconnected', handleDisconnectEvent);
       window.removeEventListener('clouddesk-ssh-disconnected', handleDisconnectEvent);
       window.removeEventListener('sshdesktop-security-alert', handleSecurityAlertEvent);

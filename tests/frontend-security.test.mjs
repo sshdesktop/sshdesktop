@@ -3166,4 +3166,54 @@ test('Alert Popup & Notification Studio utility suite: factory validation, sever
   assert.equal(parsedAudit.host, 'prod-bastion-01');
   assert.equal(parsedAudit.totalRecords, 4);
   assert.equal(parsedAudit.events[0].title, 'Unauthorized sudo attempt');
+
+  // 10. Universal Application Notification Pipeline (notifyApp, notifySuccess, notifyError, notifyWarning, notifyInfo)
+  const receivedDirectEvents = [];
+  globalThis.window.__sshdesktop_add_notification = (item) => {
+    receivedDirectEvents.push(item);
+  };
+
+  const initialDispatchedCount = dispatchedEvents.length;
+
+  const successId = alertUtils.notifySuccess('Nginx reverse proxy reloaded', undefined, 'Services');
+  assert.ok(successId.startsWith('alert-'));
+  assert.equal(receivedDirectEvents.length, 1);
+  assert.equal(receivedDirectEvents[0].type, 'success');
+  assert.equal(receivedDirectEvents[0].title, 'Services Success');
+  assert.equal(receivedDirectEvents[0].message, 'Nginx reverse proxy reloaded');
+  assert.equal(dispatchedEvents.length, initialDispatchedCount + 1);
+  assert.equal(dispatchedEvents[dispatchedEvents.length - 1].type, 'sshdesktop:notify');
+  assert.equal(dispatchedEvents[dispatchedEvents.length - 1].detail.source, 'Services');
+
+  const errorId = alertUtils.notifyError('Out of memory killed process', 'Fatal Crash', 'Docker');
+  assert.ok(errorId.startsWith('alert-'));
+  assert.equal(receivedDirectEvents.length, 2);
+  assert.equal(receivedDirectEvents[1].type, 'error');
+  assert.equal(receivedDirectEvents[1].title, 'Fatal Crash');
+  assert.equal(receivedDirectEvents[1].source, 'Docker');
+
+  const warnId = alertUtils.notifyWarning('CPU temperature threshold exceeded 85C', undefined, 'Hardware');
+  assert.ok(warnId.startsWith('alert-'));
+  assert.equal(receivedDirectEvents[2].type, 'warning');
+  assert.equal(receivedDirectEvents[2].title, 'Hardware Warning');
+
+  const infoId = alertUtils.notifyInfo('Snapshot created', undefined, 'Storage');
+  assert.ok(infoId.startsWith('alert-'));
+  assert.equal(receivedDirectEvents[3].type, 'info');
+  assert.equal(receivedDirectEvents[3].title, 'Storage');
+
+  // Clean up mock hook
+  delete globalThis.window.__sshdesktop_add_notification;
+
+  // 11. Native Notification trigger & permission safety in Node environment
+  assert.doesNotThrow(() => {
+    alertUtils.triggerNativeDesktopNotification('Test Title', 'Test Message', 'success');
+    alertUtils.triggerNativeDesktopNotification('Error Title', 'Fatal error occurred', 'error');
+  });
+
+  const permPromise = alertUtils.requestNativeNotificationPermission();
+  assert.ok(permPromise instanceof Promise);
+  permPromise.then(granted => {
+    assert.strictEqual(typeof granted, 'boolean');
+  });
 });

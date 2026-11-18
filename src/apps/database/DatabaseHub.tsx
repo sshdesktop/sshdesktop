@@ -30,6 +30,7 @@ import { DynamoStudio } from './engines/DynamoStudio';
 import { CosmosStudio } from './engines/CosmosStudio';
 import { CassandraStudio } from './engines/CassandraStudio';
 import { Db2Studio } from './engines/Db2Studio';
+import { notifySuccess, notifyError, notifyInfo } from '../../components/alert-utils';
 import { DatabaseErrorBoundary } from './components';
 import {
   dbConnect,
@@ -289,10 +290,12 @@ export const DatabaseHub: React.FC = () => {
       const safeMetadata = stripProfileSecrets(effectiveProfile);
       setProfiles(prev => prev.map(item => item.id === p.id ? safeMetadata : item));
       setActiveProfile(effectiveProfile);
+      notifySuccess(`Connected to ${effectiveProfile.name || effectiveProfile.database || effectiveProfile.engine}`, 'Database Connected', 'Database');
     } catch (err: any) {
       console.error('Failed to connect to database:', err);
       const msg = String(err?.message || err);
       setConnectionError({ id: p.id, message: msg });
+      notifyError(`Database connection failed: ${msg}`, 'Database Error', 'Database');
     } finally {
       setConnectingId(null);
     }
@@ -313,6 +316,7 @@ export const DatabaseHub: React.FC = () => {
 
     // Auto-open dedicated studio window
     setActiveProfile(profile);
+    notifySuccess(`Saved and connected to ${profile.name || profile.database || profile.engine}`, 'Database Connected', 'Database');
   };
 
   const handleCloseStudio = useCallback(async () => {
@@ -341,6 +345,7 @@ export const DatabaseHub: React.FC = () => {
     if (connectionError?.id === id) {
       setConnectionError(null);
     }
+    notifyInfo(`Profile "${id}" removed`, 'Database Profile', 'Database');
   };
 
   const handleEditProfile = async (p: DbConnectionProfile, e: React.MouseEvent) => {

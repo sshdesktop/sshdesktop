@@ -23,6 +23,7 @@ import { useUserPrivilege } from '../../lib/permissions';
 import PermissionAlertBanner from '../../components/PermissionAlertBanner';
 import PermissionAlertModal from '../../components/PermissionAlertModal';
 import { PortalContextMenu } from '../../components/PortalContextMenu';
+import { notifySuccess, notifyError, notifyWarning, notifyInfo } from '../../components/alert-utils';
 
 export * from './types';
 export * from './templates';
@@ -292,6 +293,11 @@ export default function DockerManager() {
   const showNotification = (message: string, type: 'success' | 'error' = 'success') => {
     setActionFeedback({ message, type });
     setTimeout(() => setActionFeedback(null), 4000);
+    if (type === 'error') {
+      notifyError(message, 'Docker Error', 'Docker');
+    } else {
+      notifySuccess(message, 'Docker', 'Docker');
+    }
   };
 
   // Check Docker Registry Auth / Logged in User

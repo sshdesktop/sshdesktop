@@ -22,6 +22,7 @@ import {
   buildMaskServiceCommand, 
   buildDeleteServiceCommand 
 } from './service-utils';
+import { notifySuccess, notifyError } from '../../components/alert-utils';
 
 interface ServiceItem {
   name: string;
@@ -74,7 +75,17 @@ export default function ServiceManager() {
 
   const [isLoading, setIsLoading] = useState(false);
   const [actionInProgress, setActionInProgress] = useState<string | null>(null);
-  const [actionNotice, setActionNotice] = useState<{ text: string; isError: boolean } | null>(null);
+  const [actionNotice, setActionNoticeRaw] = useState<{ text: string; isError: boolean } | null>(null);
+  const setActionNotice = useCallback((val: { text: string; isError: boolean } | null) => {
+    setActionNoticeRaw(val);
+    if (val) {
+      if (val.isError) {
+        notifyError(val.text, 'Service Error', 'Services');
+      } else {
+        notifySuccess(val.text, 'Services', 'Services');
+      }
+    }
+  }, []);
   const [restrictedAction, setRestrictedAction] = useState<string | null>(null);
 
   const activeConnId = useConnectionStore(s => s.activeConnectionId) || 'default';

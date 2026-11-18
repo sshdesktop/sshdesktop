@@ -7,6 +7,7 @@ import {
 } from 'lucide-react';
 import { useConnectionStore } from '../../lib/store';
 import { sshExec, sftpReadTextFile, sftpWriteTextFile, sendDesktopNotification } from '../../lib/tauri-bridge';
+import { notifySuccess, notifyError, notifyWarning } from '../../components/alert-utils';
 import {
   EnvItem,
   EnvScope,
@@ -91,9 +92,18 @@ export default function EnvManager() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  const showToast = (msg: string) => {
+  const showToast = (msg: string, type?: 'success' | 'error' | 'warning' | 'info') => {
     setToastMessage(msg);
     setTimeout(() => setToastMessage(null), 3500);
+    const isErr = type === 'error' || /failed|error/i.test(msg);
+    const isWarn = type === 'warning' || /warning/i.test(msg);
+    if (isErr) {
+      notifyError(msg, 'Environment Error', 'Environment');
+    } else if (isWarn) {
+      notifyWarning(msg, 'Environment Warning', 'Environment');
+    } else {
+      notifySuccess(msg, 'Environment Variables', 'Environment');
+    }
   };
 
   const toggleRevealKey = (key: string) => {

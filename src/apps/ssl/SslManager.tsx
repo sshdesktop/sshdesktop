@@ -35,6 +35,7 @@ import {
   exportCertificateInventoryCsv,
   testSslDiagnostics,
 } from './certbot-service';
+import { notifySuccess, notifyError } from '../../components/alert-utils';
 
 export default function SslManager() {
   const activeConnectionId = useConnectionStore(s => s.activeConnectionId);
@@ -52,7 +53,17 @@ export default function SslManager() {
   const [searchQuery, setSearchQuery] = useState('');
 
   // Notification Banner
-  const [message, setMessage] = useState<{ text: string; isError: boolean } | null>(null);
+  const [message, setMessageRaw] = useState<{ text: string; isError: boolean } | null>(null);
+  const setMessage = useCallback((val: { text: string; isError: boolean } | null) => {
+    setMessageRaw(val);
+    if (val) {
+      if (val.isError) {
+        notifyError(val.text, 'SSL & Certbot Error', 'SSL');
+      } else {
+        notifySuccess(val.text, 'SSL & Certbot', 'SSL');
+      }
+    }
+  }, []);
 
   // Modals & Drawers
   const [selectedCertForInspect, setSelectedCertForInspect] = useState<SslCertificate | null>(null);

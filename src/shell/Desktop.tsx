@@ -44,6 +44,7 @@ import {
   isItemIntersectingMarquee,
   sanitizeWallpaperUrl,
 } from './desktop-utils';
+import { notifySuccess, notifyError, notifyInfo } from '../components/alert-utils';
 
 export default function Desktop() {
   const { activeConnectionId, connections } = useConnectionStore();
@@ -104,13 +105,15 @@ export default function Desktop() {
   const [selectionBox, setSelectionBox] = useState<{ startX: number; startY: number; currentX: number; currentY: number } | null>(null);
   const [isSelecting, setIsSelecting] = useState(false);
 
-  // Toast Alert Notification (Replaces intrusive window.alert)
-  const [desktopToast, setDesktopToast] = useState<{ message: string; type: 'error' | 'success' | 'info' } | null>(null);
+  // Enterprise Unified Desktop Notification Dispatcher
   const showToast = useCallback((message: string, type: 'error' | 'success' | 'info' = 'info') => {
-    setDesktopToast({ message, type });
-    setTimeout(() => {
-      setDesktopToast(prev => prev?.message === message ? null : prev);
-    }, 4000);
+    if (type === 'error') {
+      notifyError(message, 'Desktop', 'Desktop');
+    } else if (type === 'success') {
+      notifySuccess(message, 'Desktop', 'Desktop');
+    } else {
+      notifyInfo(message, 'Desktop', 'Desktop');
+    }
   }, []);
 
   // Grid Snapping Mode (Persistent per user preference)
@@ -1197,19 +1200,6 @@ export default function Desktop() {
           closeWindow(winId);
         }}
       />
-
-      {/* Enterprise Non-Blocking Desktop Toast Notification */}
-      {desktopToast && (
-        <div className={`fixed bottom-24 right-6 z-[9999999] px-4 py-2.5 rounded-2xl border shadow-2xl backdrop-blur-xl flex items-center space-x-2.5 text-xs select-none animate-in slide-in-from-bottom-3 duration-200 ${
-          desktopToast.type === 'error'
-            ? 'bg-rose-950/90 border-rose-500/40 text-rose-200 shadow-rose-950/50'
-            : desktopToast.type === 'success'
-            ? 'bg-emerald-950/90 border-emerald-500/40 text-emerald-200 shadow-emerald-950/50'
-            : 'bg-slate-900/90 border-blue-500/40 text-blue-200 shadow-slate-950/50'
-        }`}>
-          <span className="font-medium">{desktopToast.message}</span>
-        </div>
-      )}
     </div>
   );
 }

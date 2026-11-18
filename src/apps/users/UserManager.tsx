@@ -18,6 +18,7 @@ import { useUserPrivilege } from '../../lib/permissions';
 import PermissionAlertBanner from '../../components/PermissionAlertBanner';
 import PermissionAlertModal from '../../components/PermissionAlertModal';
 import { PortalContextMenu } from '../../components/PortalContextMenu';
+import { notifySuccess, notifyError } from '../../components/alert-utils';
 
 interface UserEntry {
   username: string;
@@ -121,7 +122,17 @@ export default function UserManager() {
   const [groupStatus, setGroupStatus] = useState<string | null>(null);
 
   // Notification Toast
-  const [notice, setNotice] = useState<{ text: string; isError: boolean } | null>(null);
+  const [notice, setNoticeRaw] = useState<{ text: string; isError: boolean } | null>(null);
+  const setNotice = useCallback((val: { text: string; isError: boolean } | null) => {
+    setNoticeRaw(val);
+    if (val) {
+      if (val.isError) {
+        notifyError(val.text, 'User Manager Error', 'Users');
+      } else {
+        notifySuccess(val.text, 'Users & Groups', 'Users');
+      }
+    }
+  }, []);
   const [restrictedAction, setRestrictedAction] = useState<string | null>(null);
 
   // Popup Window Error Alert Modal

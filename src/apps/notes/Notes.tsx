@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   StickyNote,
   Plus,
@@ -48,6 +48,7 @@ import {
   exportNotesToCombinedMarkdown,
   exportNotesToJson
 } from './notes-utils';
+import { notifySuccess, notifyError } from '../../components/alert-utils';
 
 export default function Notes() {
   // Folders state with persistence
@@ -80,7 +81,17 @@ export default function Notes() {
   const [searchQuery, setSearchQuery] = useState('');
   const [viewMode, setViewMode] = useState<'split' | 'edit' | 'preview'>('split');
   const [copied, setCopied] = useState(false);
-  const [actionNotice, setActionNotice] = useState<{ text: string; isError: boolean } | null>(null);
+  const [actionNotice, setActionNoticeRaw] = useState<{ text: string; isError: boolean } | null>(null);
+  const setActionNotice = useCallback((val: { text: string; isError: boolean } | null) => {
+    setActionNoticeRaw(val);
+    if (val) {
+      if (val.isError) {
+        notifyError(val.text, 'Notes Error', 'Notes');
+      } else {
+        notifySuccess(val.text, 'Quick Notes', 'Notes');
+      }
+    }
+  }, []);
 
   // Modals state
   const [showDeleteConfirm, setShowDeleteConfirm] = useState<string | null>(null);

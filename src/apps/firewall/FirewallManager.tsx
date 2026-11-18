@@ -16,6 +16,7 @@ import { useConnectionStore } from '../../lib/store';
 import { useUserPrivilege } from '../../lib/permissions';
 import PermissionAlertBanner from '../../components/PermissionAlertBanner';
 import PermissionAlertModal from '../../components/PermissionAlertModal';
+import { notifySuccess, notifyError } from '../../components/alert-utils';
 
 // Subcomponents and Modals
 import FirewallContextMenu from './components/FirewallContextMenu';
@@ -127,6 +128,11 @@ export default function FirewallManager() {
   const showToast = (message: string, type: 'success' | 'error' = 'success') => {
     setToastMessage({ message, type });
     setTimeout(() => setToastMessage(null), 4000);
+    if (type === 'error') {
+      notifyError(message, 'Firewall Error', 'Firewall');
+    } else {
+      notifySuccess(message, 'Firewall', 'Firewall');
+    }
   };
 
   // Keyboard Navigation

@@ -16,6 +16,7 @@ import {
   parseCrontab,
   buildSafeCrontabUpdateScript
 } from './cron-utils';
+import { notifySuccess, notifyError } from '../../components/alert-utils';
 
 interface CronEntry {
   id: string;
@@ -165,6 +166,11 @@ export default function CronManager() {
   const showNotification = useCallback((msg: string, type: 'success' | 'error' = 'success') => {
     setFeedback({ msg, type });
     setTimeout(() => setFeedback(null), 3500);
+    if (type === 'error') {
+      notifyError(msg, 'Cron Scheduler Error', 'Cron');
+    } else {
+      notifySuccess(msg, 'Cron Scheduler', 'Cron');
+    }
   }, []);
 
   // Keyboard Navigation

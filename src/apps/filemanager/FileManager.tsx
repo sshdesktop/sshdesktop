@@ -35,6 +35,7 @@ import {
   NewFolderModal, NewFileModal, RenameModal, ScriptOutputModal, PermissionAlertModal 
 } from './modals/ItemActionModals';
 import { useUserPrivilege } from '../../lib/permissions';
+import { notifySuccess, notifyError, notifyWarning, notifyInfo } from '../../components/alert-utils';
 
 export const FileManager: React.FC = () => {
   const { activeConnectionId, connections } = useConnectionStore();
@@ -222,12 +223,22 @@ export const FileManager: React.FC = () => {
   const { openFileInEditor, finderTargetPath, clearFinderTarget, openTerminalInDir } = useEditorStore();
   const { favorites, addFavorite, removeFavorite, pinToDesktop, showHiddenFiles, updateSettings } = useSettingsStore();
 
-  const showToast = useCallback((msg: string) => {
+  const showToast = useCallback((msg: string, type?: 'success' | 'error' | 'warning' | 'info') => {
     if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
     setToastMessage(msg);
     toastTimeoutRef.current = setTimeout(() => {
       setToastMessage(null);
     }, 2800);
+
+    const isErr = type === 'error' || /failed|error|denied|cannot/i.test(msg);
+    const isWarn = type === 'warning' || /warning|cancelled/i.test(msg);
+    if (isErr) {
+      notifyError(msg, 'File Manager Error', 'Files');
+    } else if (isWarn) {
+      notifyWarning(msg, 'File Manager Notice', 'Files');
+    } else {
+      notifySuccess(msg, 'File Manager', 'Files');
+    }
   }, []);
 
   // Directory Loader

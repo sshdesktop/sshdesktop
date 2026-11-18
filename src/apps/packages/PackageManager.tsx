@@ -48,6 +48,7 @@ import {
   LockStatusResult,
   PackageItemLike
 } from './package-utils';
+import { notifySuccess, notifyError } from '../../components/alert-utils';
 
 export interface PackageItem extends PackageItemLike {
   name: string;
@@ -206,7 +207,17 @@ export default function PackageManager() {
   const batchAbortRef = useRef<boolean>(false);
 
   // Notice Toast
-  const [actionNotice, setActionNotice] = useState<{ text: string; isError: boolean } | null>(null);
+  const [actionNotice, setActionNoticeRaw] = useState<{ text: string; isError: boolean } | null>(null);
+  const setActionNotice = useCallback((val: { text: string; isError: boolean } | null) => {
+    setActionNoticeRaw(val);
+    if (val) {
+      if (val.isError) {
+        notifyError(val.text, 'Package Error', 'Packages');
+      } else {
+        notifySuccess(val.text, 'Packages', 'Packages');
+      }
+    }
+  }, []);
 
   // Custom Package Install Modal
   const [showInstallModal, setShowInstallModal] = useState(false);

@@ -46,6 +46,7 @@ import {
   saveStoredFleetMatrix,
   getDefaultFleetMatrix,
 } from './automation-service';
+import { notifySuccess, notifyError } from '../../components/alert-utils';
 
 // Utility helper to trigger client-side file download
 function downloadTextFile(filename: string, content: string, mimeType = 'text/plain;charset=utf-8') {
@@ -216,7 +217,17 @@ export default function AutomationApp() {
   const [selectedRecipeCategory, setSelectedRecipeCategory] = useState<string>('all');
 
   // Status Notification
-  const [bannerNotice, setBannerNotice] = useState<{ text: string; isError?: boolean } | null>(null);
+  const [bannerNotice, setBannerNoticeRaw] = useState<{ text: string; isError?: boolean } | null>(null);
+  const setBannerNotice = useCallback((val: { text: string; isError?: boolean } | null) => {
+    setBannerNoticeRaw(val);
+    if (val) {
+      if (val.isError) {
+        notifyError(val.text, 'Fleet Automation Error', 'Automation');
+      } else {
+        notifySuccess(val.text, 'Fleet Automation', 'Automation');
+      }
+    }
+  }, []);
 
   // Load recipes, history, and fleet matrix on mount
   useEffect(() => {

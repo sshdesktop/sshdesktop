@@ -256,3 +256,125 @@ export function exportNotificationsAuditLog(
     })),
   }, null, 2);
 }
+
+/**
+ * Universal Application Notification Payload Interface
+ */
+export interface AppNotificationPayload {
+  message: string;
+  title?: string;
+  source?: string;
+  duration?: number;
+  actionLabel?: string;
+  actionId?: string;
+}
+
+/**
+ * Dispatches an OS-level native notification via the Web Notification API if permitted.
+ */
+export function triggerNativeDesktopNotification(
+  title: string,
+  message: string,
+  type: AlertSeverity = 'info'
+): void {
+  try {
+    if (typeof window === 'undefined' || !('Notification' in window)) return;
+    if (Notification.permission === 'granted') {
+      const icon = type === 'error' ? '🔴' : type === 'warning' ? '🟡' : type === 'success' ? '🟢' : 'ℹ️';
+      new Notification(`${icon} ${title}`, {
+        body: message,
+        silent: true,
+      });
+    }
+  } catch {
+    // Suppress errors in sandboxed / non-secure contexts
+  }
+}
+
+/**
+ * Requests native desktop notification permission if not yet decided.
+ */
+export async function requestNativeNotificationPermission(): Promise<boolean> {
+  try {
+    if (typeof window === 'undefined' || !('Notification' in window)) return false;
+    if (Notification.permission === 'granted') return true;
+    if (Notification.permission === 'denied') return false;
+    const res = await Notification.requestPermission();
+    return res === 'granted';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Universal Application Notification Dispatcher
+ * Normalizes payload, triggers custom DOM event for decoupled subscribers,
+ * calls global store dispatcher if registered, and triggers native OS notification.
+ */
+export function notifyApp(
+  type: AlertSeverity,
+  payload: AppNotificationPayload | string,
+  sourceDefault?: string
+): string {
+  const message = typeof payload === 'string' ? payload : payload.message;
+  const title = typeof payload === 'string' ? undefined : payload.title;
+  const source = (typeof payload !== 'string' && payload.source) ? payload.source : sourceDefault;
+  const duration = typeof payload !== 'string' ? payload.duration : undefined;
+  const actionLabel = typeof payload !== 'string' ? payload.actionLabel : undefined;
+  const actionId = typeof payload !== 'string' ? payload.actionId : undefined;
+
+  const notif = createNotification(
+    title || (
+      type === 'error' ? `${source ? source + ' Error' : 'System Error'}` :
+      type === 'warning' ? `${source ? source + ' Warning' : 'Warning'}` :
+      type === 'success' ? `${source ? source + ' Success' : 'Success'}` :
+      `${source ? source : 'Notice'}`
+    ),
+    message,
+    type,
+    {
+      duration,
+      actionLabel,
+      actionId,
+      source,
+    }
+  );
+
+  if (typeof window !== 'undefined') {
+    // 1. Check if store handler is directly registered on window
+    const storeDispatch = (window as any).__sshdesktop_add_notification;
+    if (typeof storeDispatch === 'function') {
+      try {
+        storeDispatch(notif);
+      } catch {}
+    }
+
+    // 2. Dispatch custom DOM event
+    try {
+      window.dispatchEvent(new CustomEvent('sshdesktop:notify', {
+        detail: notif,
+      }));
+    } catch {}
+
+    // 3. Trigger native OS desktop notification
+    triggerNativeDesktopNotification(notif.title, notif.message, type);
+  }
+
+  return notif.id;
+}
+
+export function notifySuccess(message: string, title?: string, source?: string): string {
+  return notifyApp('success', { message, title, source }, source);
+}
+
+export function notifyError(message: string, title?: string, source?: string): string {
+  return notifyApp('error', { message, title, source }, source);
+}
+
+export function notifyWarning(message: string, title?: string, source?: string): string {
+  return notifyApp('warning', { message, title, source }, source);
+}
+
+export function notifyInfo(message: string, title?: string, source?: string): string {
+  return notifyApp('info', { message, title, source }, source);
+}
