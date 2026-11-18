@@ -28,6 +28,15 @@ const settingsUtilsOutFile = path.join(tempOutDir, 'settings-utils.mjs');
 const desktopUtilsOutFile = path.join(tempOutDir, 'desktop-utils.mjs');
 const dbUtilsOutFile = path.join(tempOutDir, 'database-utils.mjs');
 const dockUtilsOutFile = path.join(tempOutDir, 'dock-utils.mjs');
+const notesUtilsOutFile = path.join(tempOutDir, 'notes-utils.mjs');
+
+await build({
+  entryPoints: [path.resolve('src/apps/notes/notes-utils.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'browser',
+  outfile: notesUtilsOutFile,
+});
 
 await build({
   entryPoints: [path.resolve('src/shell/dock-utils.ts')],
@@ -291,6 +300,7 @@ const settingsUtils = await import(pathToFileURL(settingsUtilsOutFile).href);
 const desktopUtils = await import(pathToFileURL(desktopUtilsOutFile).href);
 const dbUtils = await import(pathToFileURL(dbUtilsOutFile).href);
 const dockUtils = await import(pathToFileURL(dockUtilsOutFile).href);
+const notesUtils = await import(pathToFileURL(notesUtilsOutFile).href);
 
 test('getStoredSession scrubs legacy bearer tokens and expired sessions from storage', () => {
   mockLocalStorage.clear();
@@ -2784,4 +2794,114 @@ test('Start Bar, Dock & Taskbar shell utilities: app registry, dynamic running a
   // Boundary clamping
   assert.equal(dockUtils.getAdjacentNavIndex(23, 'right', total, cols), 23);
   assert.equal(dockUtils.getAdjacentNavIndex(0, 'up', total, cols), 0);
+});
+
+test('Notes & Markdown Studio utility suite: schema validation, PBKDF2/AES-256-GCM encryption round-trip, markdown tokenization, task toggling, and multi-format exports', async () => {
+  // 1. extractNoteTitle & extractNoteSnippet
+  assert.equal(notesUtils.extractNoteTitle('# Server Maintenance Plan\nDetails here...'), 'Server Maintenance Plan');
+  assert.equal(notesUtils.extractNoteTitle('### Database Cluster Migration'), 'Database Cluster Migration');
+  assert.equal(notesUtils.extractNoteTitle(''), 'Untitled Note');
+  assert.equal(notesUtils.extractNoteSnippet('# Heading\nLine 1\nLine 2'), 'Line 1 Line 2');
+
+  // 2. calculateNoteStats
+  const sampleMd = '# Title\nHere is a note with five words.\n- [ ] Task 1\n- [x] Task 2 completed';
+  const stats = notesUtils.calculateNoteStats(sampleMd);
+  assert.equal(stats.lines, 4);
+  assert.ok(stats.words >= 9);
+  assert.equal(stats.tasksTotal, 2);
+  assert.equal(stats.tasksCompleted, 1);
+  assert.equal(stats.readingTimeMinutes, 1);
+
+  // 3. toggleTaskInMarkdown
+  const initialTaskText = '- [ ] Deploy to production\n- [x] Run test suite';
+  const toggled0 = notesUtils.toggleTaskInMarkdown(initialTaskText, 0);
+  assert.match(toggled0, /- \[x\] Deploy to production/);
+  const toggled1 = notesUtils.toggleTaskInMarkdown(toggled0, 1);
+  assert.match(toggled1, /- \[ \] Run test suite/);
+
+  // 4. parseMarkdownBlocks
+  const codeDoc = '# Heading\n```bash\necho "hello"\n```\n- [ ] Do it\n> Quote text';
+  const blocks = notesUtils.parseMarkdownBlocks(codeDoc);
+  assert.equal(blocks[0].type, 'heading');
+  assert.equal(blocks[0].level, 1);
+  assert.equal(blocks[1].type, 'code_block');
+  assert.equal(blocks[1].language, 'bash');
+  assert.equal(blocks[1].content, 'echo "hello"');
+  assert.equal(blocks[2].type, 'task_item');
+  assert.equal(blocks[2].isCompleted, false);
+  assert.equal(blocks[3].type, 'blockquote');
+
+  // 5. validateNotesPayload & validateFoldersPayload
+  const rawNotes = [
+    { id: 'n1', title: 'Note 1', body: 'body 1' },
+    { id: 'n1', title: 'Duplicate' }, // duplicate id dropped
+    { invalid: true }
+  ];
+  const validatedNotes = notesUtils.validateNotesPayload(rawNotes);
+  assert.equal(validatedNotes.length, 1);
+  assert.equal(validatedNotes[0].id, 'n1');
+  assert.equal(validatedNotes[0].folderId, 'snippets');
+
+  const rawFolders = [
+    { id: 'custom-1', name: 'My Custom Folder' }
+  ];
+  const validatedFolders = notesUtils.validateFoldersPayload(rawFolders);
+  assert.ok(validatedFolders.some(f => f.id === 'all'));
+  assert.ok(validatedFolders.some(f => f.id === 'custom-1'));
+
+  // 6. filterNotes
+  const testNotes = [
+    { id: '1', folderId: 'deployments', title: 'Kubernetes rollout', body: 'kubectl apply -f app.yaml' },
+    { id: '2', folderId: 'snippets', title: 'PostgreSQL backup', body: 'pg_dump -U postgres dbname' }
+  ];
+  assert.equal(notesUtils.filterNotes(testNotes, 'all', 'kubectl').length, 1);
+  assert.equal(notesUtils.filterNotes(testNotes, 'deployments', '').length, 1);
+  assert.equal(notesUtils.filterNotes(testNotes, 'snippets', 'kubectl').length, 0);
+
+  // 7. formatNoteTimestamp
+  assert.equal(notesUtils.formatNoteTimestamp(''), '—');
+  const nowIso = new Date().toISOString();
+  assert.equal(notesUtils.formatNoteTimestamp(nowIso), 'Just now');
+
+  // 8. Isomorphic AES-256-GCM Encryption & Decryption Round-trip
+  const secretNotes = [
+    { id: 'sec-1', folderId: 'security', title: 'Production DB Password', body: 'SuperSecret123!', updatedAt: nowIso }
+  ];
+  const passphrase = 'MasterVaultPassword2026!';
+  const encryptedBundle = await notesUtils.encryptNotesBackup(secretNotes, passphrase);
+  assert.match(encryptedBundle, /sshdesktop-notes-aes256gcm-v2/);
+  assert.match(encryptedBundle, /"salt":/);
+  assert.match(encryptedBundle, /"iv":/);
+  assert.match(encryptedBundle, /"data":/);
+
+  // Decrypt with correct passphrase
+  const decrypted = await notesUtils.decryptNotesBackup(encryptedBundle, passphrase);
+  assert.equal(decrypted.length, 1);
+  assert.equal(decrypted[0].title, 'Production DB Password');
+  assert.equal(decrypted[0].body, 'SuperSecret123!');
+
+  // Decrypt with wrong passphrase must fail
+  await assert.rejects(
+    async () => await notesUtils.decryptNotesBackup(encryptedBundle, 'WrongPassword123!'),
+    /Decryption failed/
+  );
+
+  // Short passphrase reject
+  await assert.rejects(
+    async () => await notesUtils.encryptNotesBackup(secretNotes, 'short'),
+    /at least 8 characters/
+  );
+
+  // 9. Multi-Format Exports
+  const singleMd = notesUtils.exportNoteToMarkdown(secretNotes[0]);
+  assert.match(singleMd, /title: "Production DB Password"/);
+  assert.match(singleMd, /SuperSecret123!/);
+
+  const combinedMd = notesUtils.exportNotesToCombinedMarkdown(secretNotes);
+  assert.match(combinedMd, /# Production DB Password/);
+
+  const jsonExport = notesUtils.exportNotesToJson(secretNotes);
+  const parsedJson = JSON.parse(jsonExport);
+  assert.equal(parsedJson.schema, 'sshdesktop-notes-json-v1');
+  assert.equal(parsedJson.count, 1);
 });
