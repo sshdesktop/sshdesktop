@@ -1,19 +1,30 @@
 import React, { useState, useEffect } from 'react';
 import { motion } from 'framer-motion';
-import { Search, X } from 'lucide-react';
+import { Search, X, Pin, PinOff, ExternalLink, PlusSquare, Info } from 'lucide-react';
 import { useWindowManager } from '../lib/hooks/useWindowManager';
+import { useSettingsStore, useWindowStore } from '../lib/store';
 import {
   ALL_SHELL_APPS,
   filterLauncherApps,
   getAdjacentNavIndex,
   ShellAppMeta
 } from './dock-utils';
+import { PortalContextMenu } from '../components/PortalContextMenu';
 
 export default function AppLauncher({ onClose }: { onClose: () => void }) {
   const { openApp } = useWindowManager();
+  const { pinnedApps, togglePinApp } = useSettingsStore();
+  const windows = useWindowStore(s => s.windows);
   const [query, setQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
   const [focusedIndex, setFocusedIndex] = useState(0);
+
+  // Right-click context menu state
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    app: ShellAppMeta;
+  } | null>(null);
 
   const categories = ['All', 'Core', 'System', 'DevOps', 'Network', 'Security', 'Data', 'Utility'];
 
@@ -129,6 +140,15 @@ export default function AppLauncher({ onClose }: { onClose: () => void }) {
                 openApp(app.id, app.label);
                 onClose();
               }}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setContextMenu({
+                  x: e.clientX,
+                  y: e.clientY,
+                  app,
+                });
+              }}
               onMouseEnter={() => setFocusedIndex(index)}
             >
               <div
@@ -155,6 +175,90 @@ export default function AppLauncher({ onClose }: { onClose: () => void }) {
       {filtered.length === 0 && (
         <div className="text-gray-400 text-sm mt-16 font-medium">No applications found matching "{query}"</div>
       )}
+
+      {/* App Launcher Right-Click Context Menu */}
+      {contextMenu && (() => {
+        const isPinned = pinnedApps.includes(contextMenu.app.id);
+        const appWindows = windows.filter(w => w.appId === contextMenu.app.id);
+        const openCount = appWindows.length;
+
+        return (
+          <PortalContextMenu
+            x={contextMenu.x}
+            y={contextMenu.y}
+            onClose={() => setContextMenu(null)}
+            className="w-56 bg-[#181825]/95 backdrop-blur-2xl border border-white/15 rounded-xl shadow-2xl py-1.5 text-xs text-gray-200 select-none z-[100000]"
+          >
+            <div className="px-3 py-1.5 font-semibold text-white border-b border-white/10 mb-1 flex items-center justify-between">
+              <span className="truncate">{contextMenu.app.label}</span>
+              <span className="text-[10px] text-blue-400 font-mono bg-blue-500/15 px-1.5 py-0.5 rounded-full border border-blue-500/30">
+                {contextMenu.app.category}
+              </span>
+            </div>
+
+            <button
+              onClick={() => {
+                openApp(contextMenu.app.id, contextMenu.app.label);
+                setContextMenu(null);
+                onClose();
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-blue-600 hover:text-white flex items-center gap-2 transition-colors cursor-pointer"
+            >
+              <ExternalLink className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Open Application</span>
+            </button>
+
+            <button
+              onClick={() => {
+                const nextTitle = openCount > 0
+                  ? `${contextMenu.app.label} (${openCount + 1})`
+                  : contextMenu.app.label;
+                openApp(contextMenu.app.id, nextTitle);
+                setContextMenu(null);
+                onClose();
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-blue-600 hover:text-white flex items-center gap-2 transition-colors cursor-pointer"
+            >
+              <PlusSquare className="w-3.5 h-3.5 text-cyan-400" />
+              <span>Open in New Window</span>
+            </button>
+
+            <div className="my-1 border-t border-white/10" />
+
+            {/* Pin / Unpin Action */}
+            <button
+              onClick={() => {
+                togglePinApp(contextMenu.app.id);
+                setContextMenu(null);
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-blue-600 hover:text-white flex items-center gap-2 transition-colors cursor-pointer"
+            >
+              {isPinned ? (
+                <>
+                  <PinOff className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Unpin from Start Bar / Dock</span>
+                </>
+              ) : (
+                <>
+                  <Pin className="w-3.5 h-3.5 text-blue-400" />
+                  <span>Pin to Start Bar / Dock</span>
+                </>
+              )}
+            </button>
+
+            {/* Metadata Footer */}
+            <div className="mt-1 px-3 py-1 border-t border-white/10 text-[10px] text-gray-400 flex items-center justify-between">
+              <span className="flex items-center gap-1">
+                <Info className="w-3 h-3 text-gray-500" />
+                Status:
+              </span>
+              <span className={openCount > 0 ? 'text-emerald-400 font-semibold' : 'text-gray-400'}>
+                {openCount > 0 ? `${openCount} Running` : 'Idle'}
+              </span>
+            </div>
+          </PortalContextMenu>
+        );
+      })()}
     </motion.div>
   );
 }

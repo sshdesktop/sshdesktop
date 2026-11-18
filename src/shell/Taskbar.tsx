@@ -342,10 +342,23 @@ export default function Taskbar({
       className={`taskbar-bar fixed top-0 left-0 w-full h-8 backdrop-blur-xl border-b flex items-center justify-between px-2.5 z-[999999] text-xs window-drag select-none shadow-sm ${
       isLight ? 'bg-white/85 text-slate-800 border-black/10' : 'bg-[#14141e]/90 text-gray-300 border-white/[0.08]'
     }`}>
-      {/* LEFT SECTION: Clean Brand Logo & Title (Start, System Settings & Active Tabs Removed) */}
-      <div className="flex items-center space-x-2.5 window-no-drag shrink-0 pl-1.5 select-none">
-        <SshDesktopLogo className="w-4 h-4 text-blue-400" />
-        <span className="font-bold text-xs tracking-tight text-white/95 font-sans">SSH Desktop</span>
+      {/* LEFT SECTION: Start Button & Brand Logo */}
+      <div className="flex items-center space-x-2 window-no-drag shrink-0 pl-1 select-none">
+        <button
+          onClick={onToggleLauncher}
+          className={`flex items-center space-x-1.5 px-2 py-1 rounded-md transition-all cursor-pointer group ${
+            isLight
+              ? 'hover:bg-black/10 active:bg-black/15 text-slate-800'
+              : 'hover:bg-white/10 active:bg-white/15 text-white/95'
+          }`}
+          title="Start Menu / Applications Launchpad (Click to open all apps)"
+        >
+          <SshDesktopLogo className="w-4 h-4 text-blue-400 group-hover:scale-110 transition-transform" />
+          <span className="font-bold text-xs tracking-tight font-sans">SSH Desktop</span>
+          <span className="text-[10px] bg-blue-500/20 text-blue-300 px-1.5 py-0.2 rounded font-sans font-medium hidden sm:inline-block border border-blue-400/20">
+            Start
+          </span>
+        </button>
       </div>
 
       {/* Center Draggable Spacer */}

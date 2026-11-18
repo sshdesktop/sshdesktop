@@ -22,7 +22,7 @@ export default function Dock({
 }) {
   const { openApp, windows, launchingAppId } = useWindowManager();
   const { minimizeWindow, restoreWindow, focusWindow, bringToFront, closeWindow } = useWindowStore();
-  const { autoHideDock, theme } = useSettingsStore();
+  const { autoHideDock, theme, pinnedApps, togglePinApp } = useSettingsStore();
   
   const [isHovered, setIsHovered] = useState(false);
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
@@ -34,33 +34,12 @@ export default function Dock({
     item: ResolvedDockItem;
   } | null>(null);
 
-  // Pinned Apps Persistence
-  const [pinnedAppIds, setPinnedAppIds] = useState<string[]>(() => {
-    try {
-      const saved = localStorage.getItem('sshdesktop_pinned_dock_apps_v1');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        const validated = validatePinnedDockApps(parsed);
-        if (validated.valid) return validated.pinned;
-      }
-    } catch {}
-    return DEFAULT_PINNED_DOCK_APPS;
-  });
-
-  useEffect(() => {
-    try {
-      localStorage.setItem('sshdesktop_pinned_dock_apps_v1', JSON.stringify(pinnedAppIds));
-    } catch {}
-  }, [pinnedAppIds]);
+  const pinnedAppIds = (Array.isArray(pinnedApps) && pinnedApps.length > 0)
+    ? pinnedApps
+    : DEFAULT_PINNED_DOCK_APPS;
 
   const togglePin = (appId: string) => {
-    setPinnedAppIds(prev => {
-      if (prev.includes(appId)) {
-        return prev.filter(id => id !== appId);
-      } else {
-        return [...prev, appId];
-      }
-    });
+    togglePinApp(appId);
   };
 
   const isLight = theme === 'light';

@@ -24,6 +24,7 @@ import {
   createNotification,
   playAlertChime,
 } from '../components/alert-utils';
+import { DEFAULT_DAILY_USE_APPS, validatePinnedDockApps } from '../shell/dock-utils';
 
 interface ConnectionState {
   connections: SavedConnection[];
@@ -946,11 +947,14 @@ interface SettingsState {
   autoHideDock: boolean;
   favorites: string[];
   pinnedDesktopItems: PinnedItem[];
+  pinnedApps: string[];
   pinToDesktop: (item: PinnedItem) => void;
   unpinFromDesktop: (id: string) => void;
   addFavorite: (path: string) => void;
   removeFavorite: (path: string) => void;
-  updateSettings: (newSettings: Partial<Omit<SettingsState, 'updateSettings' | 'addFavorite' | 'removeFavorite' | 'pinToDesktop' | 'unpinFromDesktop'>>) => void;
+  togglePinApp: (appId: string) => void;
+  setPinnedApps: (apps: string[]) => void;
+  updateSettings: (newSettings: Partial<Omit<SettingsState, 'updateSettings' | 'addFavorite' | 'removeFavorite' | 'pinToDesktop' | 'unpinFromDesktop' | 'togglePinApp' | 'setPinnedApps'>>) => void;
 }
 
 export const useSettingsStore = create<SettingsState>()(
@@ -968,6 +972,7 @@ export const useSettingsStore = create<SettingsState>()(
       autoHideDock: false,
       favorites: ['/', '/home', '/etc', '/var/log', '/tmp'],
       pinnedDesktopItems: [],
+      pinnedApps: [...DEFAULT_DAILY_USE_APPS],
       pinToDesktop: (item) => set((state) => ({
         pinnedDesktopItems: [...state.pinnedDesktopItems.filter(p => p.id !== item.id), item]
       })),
@@ -987,6 +992,7 @@ export const useSettingsStore = create<SettingsState>()(
           show_hidden_files: state.showHiddenFiles,
           wallpaper: state.wallpaper,
           favorites: nextFavs,
+          pinned_apps: state.pinnedApps,
         }).catch(() => {});
         return { favorites: nextFavs };
       }),
@@ -1003,11 +1009,52 @@ export const useSettingsStore = create<SettingsState>()(
           show_hidden_files: state.showHiddenFiles,
           wallpaper: state.wallpaper,
           favorites: nextFavs,
+          pinned_apps: state.pinnedApps,
         }).catch(() => {});
         return { favorites: nextFavs };
       }),
+      togglePinApp: (appId: string) => set((state) => {
+        const isPinned = state.pinnedApps.includes(appId);
+        const nextPinned = isPinned
+          ? state.pinnedApps.filter(id => id !== appId)
+          : [...state.pinnedApps, appId];
+        const validated = validatePinnedDockApps(nextPinned).pinned;
+        settingsSave({
+          theme: state.theme,
+          accent_color: state.accentColor,
+          terminal_font_size: state.terminalFontSize,
+          terminal_color_scheme: 'catppuccin-mocha',
+          editor_font_size: 14,
+          dock_position: state.dockPosition,
+          polling_interval_ms: (state.pollingInterval || 15) * 1000,
+          show_hidden_files: state.showHiddenFiles,
+          wallpaper: state.wallpaper,
+          favorites: state.favorites,
+          pinned_apps: validated,
+        }).catch(() => {});
+        return { pinnedApps: validated };
+      }),
+      setPinnedApps: (apps: string[]) => set((state) => {
+        const validated = validatePinnedDockApps(apps).pinned;
+        settingsSave({
+          theme: state.theme,
+          accent_color: state.accentColor,
+          terminal_font_size: state.terminalFontSize,
+          terminal_color_scheme: 'catppuccin-mocha',
+          editor_font_size: 14,
+          dock_position: state.dockPosition,
+          polling_interval_ms: (state.pollingInterval || 15) * 1000,
+          show_hidden_files: state.showHiddenFiles,
+          wallpaper: state.wallpaper,
+          favorites: state.favorites,
+          pinned_apps: validated,
+        }).catch(() => {});
+        return { pinnedApps: validated };
+      }),
       updateSettings: (newSettings) => set((state) => {
         const next = { ...state, ...newSettings };
+        const safePinned = next.pinnedApps ? validatePinnedDockApps(next.pinnedApps).pinned : state.pinnedApps;
+        next.pinnedApps = safePinned;
         settingsSave({
           theme: next.theme,
           accent_color: next.accentColor,
@@ -1019,6 +1066,7 @@ export const useSettingsStore = create<SettingsState>()(
           show_hidden_files: next.showHiddenFiles,
           wallpaper: next.wallpaper,
           favorites: next.favorites,
+          pinned_apps: safePinned,
         }).catch(() => {});
         return next;
       })
@@ -1038,6 +1086,9 @@ export const useSettingsStore = create<SettingsState>()(
               pollingInterval: saved.polling_interval_ms ? Math.round(saved.polling_interval_ms / 1000) : state.pollingInterval,
               wallpaper: saved.wallpaper || state.wallpaper,
               favorites: saved.favorites || state.favorites,
+              pinnedApps: saved.pinned_apps && Array.isArray(saved.pinned_apps)
+                ? validatePinnedDockApps(saved.pinned_apps).pinned
+                : state.pinnedApps,
             });
           }
         }).catch(() => {});

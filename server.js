@@ -151,6 +151,16 @@ try {
 
 const CONNECTIONS_FILE = path.join(DATA_DIR, 'connections.json');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
+const PINNED_APPS_FILE = path.join(DATA_DIR, 'pinned_apps.json');
+const DEFAULT_PINNED_DAILY_APPS = [
+  'terminal',
+  'files',
+  'editor',
+  'monitor',
+  'docker',
+  'database',
+  'ssh',
+];
 const AUTH_FILE = path.join(DATA_DIR, 'auth.json');
 const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
 const AUDIT_LOG_FILE = path.join(DATA_DIR, 'audit.log');
@@ -6362,11 +6372,39 @@ fi
     }
 
     case 'settings_get': {
-      return readJsonSafe(SETTINGS_FILE, { theme: 'catppuccin-mocha', accentColor: 'blue', fontSize: 14 });
+      const settings = readJsonSafe(SETTINGS_FILE, {
+        theme: 'catppuccin-mocha',
+        accentColor: 'blue',
+        fontSize: 14,
+        pinned_apps: [...DEFAULT_PINNED_DAILY_APPS],
+      });
+      if (!Array.isArray(settings.pinned_apps)) {
+        const pinned = readJsonSafe(PINNED_APPS_FILE, null);
+        settings.pinned_apps = Array.isArray(pinned) && pinned.length > 0 ? pinned : [...DEFAULT_PINNED_DAILY_APPS];
+      }
+      return settings;
     }
 
     case 'settings_save': {
-      if (args?.settings) writeJsonSafe(SETTINGS_FILE, args.settings);
+      if (args?.settings) {
+        writeJsonSafe(SETTINGS_FILE, args.settings);
+        if (Array.isArray(args.settings.pinned_apps)) {
+          writeJsonSafe(PINNED_APPS_FILE, args.settings.pinned_apps);
+        }
+        // Mirror to /home/$USER/.sshdesktop if DATA_DIR is separate
+        try {
+          const homeDotDir = path.join(os.homedir() || '.', '.sshdesktop');
+          if (homeDotDir && path.resolve(homeDotDir) !== path.resolve(DATA_DIR)) {
+            if (!fs.existsSync(homeDotDir)) {
+              fs.mkdirSync(homeDotDir, { recursive: true, mode: 0o700 });
+            }
+            writeJsonSafe(path.join(homeDotDir, 'settings.json'), args.settings);
+            if (Array.isArray(args.settings.pinned_apps)) {
+              writeJsonSafe(path.join(homeDotDir, 'pinned_apps.json'), args.settings.pinned_apps);
+            }
+          }
+        } catch {}
+      }
       return;
     }
 

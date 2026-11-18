@@ -2718,6 +2718,10 @@ test('Start Bar, Dock & Taskbar shell utilities: app registry, dynamic running a
   assert.equal(dockUtils.validatePinnedDockApps(null).valid, false);
   assert.equal(dockUtils.validatePinnedDockApps([]).valid, false);
   assert.equal(dockUtils.validatePinnedDockApps('not an array').valid, false);
+  assert.deepEqual(dockUtils.DEFAULT_DAILY_USE_APPS, ['terminal', 'files', 'editor', 'monitor', 'docker', 'database', 'ssh']);
+  assert.deepEqual(dockUtils.DEFAULT_PINNED_DOCK_APPS, dockUtils.DEFAULT_DAILY_USE_APPS);
+  assert.deepEqual(dockUtils.validatePinnedDockApps(null).pinned, dockUtils.DEFAULT_DAILY_USE_APPS);
+  assert.deepEqual(dockUtils.validatePinnedDockApps([]).pinned, dockUtils.DEFAULT_DAILY_USE_APPS);
 
   // 3. resolveDockApps - Pinned apps + ephemeral running unpinned apps & window counts
   const pinnedList = ['terminal', 'files'];

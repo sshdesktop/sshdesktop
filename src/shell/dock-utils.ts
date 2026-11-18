@@ -54,31 +54,17 @@ export const SHELL_APPS_MAP: Record<string, ShellAppMeta> = ALL_SHELL_APPS.reduc
   return acc;
 }, {} as Record<string, ShellAppMeta>);
 
-export const DEFAULT_PINNED_DOCK_APPS: string[] = [
+export const DEFAULT_DAILY_USE_APPS: string[] = [
   'terminal',
-  'automation',
   'files',
-  'ssl',
   'editor',
   'monitor',
-  'processes',
-  'services',
   'docker',
   'database',
   'ssh',
-  'api',
-  'browser',
-  'env',
-  'logs',
-  'network',
-  'firewall',
-  'disks',
-  'packages',
-  'users',
-  'cron',
-  'security',
-  'notes',
 ];
+
+export const DEFAULT_PINNED_DOCK_APPS: string[] = [...DEFAULT_DAILY_USE_APPS];
 
 export interface ResolvedDockItem {
   id: string;

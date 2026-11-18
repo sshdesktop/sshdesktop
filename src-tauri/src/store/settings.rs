@@ -63,6 +63,8 @@ pub struct AppSettings {
     pub sticky_notes: Option<String>,
     #[serde(default)]
     pub favorites: Option<Vec<String>>,
+    #[serde(default = "default_pinned_apps")]
+    pub pinned_apps: Option<Vec<String>>,
 }
 
 fn default_theme() -> String { "dark".into() }
@@ -72,6 +74,17 @@ fn default_color_scheme() -> String { "catppuccin-mocha".into() }
 fn default_dock_position() -> String { "bottom".into() }
 fn default_polling() -> u64 { 2000 }
 fn default_true() -> bool { true }
+fn default_pinned_apps() -> Option<Vec<String>> {
+    Some(vec![
+        "terminal".into(),
+        "files".into(),
+        "editor".into(),
+        "monitor".into(),
+        "docker".into(),
+        "database".into(),
+        "ssh".into(),
+    ])
+}
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -89,6 +102,7 @@ impl Default for AppSettings {
             icon_positions: None,
             sticky_notes: None,
             favorites: Some(vec!["/".into(), "/home".into(), "/etc".into(), "/var/log".into(), "/tmp".into()]),
+            pinned_apps: default_pinned_apps(),
         }
     }
 }
@@ -126,8 +140,20 @@ fn get_settings_path() -> PathBuf {
 #[tauri::command]
 pub async fn settings_get(_state: tauri::State<'_, AppState>) -> Result<AppSettings, String> {
     let path = get_settings_path();
+    let dir = get_sshdesktop_dir();
     if let Ok(content) = fs::read_to_string(&path) {
-        if let Ok(settings) = serde_json::from_str::<AppSettings>(&content) {
+        if let Ok(mut settings) = serde_json::from_str::<AppSettings>(&content) {
+            if settings.pinned_apps.is_none() {
+                let pinned_file = dir.join("pinned_apps.json");
+                if let Ok(pinned_content) = fs::read_to_string(&pinned_file) {
+                    if let Ok(apps) = serde_json::from_str::<Vec<String>>(&pinned_content) {
+                        settings.pinned_apps = Some(apps);
+                    }
+                }
+                if settings.pinned_apps.is_none() {
+                    settings.pinned_apps = default_pinned_apps();
+                }
+            }
             return Ok(settings);
         }
     }
@@ -151,6 +177,12 @@ pub async fn settings_get(_state: tauri::State<'_, AppState>) -> Result<AppSetti
     let default_settings = AppSettings::default();
     if let Ok(serialized) = serde_json::to_string_pretty(&default_settings) {
         let _ = write_settings_file(&path, &serialized);
+        let pinned_path = dir.join("pinned_apps.json");
+        if let Some(ref apps) = default_settings.pinned_apps {
+            if let Ok(pinned_json) = serde_json::to_string_pretty(apps) {
+                let _ = write_settings_file(&pinned_path, &pinned_json);
+            }
+        }
     }
     Ok(default_settings)
 }
@@ -158,10 +190,17 @@ pub async fn settings_get(_state: tauri::State<'_, AppState>) -> Result<AppSetti
 #[tauri::command]
 pub async fn settings_save(_state: tauri::State<'_, AppState>, settings: AppSettings) -> Result<(), String> {
     let path = get_settings_path();
+    let dir = get_sshdesktop_dir();
     let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
     if json.len() > 4 * 1024 * 1024 {
         return Err("Settings data exceeds the 4 MiB limit.".into());
     }
     write_settings_file(&path, &json)?;
+    if let Some(ref apps) = settings.pinned_apps {
+        let pinned_path = dir.join("pinned_apps.json");
+        if let Ok(pinned_json) = serde_json::to_string_pretty(apps) {
+            let _ = write_settings_file(&pinned_path, &pinned_json);
+        }
+    }
     Ok(())
 }
