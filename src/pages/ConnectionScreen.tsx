@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { useConnectionStore, useSettingsStore } from '../lib/store';
+import { useConnectionStore, useSettingsStore, useNotificationStore } from '../lib/store';
 import { 
   Cloud, Plus, Server, Key, Trash2, Check, 
   AlertCircle, Lock, Upload, FileCode, X,
@@ -454,7 +454,11 @@ export default function ConnectionScreen() {
   // Handle uploaded SSH key files (drag & drop or input fallback)
   const handleKeyFileUpload = (file: File) => {
     if (!file.name.toLowerCase().endsWith('.pem')) {
-      alert('Only .pem private key files are supported. Please select a valid .pem key.');
+      useNotificationStore.getState().addNotification({
+        title: 'Invalid Key Format',
+        message: 'Only .pem private key files are supported. Please select a valid .pem key.',
+        type: 'warning'
+      });
       return;
     }
     const nativePath = (file as any).path;
@@ -728,7 +732,11 @@ export default function ConnectionScreen() {
       const refreshedKeys = await sshListLocalKeys();
       setLocalKeys(refreshedKeys);
     } catch (err: any) {
-      alert(`Key generation failed: ${err?.message || err}`);
+      useNotificationStore.getState().addNotification({
+        title: 'Key Generation Failed',
+        message: err?.message || String(err),
+        type: 'error'
+      });
     } finally {
       setIsGeneratingKey(false);
     }
@@ -753,7 +761,11 @@ export default function ConnectionScreen() {
   // Install public key to remote server ~/.ssh/authorized_keys
   const handleInstallPublicKeyAction = async (pubKey: string) => {
     if (!selectedId) {
-      alert('Please select or connect to a server profile first.');
+      useNotificationStore.getState().addNotification({
+        title: 'No Server Selected',
+        message: 'Please select or connect to a server profile first.',
+        type: 'warning'
+      });
       return;
     }
     setKeyInstallStatus('Installing public key to remote ~/.ssh/authorized_keys...');
@@ -1109,7 +1121,11 @@ export default function ConnectionScreen() {
                 <div 
                   onClick={() => {
                     if (!isTauri()) {
-                      window.alert('Native PuTTY launch requires the SSH Desktop Windows application; use the built-in browser SSH terminal here.');
+                      useNotificationStore.getState().addNotification({
+                        title: 'Native PuTTY Launch Unavailable',
+                        message: 'Native PuTTY launch requires the SSH Desktop Windows desktop app. Use the built-in browser SSH terminal here.',
+                        type: 'info'
+                      });
                       return;
                     }
                     const hostToLaunch = host || selectedConn?.host;
@@ -2038,7 +2054,11 @@ export default function ConnectionScreen() {
           <button
             onClick={() => {
               if (!isTauri()) {
-                window.alert('Native PuTTY launch requires the SSH Desktop Windows application; use the built-in browser SSH terminal here.');
+                useNotificationStore.getState().addNotification({
+                  title: 'Native PuTTY Launch Unavailable',
+                  message: 'Native PuTTY launch requires the SSH Desktop Windows desktop app. Use the built-in browser SSH terminal here.',
+                  type: 'info'
+                });
                 return;
               }
               if (selectedConn?.host) {

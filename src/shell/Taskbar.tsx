@@ -8,7 +8,7 @@ import {
   Users, Clock, StickyNote, Variable, KeyRound, Compass, Send, LayoutGrid, Monitor, Workflow,
   Columns, SplitSquareVertical, Layers
 } from 'lucide-react';
-import { useConnectionStore, useSettingsStore, useWindowStore, useTelemetryStore } from '../lib/store';
+import { useConnectionStore, useSettingsStore, useWindowStore, useTelemetryStore, useNotificationStore } from '../lib/store';
 import { useWindowManager } from '../lib/hooks/useWindowManager';
 import { pickKeyFile } from '../lib/tauri-bridge';
 import { SshDesktopLogo } from '../components/SshDesktopLogo';
@@ -68,6 +68,8 @@ export default function Taskbar({
   } = useConnectionStore();
   const { theme, updateSettings } = useSettingsStore();
   const { minimizeAllWindows, windows, closeWindow, minimizeWindow, restoreWindow, focusWindow, bringToFront } = useWindowStore();
+  const notifications = useNotificationStore(s => s.notifications);
+  const unreadAlertsCount = notifications.filter(n => !n.read).length;
   const { openApp } = useWindowManager();
 
   const [time, setTime] = useState('');
@@ -543,6 +545,20 @@ export default function Taskbar({
           title="Minimize All Windows"
         >
           <Minimize2 className="w-3.5 h-3.5" />
+        </button>
+
+        {/* Notification Center Trigger */}
+        <button
+          onClick={() => useNotificationStore.getState().toggleNotificationCenter()}
+          className="relative p-1 rounded hover:bg-white/10 text-gray-300 hover:text-white transition-colors cursor-pointer"
+          title="Notification Center & Alert History"
+        >
+          <Bell className="w-3.5 h-3.5 text-blue-400" />
+          {unreadAlertsCount > 0 && (
+            <span className="absolute -top-1 -right-1 min-w-3.5 h-3.5 px-0.5 rounded-full bg-rose-500 text-white text-[8px] font-bold flex items-center justify-center leading-none shadow-sm animate-pulse">
+              {unreadAlertsCount > 9 ? '9+' : unreadAlertsCount}
+            </span>
+          )}
         </button>
 
         {/* Prominent Log Out Button */}

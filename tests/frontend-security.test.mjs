@@ -30,6 +30,15 @@ const dbUtilsOutFile = path.join(tempOutDir, 'database-utils.mjs');
 const dockUtilsOutFile = path.join(tempOutDir, 'dock-utils.mjs');
 const notesUtilsOutFile = path.join(tempOutDir, 'notes-utils.mjs');
 const windowLayoutUtilsOutFile = path.join(tempOutDir, 'window-layout-utils.mjs');
+const alertUtilsOutFile = path.join(tempOutDir, 'alert-utils.mjs');
+
+await build({
+  entryPoints: [path.resolve('src/components/alert-utils.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'browser',
+  outfile: alertUtilsOutFile,
+});
 
 await build({
   entryPoints: [path.resolve('src/shell/window-layout-utils.ts')],
@@ -311,6 +320,7 @@ const dbUtils = await import(pathToFileURL(dbUtilsOutFile).href);
 const dockUtils = await import(pathToFileURL(dockUtilsOutFile).href);
 const notesUtils = await import(pathToFileURL(notesUtilsOutFile).href);
 const layoutUtils = await import(pathToFileURL(windowLayoutUtilsOutFile).href);
+const alertUtils = await import(pathToFileURL(alertUtilsOutFile).href);
 
 test('getStoredSession scrubs legacy bearer tokens and expired sessions from storage', () => {
   mockLocalStorage.clear();
@@ -3060,4 +3070,96 @@ test('Application Window Layout & Workspace Geometry utility suite: usable deskt
   assert.match(exported, /Incident Layout/);
   const imported = layoutUtils.importWorkspaceLayoutsFromJson(exported);
   assert.equal(imported['Incident Layout'].length, 1);
+});
+
+test('Alert Popup & Notification Studio utility suite: factory validation, severity classification, XSS defense, queue clamping, relative timestamps, audio synth safety, and audit exports', () => {
+  // 1. sanitizeAlertText
+  assert.equal(alertUtils.sanitizeAlertText('<b>Error!</b> <script>alert(1)</script>'), 'bError!/b scriptalert(1)/script');
+  assert.equal(alertUtils.sanitizeAlertText(''), '');
+
+  // 2. createNotification
+  const notif = alertUtils.createNotification(
+    'Connection Lost',
+    'SSH socket closed unexpectedly by remote peer',
+    'error',
+    { duration: 8000, actionLabel: 'Reconnect', actionId: 'reconnect-srv', source: 'ssh-transport' }
+  );
+  assert.equal(notif.type, 'error');
+  assert.equal(notif.title, 'Connection Lost');
+  assert.equal(notif.duration, 8000);
+  assert.equal(notif.actionLabel, 'Reconnect');
+  assert.equal(notif.source, 'ssh-transport');
+  assert.equal(notif.read, false);
+  assert.ok(notif.id.startsWith('alert-'));
+
+  // Default title fallback
+  const fallbackNotice = alertUtils.createNotification('', 'Disk usage at 92%', 'warning');
+  assert.equal(fallbackNotice.title, 'System Warning');
+  assert.equal(fallbackNotice.type, 'warning');
+
+  // 3. formatNotificationTimestamp
+  const now = Date.now();
+  assert.equal(alertUtils.formatNotificationTimestamp(0), '—');
+  assert.equal(alertUtils.formatNotificationTimestamp(now - 5000, now), 'Just now');
+  assert.equal(alertUtils.formatNotificationTimestamp(now - 45000, now), '45s ago');
+  assert.equal(alertUtils.formatNotificationTimestamp(now - 180000, now), '3m ago');
+  assert.equal(alertUtils.formatNotificationTimestamp(now - 7200000, now), '2h ago');
+  assert.equal(alertUtils.formatNotificationTimestamp(now - 86400000 * 3, now), '3d ago');
+
+  // 4. clampNotificationQueue
+  const oversizedList = Array.from({ length: 150 }, (_, i) => ({
+    id: `n-${i}`,
+    title: `Notification ${i}`,
+    message: 'msg',
+    type: 'info',
+    timestamp: now - i,
+    read: false
+  }));
+  const clamped = alertUtils.clampNotificationQueue(oversizedList, 100);
+  assert.equal(clamped.length, 100);
+  assert.equal(clamped[0].id, 'n-0');
+
+  // 5. deriveActiveToasts
+  const dismissedSet = new Set(['n-0', 'n-2']);
+  const activeToasts = alertUtils.deriveActiveToasts(clamped, dismissedSet, 5);
+  assert.equal(activeToasts.length, 5);
+  assert.equal(activeToasts[0].id, 'n-1');
+  assert.equal(activeToasts[1].id, 'n-3');
+
+  // 6. filterNotifications
+  const sampleNotifications = [
+    { id: '1', title: 'Unauthorized sudo attempt', message: 'User guest tried sudo', type: 'error', timestamp: now, read: false, source: 'auth.log' },
+    { id: '2', title: 'High RAM usage', message: 'Memory at 88%', type: 'warning', timestamp: now, read: false, source: 'monitor' },
+    { id: '3', title: 'Docker container started', message: 'Container nginx-prod is up', type: 'success', timestamp: now, read: true, source: 'docker' },
+    { id: '4', title: 'Session started', message: 'Connected to web-01', type: 'info', timestamp: now, read: true, source: 'session' },
+  ];
+
+  assert.equal(alertUtils.filterNotifications(sampleNotifications, 'error').length, 1);
+  assert.equal(alertUtils.filterNotifications(sampleNotifications, 'warning').length, 1);
+  assert.equal(alertUtils.filterNotifications(sampleNotifications, 'all', 'nginx').length, 1);
+  assert.equal(alertUtils.filterNotifications(sampleNotifications, 'all', 'auth.log').length, 1);
+  assert.equal(alertUtils.filterNotifications(sampleNotifications, 'all', 'nonexistent').length, 0);
+
+  // 7. calculateNotificationStats
+  const stats = alertUtils.calculateNotificationStats(sampleNotifications);
+  assert.equal(stats.total, 4);
+  assert.equal(stats.unread, 2);
+  assert.equal(stats.errors, 1);
+  assert.equal(stats.warnings, 1);
+
+  // 8. playAlertChime (Must run safely without throwing in headless Node environment)
+  assert.doesNotThrow(() => {
+    alertUtils.playAlertChime('error');
+    alertUtils.playAlertChime('warning');
+    alertUtils.playAlertChime('success');
+    alertUtils.playAlertChime('info');
+  });
+
+  // 9. exportNotificationsAuditLog
+  const auditJson = alertUtils.exportNotificationsAuditLog(sampleNotifications, 'prod-bastion-01');
+  const parsedAudit = JSON.parse(auditJson);
+  assert.equal(parsedAudit.schema, 'sshdesktop-audit-alerts-v1');
+  assert.equal(parsedAudit.host, 'prod-bastion-01');
+  assert.equal(parsedAudit.totalRecords, 4);
+  assert.equal(parsedAudit.events[0].title, 'Unauthorized sudo attempt');
 });

@@ -45,6 +45,10 @@ export interface Notification {
   type: 'success' | 'error' | 'warning' | 'info';
   timestamp: number;
   read: boolean;
+  duration?: number;
+  actionLabel?: string;
+  actionId?: string;
+  source?: string;
 }
 
 // Add more types as needed for backend structs...

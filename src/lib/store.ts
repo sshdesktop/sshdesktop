@@ -19,6 +19,11 @@ import {
   WORKSPACE_PRESETS,
   buildPresetWindowGeometries,
 } from '../shell/window-layout-utils';
+import {
+  clampNotificationQueue,
+  createNotification,
+  playAlertChime,
+} from '../components/alert-utils';
 
 interface ConnectionState {
   connections: SavedConnection[];
@@ -1043,23 +1048,58 @@ export const useSettingsStore = create<SettingsState>()(
 
 interface NotificationState {
   notifications: Notification[];
-  addNotification: (n: Omit<Notification, 'id' | 'timestamp' | 'read'>) => void;
+  dismissedToastIds: Set<string>;
+  isCenterOpen: boolean;
+  addNotification: (n: Omit<Notification, 'id' | 'timestamp' | 'read'>) => string;
   markRead: (id: string) => void;
+  markAllRead: () => void;
+  dismissToast: (id: string) => void;
+  removeNotification: (id: string) => void;
   clearAll: () => void;
+  toggleNotificationCenter: (open?: boolean) => void;
 }
 
 export const useNotificationStore = create<NotificationState>((set) => ({
   notifications: [],
-  addNotification: (n) => set((state) => ({
-    notifications: [
-      { ...n, id: `notif-${Date.now()}`, timestamp: Date.now(), read: false },
-      ...state.notifications
-    ]
-  })),
+  dismissedToastIds: new Set<string>(),
+  isCenterOpen: false,
+  addNotification: (n) => {
+    const item = createNotification(n.title, n.message, n.type, {
+      duration: n.duration,
+      actionLabel: n.actionLabel,
+      actionId: n.actionId,
+      source: n.source,
+    });
+    playAlertChime(item.type);
+
+    set((state) => ({
+      notifications: clampNotificationQueue([item, ...state.notifications])
+    }));
+    return item.id;
+  },
   markRead: (id) => set((state) => ({
     notifications: state.notifications.map(n => n.id === id ? { ...n, read: true } : n)
   })),
-  clearAll: () => set({ notifications: [] })
+  markAllRead: () => set((state) => ({
+    notifications: state.notifications.map(n => ({ ...n, read: true }))
+  })),
+  dismissToast: (id) => set((state) => {
+    const nextSet = new Set(state.dismissedToastIds);
+    nextSet.add(id);
+    return { dismissedToastIds: nextSet };
+  }),
+  removeNotification: (id) => set((state) => {
+    const nextSet = new Set(state.dismissedToastIds);
+    nextSet.delete(id);
+    return {
+      notifications: state.notifications.filter(n => n.id !== id),
+      dismissedToastIds: nextSet,
+    };
+  }),
+  clearAll: () => set({ notifications: [], dismissedToastIds: new Set<string>() }),
+  toggleNotificationCenter: (open) => set((state) => ({
+    isCenterOpen: typeof open === 'boolean' ? open : !state.isCenterOpen
+  })),
 }));
 
 export interface ServerTelemetry {

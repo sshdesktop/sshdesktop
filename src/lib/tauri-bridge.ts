@@ -1289,7 +1289,15 @@ export async function pickKeyFile(): Promise<string | null> {
       }
 
       if (!file.name.toLowerCase().endsWith('.pem')) {
-        alert('Only .pem private key files are supported. Please select a valid .pem key.');
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('sshdesktop:notify', {
+            detail: {
+              title: 'Invalid Key Format',
+              message: 'Only .pem private key files are supported. Please select a valid .pem key.',
+              type: 'warning'
+            }
+          }));
+        }
         if (!resolved) {
           resolved = true;
           resolve(null);

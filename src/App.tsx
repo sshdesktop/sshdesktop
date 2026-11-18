@@ -4,6 +4,8 @@ import { storeSaveConnection, settingsGet, isConnectionClosed } from './lib/taur
 import ConnectionScreen from './pages/ConnectionScreen';
 import Desktop from './shell/Desktop';
 import DisconnectAlertModal from './shell/DisconnectAlertModal';
+import AlertToastContainer from './components/AlertToastContainer';
+import NotificationCenterDrawer from './shell/NotificationCenterDrawer';
 import WebAuthGate, { isWebAuthenticated } from './shell/WebAuthGate';
 
 export default function App() {
@@ -133,13 +135,29 @@ export default function App() {
       });
     };
 
+    const handleGenericNotify = (e: any) => {
+      if (e?.detail) {
+        useNotificationStore.getState().addNotification({
+          title: e.detail.title || 'Notification',
+          message: e.detail.message || '',
+          type: e.detail.type || 'info',
+          duration: e.detail.duration,
+          actionLabel: e.detail.actionLabel,
+          actionId: e.detail.actionId,
+          source: e.detail.source,
+        });
+      }
+    };
+
     window.addEventListener('sshdesktop-ssh-disconnected', handleDisconnectEvent);
     window.addEventListener('clouddesk-ssh-disconnected', handleDisconnectEvent);
     window.addEventListener('sshdesktop-security-alert', handleSecurityAlertEvent);
+    window.addEventListener('sshdesktop:notify', handleGenericNotify);
     return () => {
       window.removeEventListener('sshdesktop-ssh-disconnected', handleDisconnectEvent);
       window.removeEventListener('clouddesk-ssh-disconnected', handleDisconnectEvent);
       window.removeEventListener('sshdesktop-security-alert', handleSecurityAlertEvent);
+      window.removeEventListener('sshdesktop:notify', handleGenericNotify);
     };
   }, []);
 
@@ -280,6 +298,8 @@ export default function App() {
       <div className="flex-1 w-full h-full overflow-hidden relative">
         {activeConnectionId ? <Desktop /> : <ConnectionScreen />}
         <DisconnectAlertModal />
+        <AlertToastContainer />
+        <NotificationCenterDrawer />
       </div>
     </div>
   );
