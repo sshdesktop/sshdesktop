@@ -4,6 +4,7 @@ import { RemoteFile, getFileKind } from '../types';
 import { sftpChmod, sftpFolderSize, sftpListDir } from '../../../lib/tauri-bridge';
 
 interface GetInfoModalProps {
+  isOpen?: boolean;
   getInfoTarget: RemoteFile | null;
   currentPath: string;
   activeConnId: string;
@@ -16,6 +17,7 @@ interface GetInfoModalProps {
 }
 
 export const GetInfoModal: React.FC<GetInfoModalProps> = ({
+  isOpen = true,
   getInfoTarget,
   currentPath,
   activeConnId,
@@ -29,6 +31,16 @@ export const GetInfoModal: React.FC<GetInfoModalProps> = ({
   const [folderSize, setFolderSize] = useState<string | null>(null);
   const [itemCount, setItemCount] = useState<number | null>(null);
   const [isCalculating, setIsCalculating] = useState(false);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onClose]);
 
   const targetPath = !getInfoTarget 
     ? '' 
@@ -62,7 +74,7 @@ export const GetInfoModal: React.FC<GetInfoModalProps> = ({
     }
   }, [getInfoTarget, targetPath, activeConnId]);
 
-  if (!getInfoTarget) return null;
+  if (isOpen === false || !getInfoTarget) return null;
 
   return (
     <div 

@@ -94,15 +94,9 @@ async function computeContentSha256Hex(text: string): Promise<string | undefined
   }
 }
 
-interface TreeItem {
-  name: string;
-  path: string;
-  isDir: boolean;
-  size?: number;
-  isOpen?: boolean;
-  children?: TreeItem[];
-  loading?: boolean;
-}
+import { TreeItem, getOpenFolderPaths } from './editor-tree-utils';
+export type { TreeItem };
+export { getOpenFolderPaths };
 
 interface TreeContextMenuState {
   visible: boolean;
@@ -791,69 +785,8 @@ export default function CodeEditor() {
         return false;
       }
 
-      // Home Key
-      if (e.key === 'Home' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad7')) {
-        if (e.type === 'keydown') {
-          const seq = e.ctrlKey ? '\x1b[1;5H' : e.shiftKey ? '\x1b[1;2H' : '\x1b[1~';
-          terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
-        }
-        return false;
-      }
-
-      // End Key
-      if (e.key === 'End' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad1')) {
-        if (e.type === 'keydown') {
-          const seq = e.ctrlKey ? '\x1b[1;5F' : e.shiftKey ? '\x1b[1;2F' : '\x1b[4~';
-          terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
-        }
-        return false;
-      }
-
-      // Modified Arrow keys (Alt for word hop, Ctrl for readline skip)
-      // Unmodified arrow keys pass through natively so curses applications (vim, nano, htop, less)
-      // receive DECCKM application cursor keys (\x1bOA..\x1bOD) without corruption!
-      if (e.altKey || e.ctrlKey || e.shiftKey) {
-        if (e.key === 'ArrowLeft' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad4')) {
-          if (e.type === 'keydown') {
-            const seq = e.altKey ? '\x1bb' : e.ctrlKey ? '\x1b[1;5D' : '\x1b[1;2D';
-            terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
-          }
-          return false;
-        }
-
-        if (e.key === 'ArrowRight' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad6')) {
-          if (e.type === 'keydown') {
-            const seq = e.altKey ? '\x1bf' : e.ctrlKey ? '\x1b[1;5C' : '\x1b[1;2C';
-            terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
-          }
-          return false;
-        }
-
-        if (e.key === 'ArrowUp' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad8')) {
-          if (e.type === 'keydown') {
-            const seq = e.ctrlKey ? '\x1b[1;5A' : '\x1b[1;2A';
-            terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
-          }
-          return false;
-        }
-
-        if (e.key === 'ArrowDown' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad2')) {
-          if (e.type === 'keydown') {
-            const seq = e.ctrlKey ? '\x1b[1;5B' : '\x1b[1;2B';
-            terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
-          }
-          return false;
-        }
-      }
-
-      // Delete Key
-      if (e.key === 'Delete' || (!e.getModifierState?.('NumLock') && e.code === 'NumpadDecimal')) {
-        if (e.type === 'keydown') {
-          terminalWrite(tabId, Array.from(new TextEncoder().encode('\x1b[3~'))).catch(() => {});
-        }
-        return false;
-      }
-
+      // Allow all other keys (Arrow keys, Home, End, Delete, Enter, Tab) to be
+      // handled natively by xterm.js with 100% compliant VT100/VT220 terminal emulation!
       return true;
     });
 
@@ -869,6 +802,9 @@ export default function CodeEditor() {
 
     try {
       await terminalCreate(activeConnId, term.rows || 20, term.cols || 80, tabId);
+      if (term.rows && term.cols) {
+        terminalResize(tabId, term.rows, term.cols).catch(() => {});
+      }
       if (folder && folder !== '/') {
         const cdPayload = `cd '${folder.replace(/'/g, "'\\''")}' && clear\r\n`;
         const encoder = new TextEncoder();
@@ -1041,8 +977,20 @@ export default function CodeEditor() {
     return [];
   }, [activeConnId]);
 
-  // Refresh Project Tree: Strictly verifies path exists BEFORE setting!
-  const refreshProjectTree = useCallback(async (targetPath?: string) => {
+  // Recursively loads directories, keeping previously opened subfolders expanded!
+  const loadDirectoryPreservingOpen = useCallback(async (dirPath: string, openPaths: Set<string>): Promise<TreeItem[]> => {
+    const items = await loadDirectory(dirPath);
+    for (const item of items) {
+      if (item.isDir && openPaths.has(item.path)) {
+        item.isOpen = true;
+        item.children = await loadDirectoryPreservingOpen(item.path, openPaths);
+      }
+    }
+    return items;
+  }, [loadDirectory]);
+
+  // Refresh Project Tree: Strictly verifies path exists BEFORE setting, preserving open folders
+  const refreshProjectTree = useCallback(async (targetPath?: string, additionalOpenPath?: string) => {
     const rawPath = (targetPath || projectRoot).trim();
     if (!rawPath) {
       setError('Workspace root path cannot be empty.');
@@ -1063,8 +1011,19 @@ export default function CodeEditor() {
         return;
       }
 
-      // 2. Directory exists: load contents
-      const roots = await loadDirectory(rawPath);
+      // 2. Preserve open folders from existing tree
+      let openPaths = new Set<string>();
+      setTreeItems(prev => {
+        openPaths = getOpenFolderPaths(prev);
+        return prev;
+      });
+
+      if (additionalOpenPath) {
+        openPaths.add(additionalOpenPath);
+      }
+
+      // 3. Directory exists: load contents preserving open subfolders
+      const roots = await loadDirectoryPreservingOpen(rawPath, openPaths);
       setTreeItems(roots);
       setProjectRoot(rawPath);
       setWorkspaceInput(rawPath);
@@ -1075,7 +1034,7 @@ export default function CodeEditor() {
       setLoadingTree(false);
       setLoadingAction(null);
     }
-  }, [activeConnId, loadDirectory, projectRoot]);
+  }, [activeConnId, loadDirectory, loadDirectoryPreservingOpen, projectRoot]);
 
   useEffect(() => {
     refreshProjectTree();
@@ -1649,12 +1608,12 @@ export default function CodeEditor() {
       if (showCreateModal === 'folder') {
         await sftpMkdir(activeConnId, fullPath);
       } else {
-        await sftpWriteTextFile(activeConnId, fullPath, `// Created in SSH Desktop: ${cleanName}\n`);
+        await sftpWriteTextFile(activeConnId, fullPath, '');
         await openPathInEditor(fullPath);
       }
       setShowCreateModal(null);
       setNewItemName('');
-      await refreshProjectTree();
+      await refreshProjectTree(undefined, targetDir);
     } catch (err: any) {
       setCreateModalError(parsePermissionError(err));
     } finally {
@@ -3362,6 +3321,20 @@ export default function CodeEditor() {
               <span className="text-[10px] text-gray-400 font-mono bg-white/5 px-2 py-0.5 rounded truncate max-w-xs">
                 📁 {currentWorkingDir}
               </span>
+              <button
+                onClick={() => {
+                  const inst = tabInstances.current.get(activeTermId);
+                  if (inst) {
+                    inst.term.clear();
+                    const bytes = Array.from(new TextEncoder().encode('clear\r'));
+                    terminalWrite(activeTermId, bytes).catch(() => {});
+                  }
+                }}
+                className="p-1 text-gray-400 hover:text-amber-400 hover:bg-white/5 rounded transition-colors"
+                title="Clear Terminal Screen (clear)"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+              </button>
               <button
                 onClick={() => closeTerminal(activeTermId)}
                 className="p-1 text-gray-400 hover:text-rose-400 hover:bg-white/5 rounded"

@@ -3376,10 +3376,7 @@ async function handleInvokeCommand(cmd, args, currentSession = null, clientIp = 
     }
 
     case 'send_desktop_notification': {
-      const err = new Error('UNSUPPORTED_IN_WEB_MODE: Native desktop notifications are not available in web server mode.');
-      err.code = 'UNSUPPORTED_IN_WEB_MODE';
-      err.statusCode = 501;
-      throw err;
+      return { success: true, unsupported: true };
     }
 
     case 'ssh_get_socks5': {

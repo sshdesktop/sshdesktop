@@ -30,6 +30,7 @@ import { LiveDeleteModal } from './modals/LiveDeleteModal';
 import { PackageInstallModal } from './modals/PackageInstallModal';
 import { QuickLookModal } from './modals/QuickLookModal';
 import { GetInfoModal } from './modals/GetInfoModal';
+import { UploadConflictModal } from './modals/UploadConflictModal';
 import { ChmodModal, ChownModal } from './modals/PermissionsModal';
 import { 
   NewFolderModal, NewFileModal, RenameModal, ScriptOutputModal, PermissionAlertModal 
@@ -212,6 +213,16 @@ export const FileManager: React.FC = () => {
   }>({
     isOpen: false,
     mode: 'compress',
+  });
+
+  const [uploadConflictState, setUploadConflictState] = useState<{
+    isOpen: boolean;
+    files: File[];
+    conflicts: string[];
+  }>({
+    isOpen: false,
+    files: [],
+    conflicts: [],
   });
 
   // Live File Transfers (Move, Copy/Paste, Upload, Download)
@@ -1317,23 +1328,40 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
     }
   };
 
-  // 3. Live File Uploads (Drag-and-Drop or File Selector)
-  const processUploadFiles = async (fileList: FileList | File[]) => {
-    if (!fileList || fileList.length === 0) return;
-    const fileArray = Array.from(fileList);
-    const totalBytes = fileArray.reduce((acc, f) => acc + f.size, 0);
+  // Helper: auto-generate non-conflicting filename e.g. "image (1).png"
+  const getNextAvailableUploadName = (fileName: string, existingNames: Set<string>): string => {
+    if (!existingNames.has(fileName)) return fileName;
+    const lastDot = fileName.lastIndexOf('.');
+    const baseName = lastDot > 0 ? fileName.substring(0, lastDot) : fileName;
+    const ext = lastDot > 0 ? fileName.substring(lastDot) : '';
+    let counter = 1;
+    while (counter < 1000) {
+      const candidate = `${baseName} (${counter})${ext}`;
+      if (!existingNames.has(candidate)) {
+        existingNames.add(candidate);
+        return candidate;
+      }
+      counter++;
+    }
+    return `${baseName}_copy_${Date.now()}${ext}`;
+  };
+
+  // 3. Live File Uploads (Drag-and-Drop or File Selector) with Overwrite & Conflict Resolution
+  const executeUpload = async (itemsToUpload: Array<{ file: File; targetName: string }>) => {
+    if (itemsToUpload.length === 0) return;
+    const totalBytes = itemsToUpload.reduce((acc, it) => acc + it.file.size, 0);
 
     transferCancelledRef.current = false;
     setTransferState({
       isOpen: true,
       type: 'upload',
-      title: `Uploading ${fileArray.length} file${fileArray.length > 1 ? 's' : ''}`,
-      items: fileArray.map(f => f.name),
-      currentItemName: fileArray[0].name,
+      title: `Uploading ${itemsToUpload.length} file${itemsToUpload.length > 1 ? 's' : ''}`,
+      items: itemsToUpload.map(it => it.targetName),
+      currentItemName: itemsToUpload[0].targetName,
       sourcePath: 'My Computer',
       destPath: currentPath,
       currentCount: 0,
-      totalCount: fileArray.length,
+      totalCount: itemsToUpload.length,
       bytesTransferred: 0,
       totalBytes,
       progressPercent: 0,
@@ -1343,31 +1371,31 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
     let uploadedBytes = 0;
 
     try {
-      for (let i = 0; i < fileArray.length; i++) {
+      for (let i = 0; i < itemsToUpload.length; i++) {
         if (transferCancelledRef.current) {
           setTransferState(prev => prev ? { ...prev, status: 'cancelled' } : null);
           showToast('Upload cancelled');
           break;
         }
 
-        const file = fileArray[i];
+        const item = itemsToUpload[i];
         setTransferState(prev => prev ? {
           ...prev,
-          currentItemName: file.name,
+          currentItemName: item.targetName,
           currentCount: i,
-          progressPercent: totalBytes > 0 ? Math.round((uploadedBytes / totalBytes) * 100) : Math.round((i / fileArray.length) * 100),
+          progressPercent: totalBytes > 0 ? Math.round((uploadedBytes / totalBytes) * 100) : Math.round((i / itemsToUpload.length) * 100),
         } : null);
 
-        const dest = currentPath === '/' ? `/${file.name}` : `${currentPath}/${file.name}`;
-        const buf = await file.arrayBuffer();
+        const dest = currentPath === '/' ? `/${item.targetName}` : `${currentPath}/${item.targetName}`;
+        const buf = await item.file.arrayBuffer();
         await sftpWriteFile(activeConnId, dest, Array.from(new Uint8Array(buf)));
-        uploadedBytes += file.size;
+        uploadedBytes += item.file.size;
 
         setTransferState(prev => prev ? {
           ...prev,
           currentCount: i + 1,
           bytesTransferred: uploadedBytes,
-          progressPercent: totalBytes > 0 ? Math.round((uploadedBytes / totalBytes) * 100) : Math.round(((i + 1) / fileArray.length) * 100),
+          progressPercent: totalBytes > 0 ? Math.round((uploadedBytes / totalBytes) * 100) : Math.round(((i + 1) / itemsToUpload.length) * 100),
         } : null);
       }
 
@@ -1378,23 +1406,72 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
         bytesTransferred: totalBytes,
       } : prev);
 
-      showToast(`Uploaded ${fileArray.length} file(s) to ${currentPath}`);
-      await sendDesktopNotification('Upload Complete', `Uploaded ${fileArray.length} file(s) to ${currentPath}`);
+      showToast(`Uploaded ${itemsToUpload.length} file(s) to ${currentPath}`);
+      notifySuccess(`Uploaded ${itemsToUpload.length} file(s) to ${currentPath}`, 'Upload Complete', 'Files');
       dirCache.current.delete(currentPath);
       await loadDirectory(currentPath, true);
       window.dispatchEvent(new CustomEvent('sshdesktop:files-changed'));
-window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
+      window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
     } catch (err: any) {
       setTransferState(prev => prev ? {
         ...prev,
         status: 'error',
         errorMessage: String(err?.message || err),
       } : null);
+      notifyError(`Upload failed: ${err?.message || err}`, 'Transfer Failed', 'Files');
     } finally {
       if (localFileInputRef.current) {
         localFileInputRef.current.value = '';
       }
     }
+  };
+
+  const processUploadFiles = async (
+    fileList: FileList | File[],
+    forceResolution?: 'overwrite' | 'rename' | 'skip'
+  ) => {
+    if (!fileList || fileList.length === 0) return;
+    const fileArray = Array.from(fileList);
+    const existingNames = new Set(files.map(f => f.name));
+    const conflicting = fileArray.filter(f => existingNames.has(f.name)).map(f => f.name);
+
+    if (conflicting.length > 0 && !forceResolution) {
+      setUploadConflictState({
+        isOpen: true,
+        files: fileArray,
+        conflicts: conflicting,
+      });
+      return;
+    }
+
+    let itemsToUpload: Array<{ file: File; targetName: string }> = [];
+    if (forceResolution === 'rename') {
+      const workingSet = new Set(files.map(f => f.name));
+      itemsToUpload = fileArray.map(f => ({
+        file: f,
+        targetName: workingSet.has(f.name) ? getNextAvailableUploadName(f.name, workingSet) : f.name,
+      }));
+    } else if (forceResolution === 'skip') {
+      const conflictSet = new Set(conflicting);
+      itemsToUpload = fileArray.filter(f => !conflictSet.has(f.name)).map(f => ({
+        file: f,
+        targetName: f.name,
+      }));
+    } else {
+      // 'overwrite' or no conflicts
+      itemsToUpload = fileArray.map(f => ({
+        file: f,
+        targetName: f.name,
+      }));
+    }
+
+    if (itemsToUpload.length === 0) {
+      showToast('All conflicting files were skipped; no files uploaded.');
+      if (localFileInputRef.current) localFileInputRef.current.value = '';
+      return;
+    }
+
+    await executeUpload(itemsToUpload);
   };
 
   const handleLocalFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1477,13 +1554,14 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
       } : prev);
 
       showToast(`Downloaded ${itemsToDownload.length} item(s) to Downloads`);
-      await sendDesktopNotification('Download Complete', `Downloaded ${itemsToDownload.length} item(s) to Downloads folder`);
+      notifySuccess(`Downloaded ${itemsToDownload.length} item(s) to Downloads folder`, 'Download Complete', 'Files');
     } catch (err: any) {
       setTransferState(prev => prev ? {
         ...prev,
         status: 'error',
         errorMessage: String(err?.message || err),
       } : null);
+      notifyError(`Download failed: ${err?.message || err}`, 'Transfer Failed', 'Files');
     }
   };
 
@@ -2428,10 +2506,14 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
 
       {/* 6. Get Info Inspector Modal (⌘I) */}
       <GetInfoModal
+        isOpen={showGetInfo}
         getInfoTarget={getInfoTarget}
         currentPath={currentPath}
         activeConnId={activeConnId}
-        onClose={() => setShowGetInfo(false)}
+        onClose={() => {
+          setShowGetInfo(false);
+          setGetInfoTarget(null);
+        }}
         onEdit={openFileTarget}
         onDownload={handleDownloadFile}
         onTerminal={handleOpenTerminalHere}
@@ -2532,6 +2614,31 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
       <PermissionAlertModal
         message={permissionAlert}
         onClose={() => setPermissionAlert(null)}
+      />
+
+      <UploadConflictModal
+        isOpen={uploadConflictState.isOpen}
+        conflictingNames={uploadConflictState.conflicts}
+        totalFilesCount={uploadConflictState.files.length}
+        onOverwrite={() => {
+          const files = uploadConflictState.files;
+          setUploadConflictState({ isOpen: false, files: [], conflicts: [] });
+          processUploadFiles(files, 'overwrite');
+        }}
+        onKeepBoth={() => {
+          const files = uploadConflictState.files;
+          setUploadConflictState({ isOpen: false, files: [], conflicts: [] });
+          processUploadFiles(files, 'rename');
+        }}
+        onSkip={() => {
+          const files = uploadConflictState.files;
+          setUploadConflictState({ isOpen: false, files: [], conflicts: [] });
+          processUploadFiles(files, 'skip');
+        }}
+        onCancel={() => {
+          setUploadConflictState({ isOpen: false, files: [], conflicts: [] });
+          if (localFileInputRef.current) localFileInputRef.current.value = '';
+        }}
       />
     </div>
   );

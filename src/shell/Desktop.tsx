@@ -731,6 +731,9 @@ export default function Desktop() {
     const isDesktop = !targetFolder || targetFolder === `${effectiveUserHome}/Desktop`;
     const currentNames = isDesktop ? desktopFolderItems.map(i => i.name) : [];
     try {
+      // Ensure destination directory exists on the remote host before copying/moving
+      await sshExec(activeConnectionId, `mkdir -p -- ${sq(dest)}`);
+
       for (const item of clipboard.items) {
         let targetName = item.name;
         if (!clipboard.isCut && (currentNames.includes(targetName) || item.path.startsWith(dest))) {
@@ -738,10 +741,18 @@ export default function Desktop() {
           currentNames.push(targetName);
         }
         const destPath = `${dest}/${targetName}`;
-        if (clipboard.isCut) {
-          await sshExec(activeConnectionId, `mv -- ${sq(item.path)} ${sq(destPath)}`);
-        } else {
-          await sshExec(activeConnectionId, `cp -r -- ${sq(item.path)} ${sq(destPath)}`);
+        const cmd = clipboard.isCut
+          ? `mv -- ${sq(item.path)} ${sq(destPath)}`
+          : `cp -r -- ${sq(item.path)} ${sq(destPath)}`;
+
+        let res = await sshExec(activeConnectionId, cmd);
+        if (res.exit_code !== 0) {
+          // Fallback to sudo if normal user copy fails due to permissions
+          const sudoCmd = `sudo ${cmd} && sudo chown -R ${sq(effectiveLoginUser)} ${sq(destPath)}`;
+          res = await sshExec(activeConnectionId, sudoCmd);
+          if (res.exit_code !== 0) {
+            throw new Error(res.stderr || `Failed to paste ${item.name} to ${dest}`);
+          }
         }
       }
       if (clipboard.isCut) {

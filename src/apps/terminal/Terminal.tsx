@@ -265,6 +265,9 @@ export default function TerminalApp() {
     if (inst && !inst.disposed) {
       try {
         inst.fitAddon.fit();
+        if (inst.term.rows && inst.term.cols) {
+          terminalResize(activeTab, inst.term.rows, inst.term.cols).catch(() => {});
+        }
       } catch {}
     }
   }, [activeTab]);
@@ -665,68 +668,11 @@ export default function TerminalApp() {
         return false;
       }
 
-      // 5. Home Key: Navigate to beginning/front of command line in bash/zsh/GNU Readline
-      if (e.key === 'Home' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad7')) {
-        if (e.type === 'keydown') {
-          const seq = e.ctrlKey ? '\x1b[1;5H' : e.shiftKey ? '\x1b[1;2H' : '\x1b[1~';
-          terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
-        }
-        return false;
-      }
+      // Allow all standard navigation and cursor keys (ArrowUp, ArrowDown, ArrowLeft, ArrowRight,
+      // Home, End, Delete, Tab, Enter) to be handled natively by xterm.js for 100% compliant
+      // VT100/VT220 terminal emulation and proper bash readline / DECCKM cursor handling.
 
-      // 6. End Key: Navigate to end of command line in bash/zsh/GNU Readline
-      if (e.key === 'End' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad1')) {
-        if (e.type === 'keydown') {
-          const seq = e.ctrlKey ? '\x1b[1;5F' : e.shiftKey ? '\x1b[1;2F' : '\x1b[4~';
-          terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
-        }
-        return false;
-      }
-
-      // 7. Modified Arrow Keys (Alt+Left/Right for word skipping, Ctrl+Arrows for readline jumps)
-      if (e.altKey || e.ctrlKey || e.shiftKey) {
-        if (e.key === 'ArrowLeft' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad4')) {
-          if (e.type === 'keydown') {
-            const seq = e.altKey ? '\x1bb' : e.ctrlKey ? '\x1b[1;5D' : '\x1b[1;2D';
-            terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
-          }
-          return false;
-        }
-
-        if (e.key === 'ArrowRight' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad6')) {
-          if (e.type === 'keydown') {
-            const seq = e.altKey ? '\x1bf' : e.ctrlKey ? '\x1b[1;5C' : '\x1b[1;2C';
-            terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
-          }
-          return false;
-        }
-
-        if (e.key === 'ArrowUp' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad8')) {
-          if (e.type === 'keydown') {
-            const seq = e.ctrlKey ? '\x1b[1;5A' : '\x1b[1;2A';
-            terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
-          }
-          return false;
-        }
-
-        if (e.key === 'ArrowDown' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad2')) {
-          if (e.type === 'keydown') {
-            const seq = e.ctrlKey ? '\x1b[1;5B' : '\x1b[1;2B';
-            terminalWrite(tabId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
-          }
-          return false;
-        }
-      }
-
-      // 8. Delete Key: Forward delete character
-      if (e.key === 'Delete' || (!e.getModifierState?.('NumLock') && e.code === 'NumpadDecimal')) {
-        if (e.type === 'keydown') {
-          terminalWrite(tabId, Array.from(new TextEncoder().encode('\x1b[3~'))).catch(() => {});
-        }
-        return false;
-      }
-
-      // 9. Keyboard Zoom Shortcuts (Ctrl+Plus, Ctrl+Minus, Ctrl+0)
+      // 5. Keyboard Zoom Shortcuts (Ctrl+Plus, Ctrl+Minus, Ctrl+0)
       if (e.ctrlKey && (e.key === '=' || e.key === '+' || e.key === 'Add')) {
         if (e.type === 'keydown') {
           updateZoom(fontSizeRef.current + 1);
@@ -806,6 +752,10 @@ export default function TerminalApp() {
     const initialRows = term.rows && term.rows > 5 ? term.rows : 24;
     try {
       await terminalCreate(connId, initialRows, initialCols, tabId);
+      // Synchronize dimensions immediately to avoid 80x24 line wrap mismatch
+      if (term.cols && term.rows) {
+        terminalResize(tabId, term.rows, term.cols).catch(() => {});
+      }
       // Backend PTY is confirmed ready - dispatch queued initial command if present
       const initialCmd = pendingInitialCommandsRef.current.get(tabId);
       if (initialCmd) {
@@ -1357,17 +1307,14 @@ export default function TerminalApp() {
             <PanelBottomClose className="w-3.5 h-3.5" />
           </button>
 
+          {/* Clear Terminal Screen Button */}
           <button
-            onClick={() => {
-              const inst = tabInstances.current.get(activeTab);
-              if (inst) {
-                inst.term.clear();
-              }
-            }}
-            className="p-1.5 text-gray-400 hover:text-white hover:bg-white/10 rounded-lg text-xs"
-            title="Clear Terminal Screen"
+            onClick={handleClearScreen}
+            className="px-2.5 py-1 bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white border border-white/10 rounded-lg text-xs font-mono flex items-center space-x-1.5 transition-colors cursor-pointer"
+            title="Clear Terminal Screen (clear & reset buffer)"
           >
-            <Trash2 className="w-3.5 h-3.5" />
+            <RotateCcw className="w-3.5 h-3.5 text-amber-400" />
+            <span className="hidden sm:inline">Clear</span>
           </button>
         </div>
       </div>

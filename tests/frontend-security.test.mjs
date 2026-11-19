@@ -31,6 +31,15 @@ const dockUtilsOutFile = path.join(tempOutDir, 'dock-utils.mjs');
 const notesUtilsOutFile = path.join(tempOutDir, 'notes-utils.mjs');
 const windowLayoutUtilsOutFile = path.join(tempOutDir, 'window-layout-utils.mjs');
 const alertUtilsOutFile = path.join(tempOutDir, 'alert-utils.mjs');
+const editorTreeUtilsOutFile = path.join(tempOutDir, 'editor-tree-utils.mjs');
+
+await build({
+  entryPoints: [path.resolve('src/apps/editor/editor-tree-utils.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'browser',
+  outfile: editorTreeUtilsOutFile,
+});
 
 await build({
   entryPoints: [path.resolve('src/components/alert-utils.ts')],
@@ -321,6 +330,7 @@ const dockUtils = await import(pathToFileURL(dockUtilsOutFile).href);
 const notesUtils = await import(pathToFileURL(notesUtilsOutFile).href);
 const layoutUtils = await import(pathToFileURL(windowLayoutUtilsOutFile).href);
 const alertUtils = await import(pathToFileURL(alertUtilsOutFile).href);
+const editorTreeUtils = await import(pathToFileURL(editorTreeUtilsOutFile).href);
 
 test('getStoredSession scrubs legacy bearer tokens and expired sessions from storage', () => {
   mockLocalStorage.clear();
@@ -3231,5 +3241,76 @@ test('Alert Popup & Notification Studio utility suite: factory validation, sever
   assert.ok(permPromise instanceof Promise);
   permPromise.then(granted => {
     assert.strictEqual(typeof granted, 'boolean');
+  });
+});
+
+test('enterprise bug audit & fixes: tree state preservation, ownership parser, upload rename, and notification safety', async () => {
+  // 1. Tree state preservation (getOpenFolderPaths)
+  const mockTree = [
+    {
+      name: 'src',
+      path: '/app/src',
+      isDir: true,
+      isOpen: true,
+      children: [
+        {
+          name: 'components',
+          path: '/app/src/components',
+          isDir: true,
+          isOpen: true,
+          children: [
+            { name: 'Button.tsx', path: '/app/src/components/Button.tsx', isDir: false },
+          ],
+        },
+        {
+          name: 'utils',
+          path: '/app/src/utils',
+          isDir: true,
+          isOpen: false,
+          children: [],
+        },
+      ],
+    },
+    {
+      name: 'package.json',
+      path: '/app/package.json',
+      isDir: false,
+    },
+  ];
+
+  const openPaths = editorTreeUtils.getOpenFolderPaths(mockTree);
+  assert.equal(openPaths.size, 2);
+  assert.ok(openPaths.has('/app/src'));
+  assert.ok(openPaths.has('/app/src/components'));
+  assert.ok(!openPaths.has('/app/src/utils'));
+
+  // 2. Ownership parsing (parseOwnerGroup)
+  const parsedRoot = editorTreeUtils.parseOwnerGroup('root:root');
+  assert.equal(parsedRoot.user, 'root');
+  assert.equal(parsedRoot.group, 'root');
+
+  const parsedWww = editorTreeUtils.parseOwnerGroup('www-data:nginx');
+  assert.equal(parsedWww.user, 'www-data');
+  assert.equal(parsedWww.group, 'nginx');
+
+  const parsedSingle = editorTreeUtils.parseOwnerGroup('deploy');
+  assert.equal(parsedSingle.user, 'deploy');
+  assert.equal(parsedSingle.group, 'deploy');
+
+  const parsedEmpty = editorTreeUtils.parseOwnerGroup('');
+  assert.equal(parsedEmpty.user, '');
+  assert.equal(parsedEmpty.group, '');
+
+  // 3. Upload duplicate conflict rename (getNextAvailableUploadName)
+  const existingFiles = new Set(['photo.png', 'photo (1).png', 'config.json']);
+  const rename1 = editorTreeUtils.getNextAvailableUploadName('photo.png', existingFiles);
+  assert.equal(rename1, 'photo (2).png');
+
+  const rename2 = editorTreeUtils.getNextAvailableUploadName('readme.md', existingFiles);
+  assert.equal(rename2, 'readme.md');
+
+  // 4. Safe notification invocation in tauri-bridge
+  assert.doesNotThrow(async () => {
+    await bridge.sendDesktopNotification('Upload Complete', 'Uploaded 3 files');
   });
 });

@@ -1590,13 +1590,17 @@ export async function mongodbInsertDocument(
 }
 
 export async function sendDesktopNotification(title: string, body: string): Promise<void> {
-  if (!isTauri()) {
-    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
-      try { new Notification(title, { body }); } catch {}
+  try {
+    if (!isTauri()) {
+      if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+        try { new Notification(title, { body }); } catch {}
+      }
+      return;
     }
-    return;
+    await safeInvoke<void>('send_desktop_notification', { title, body }, undefined);
+  } catch {
+    // Graceful no-op fallback - notifications must never cause file operations to fail
   }
-  return safeInvoke<void>('send_desktop_notification', { title, body }, undefined);
 }
 
 export async function sftpCreateZipPure(
