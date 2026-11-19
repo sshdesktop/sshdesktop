@@ -1101,7 +1101,7 @@ interface NotificationState {
   notifications: Notification[];
   dismissedToastIds: Set<string>;
   isCenterOpen: boolean;
-  addNotification: (n: Omit<Notification, 'id' | 'timestamp' | 'read'>) => string;
+  addNotification: (n: Omit<Notification, 'id' | 'timestamp' | 'read'> & { id?: string }) => string;
   markRead: (id: string) => void;
   markAllRead: () => void;
   dismissToast: (id: string) => void;
@@ -1110,12 +1110,31 @@ interface NotificationState {
   toggleNotificationCenter: (open?: boolean) => void;
 }
 
-export const useNotificationStore = create<NotificationState>((set) => ({
+export const useNotificationStore = create<NotificationState>((set, get) => ({
   notifications: [],
   dismissedToastIds: new Set<string>(),
   isCenterOpen: false,
   addNotification: (n) => {
+    const now = Date.now();
+    // Intelligent Enterprise Deduplication & Debounce:
+    // If an item with the same ID already exists in recent queue,
+    // or if an identical notification (same title, message, and type) arrived within 1500ms,
+    // ignore duplicate to prevent double alerts / double audio chimes.
+    const existing = get().notifications.find(
+      (item) =>
+        (Boolean(n.id) && item.id === n.id) ||
+        (item.title === n.title &&
+         item.message === n.message &&
+         item.type === n.type &&
+         now - item.timestamp < 1500)
+    );
+
+    if (existing) {
+      return existing.id;
+    }
+
     const item = createNotification(n.title, n.message, n.type, {
+      id: n.id,
       duration: n.duration,
       actionLabel: n.actionLabel,
       actionId: n.actionId,

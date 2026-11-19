@@ -3123,12 +3123,23 @@ test('Alert Popup & Notification Studio utility suite: factory validation, sever
   assert.equal(clamped.length, 100);
   assert.equal(clamped[0].id, 'n-0');
 
-  // 5. deriveActiveToasts
+  // 5. deriveActiveToasts with deduplication verification
   const dismissedSet = new Set(['n-0', 'n-2']);
   const activeToasts = alertUtils.deriveActiveToasts(clamped, dismissedSet, 5);
   assert.equal(activeToasts.length, 5);
   assert.equal(activeToasts[0].id, 'n-1');
   assert.equal(activeToasts[1].id, 'n-3');
+
+  // Verify duplicate content toast suppression
+  const duplicatedQueue = [
+    { id: 'dup-1', title: 'Disk Full', message: '/dev/sda1 at 99%', type: 'error', timestamp: now, read: false },
+    { id: 'dup-2', title: 'Disk Full', message: '/dev/sda1 at 99%', type: 'error', timestamp: now - 100, read: false },
+    { id: 'dup-3', title: 'Backup OK', message: 'All volumes backed up', type: 'success', timestamp: now, read: false },
+  ];
+  const deduplicatedToasts = alertUtils.deriveActiveToasts(duplicatedQueue, new Set(), 5);
+  assert.equal(deduplicatedToasts.length, 2);
+  assert.equal(deduplicatedToasts[0].id, 'dup-1');
+  assert.equal(deduplicatedToasts[1].id, 'dup-3');
 
   // 6. filterNotifications
   const sampleNotifications = [
@@ -3184,6 +3195,7 @@ test('Alert Popup & Notification Studio utility suite: factory validation, sever
   assert.equal(dispatchedEvents.length, initialDispatchedCount + 1);
   assert.equal(dispatchedEvents[dispatchedEvents.length - 1].type, 'sshdesktop:notify');
   assert.equal(dispatchedEvents[dispatchedEvents.length - 1].detail.source, 'Services');
+  assert.equal(dispatchedEvents[dispatchedEvents.length - 1].detail.__handled, true);
 
   const errorId = alertUtils.notifyError('Out of memory killed process', 'Fatal Crash', 'Docker');
   assert.ok(errorId.startsWith('alert-'));
@@ -3201,6 +3213,10 @@ test('Alert Popup & Notification Studio utility suite: factory validation, sever
   assert.ok(infoId.startsWith('alert-'));
   assert.equal(receivedDirectEvents[3].type, 'info');
   assert.equal(receivedDirectEvents[3].title, 'Storage');
+
+  // Explicit ID preservation
+  const explicitNotif = alertUtils.createNotification('Custom', 'Explicit ID test', 'info', { id: 'custom-alert-id-123' });
+  assert.equal(explicitNotif.id, 'custom-alert-id-123');
 
   // Clean up mock hook
   delete globalThis.window.__sshdesktop_add_notification;

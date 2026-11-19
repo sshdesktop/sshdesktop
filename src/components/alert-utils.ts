@@ -43,6 +43,7 @@ export function createNotification(
   message: string,
   type: AlertSeverity = 'info',
   options: {
+    id?: string;
     duration?: number;
     actionLabel?: string;
     actionId?: string;
@@ -60,7 +61,7 @@ export function createNotification(
   );
 
   return {
-    id: `alert-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+    id: options.id || `alert-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
     title: safeTitle,
     message: safeMessage,
     type,
@@ -110,15 +111,30 @@ export function clampNotificationQueue(
 
 /**
  * Derives active (unexpired/visible) toasts from the notification list.
+ * Deduplicates by both ID and content key to guarantee zero stacked toast collisions.
  */
 export function deriveActiveToasts(
   notifications: AlertNotificationItem[],
   dismissedIds: Set<string>,
   maxActive = MAX_ACTIVE_TOASTS
 ): AlertNotificationItem[] {
-  return notifications
-    .filter(n => !dismissedIds.has(n.id))
-    .slice(0, maxActive);
+  const seenIds = new Set<string>();
+  const seenKeys = new Set<string>();
+  const active: AlertNotificationItem[] = [];
+
+  for (const n of notifications) {
+    if (dismissedIds.has(n.id)) continue;
+    if (seenIds.has(n.id)) continue;
+    const contentKey = `${n.type}::${n.title}::${n.message}`;
+    if (seenKeys.has(contentKey)) continue;
+
+    seenIds.add(n.id);
+    seenKeys.add(contentKey);
+    active.push(n);
+    if (active.length >= maxActive) break;
+  }
+
+  return active;
 }
 
 /**
@@ -341,18 +357,21 @@ export function notifyApp(
   );
 
   if (typeof window !== 'undefined') {
-    // 1. Check if store handler is directly registered on window
+    let handled = false;
+    // 1. Direct synchronous store hookup if registered on window
     const storeDispatch = (window as any).__sshdesktop_add_notification;
     if (typeof storeDispatch === 'function') {
       try {
         storeDispatch(notif);
+        handled = true;
       } catch {}
     }
 
-    // 2. Dispatch custom DOM event
+    // 2. Dispatch custom DOM event for decoupled subscribers, tagged with __handled flag
+    // to prevent duplicate ingestion in store listeners
     try {
       window.dispatchEvent(new CustomEvent('sshdesktop:notify', {
-        detail: notif,
+        detail: { ...notif, __handled: handled },
       }));
     } catch {}
 

@@ -136,17 +136,18 @@ export default function App() {
     };
 
     const handleGenericNotify = (e: any) => {
-      if (e?.detail) {
-        useNotificationStore.getState().addNotification({
-          title: e.detail.title || 'Notification',
-          message: e.detail.message || '',
-          type: e.detail.type || 'info',
-          duration: e.detail.duration,
-          actionLabel: e.detail.actionLabel,
-          actionId: e.detail.actionId,
-          source: e.detail.source,
-        });
-      }
+      // Prevent duplicate notification ingestion if already processed by direct window hook
+      if (!e?.detail || e.detail.__handled) return;
+      useNotificationStore.getState().addNotification({
+        id: e.detail.id,
+        title: e.detail.title || 'Notification',
+        message: e.detail.message || '',
+        type: e.detail.type || 'info',
+        duration: e.detail.duration,
+        actionLabel: e.detail.actionLabel,
+        actionId: e.detail.actionId,
+        source: e.detail.source,
+      });
     };
 
     // Direct store hookup for universal alert helpers
