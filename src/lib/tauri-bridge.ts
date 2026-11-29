@@ -1938,12 +1938,8 @@ export function getProxiedBrowserUrl(url: string, connId?: string | null): strin
     const trimmed = (url || '').trim();
     if (!trimmed || trimmed === 'about:blank' || trimmed === 'about:newtab') return trimmed;
     const fullUrl = trimmed.startsWith('http://') || trimmed.startsWith('https://') ? trimmed : `http://${trimmed}`;
-    const parsed = new URL(fullUrl);
-    const proto = parsed.protocol.replace(':', '');
-    const port = parsed.port || (proto === 'https' ? '443' : '80');
     const targetConn = connId || 'default';
-    const pathAndQuery = (parsed.pathname || '/') + (parsed.search || '') + (parsed.hash || '');
-    return `/api/browser/gateway/${encodeURIComponent(targetConn)}/${proto}/${parsed.hostname}:${port}${pathAndQuery}`;
+    return `/api/browser/proxy?url=${encodeURIComponent(fullUrl)}&connId=${encodeURIComponent(targetConn)}`;
   } catch {
     return url;
   }
