@@ -7,7 +7,7 @@ import {
   Palette, Terminal, CheckCircle2,
   Edit2, Laptop, Shield, Search, ChevronLeft, ChevronRight,
   ChevronDown, SlidersHorizontal, Copy, Download, LayoutGrid, List, Tag, Filter,
-  ShieldAlert, Sparkles, Cpu, FolderKey
+  ShieldAlert, Sparkles, Cpu, FolderKey, HelpCircle
 } from 'lucide-react';
 import { 
   isTauri, sshTestConnection, sshLaunchPutty, pickKeyFile, storeListConnections,
@@ -21,6 +21,7 @@ import { WALLPAPERS } from '../shell/Desktop';
 import { SshDesktopLogo } from '../components/SshDesktopLogo';
 import { MainWindowControls } from '../components/MainWindowControls';
 import HomeDashboardView, { type ProbeStatus } from './components/HomeDashboardView';
+import OnboardingGuideModal from '../components/OnboardingGuideModal';
 import type { SavedConnection } from '../lib/types';
 
 interface UploadedKeyInfo {
@@ -81,6 +82,9 @@ export default function ConnectionScreen() {
   const [showAppleMenu, setShowAppleMenu] = useState(false);
   const [showWallpaperMenu, setShowWallpaperMenu] = useState(false);
   const [showAboutModal, setShowAboutModal] = useState(false);
+  const [showOnboardingTour, setShowOnboardingTour] = useState<boolean>(() => {
+    return localStorage.getItem('sshdesktop_onboarding_completed') !== 'true';
+  });
 
   // Server Profile Manager & Switcher State
   const [showProfileManagerModal, setShowProfileManagerModal] = useState(false);
@@ -1149,6 +1153,20 @@ export default function ConnectionScreen() {
                 >
                   About SSH Desktop
                 </div>
+                <div 
+                  onClick={() => setShowOnboardingTour(true)}
+                  className="px-3.5 py-1.5 hover:bg-blue-600 hover:text-white rounded-md mx-1 cursor-pointer flex items-center justify-between font-medium text-blue-300 hover:text-white"
+                >
+                  <span>Getting Started Tour...</span>
+                  <span className="text-[10px] bg-blue-500/20 px-1.5 py-0.5 rounded-full border border-blue-400/30">Tour</span>
+                </div>
+                <div 
+                  onClick={() => window.open('https://sshdesktop.com', '_blank', 'noopener,noreferrer')}
+                  className="px-3.5 py-1.5 hover:bg-blue-600 hover:text-white rounded-md mx-1 cursor-pointer flex items-center justify-between"
+                >
+                  <span>Visit sshdesktop.com</span>
+                  <span className="text-[10px] text-white/50">↗</span>
+                </div>
                 <div className="my-1 border-t border-white/10 mx-2" />
                 <div 
                   onClick={() => setShowProfileManagerModal(true)}
@@ -1266,6 +1284,15 @@ export default function ConnectionScreen() {
             <span>{isTestingProbe ? 'Probing...' : 'Test Port 22'}</span>
           </button>
 
+          {/* Getting Started Guide / Tour Button */}
+          <button
+            onClick={() => setShowOnboardingTour(true)}
+            className="p-1 hover:bg-white/10 rounded-md text-white/70 hover:text-white transition-colors"
+            title="Getting Started Guide & Interactive Tour"
+          >
+            <HelpCircle className="w-3.5 h-3.5 text-blue-400" />
+          </button>
+
           {/* Wallpaper Quick Switcher Button */}
           <div className="relative">
             <button
@@ -1333,6 +1360,7 @@ export default function ConnectionScreen() {
           onOpenKeyGenModal={() => setShowKeyGenModal(true)}
           onOpenProfileManager={() => setShowProfileManagerModal(true)}
           onOpenAboutModal={() => setShowAboutModal(true)}
+          onOpenOnboardingTour={() => setShowOnboardingTour(true)}
           onSwitchToLockscreen={() => {
             setHomeViewMode('lockscreen');
             localStorage.setItem('sshdesktop_home_view_mode', 'lockscreen');
@@ -2602,6 +2630,14 @@ export default function ConnectionScreen() {
           </div>
         </div>
       )}
+
+      {/* Interactive Onboarding Guide & How-To Tour Modal */}
+      <OnboardingGuideModal
+        isOpen={showOnboardingTour}
+        onClose={() => setShowOnboardingTour(false)}
+        onOpenAddServer={handleOpenAddModal}
+        onOpenImportConfig={() => setShowImportModal(true)}
+      />
 
       {/* ================= SERVER PROFILE MANAGER MODAL ================= */}
       {showProfileManagerModal && (

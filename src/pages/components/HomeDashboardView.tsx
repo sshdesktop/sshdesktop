@@ -23,6 +23,7 @@ interface HomeDashboardViewProps {
   onOpenKeyGenModal: () => void;
   onOpenProfileManager: () => void;
   onOpenAboutModal: () => void;
+  onOpenOnboardingTour?: () => void;
   onSwitchToLockscreen: () => void;
   probeStatuses: Record<string, ProbeStatus>;
   onProbeHost: (conn: SavedConnection) => Promise<void>;
@@ -42,6 +43,7 @@ export default function HomeDashboardView({
   onOpenKeyGenModal,
   onOpenProfileManager,
   onOpenAboutModal,
+  onOpenOnboardingTour,
   onSwitchToLockscreen,
   probeStatuses,
   onProbeHost,
@@ -237,6 +239,18 @@ export default function HomeDashboardView({
                 <Key className="w-3.5 h-3.5 text-amber-400" />
                 <span className="hidden sm:inline">Key Vault</span>
               </button>
+
+              {onOpenOnboardingTour && (
+                <button
+                  type="button"
+                  onClick={onOpenOnboardingTour}
+                  className="px-3 py-2 rounded-xl bg-blue-600/15 hover:bg-blue-600/25 border border-blue-500/30 text-blue-300 hover:text-white font-medium text-xs flex items-center space-x-1.5 transition-all active:scale-95 cursor-pointer"
+                  title="Getting Started Guide & How-To Tour"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-blue-400" />
+                  <span className="hidden sm:inline">Tour & Guide</span>
+                </button>
+              )}
 
               <button
                 type="button"

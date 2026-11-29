@@ -6,13 +6,14 @@ import {
   Trash2, Search, Key, Upload, FileCode, ArrowRight, Shield, Globe, RefreshCw,
   Folder, Activity, Container, Database, HardDrive, Flame, ScrollText, Package,
   Users, Clock, StickyNote, Variable, KeyRound, Compass, Send, LayoutGrid, Monitor, Workflow,
-  Columns, SplitSquareVertical, Layers
+  Columns, SplitSquareVertical, Layers, HelpCircle
 } from 'lucide-react';
 import { useConnectionStore, useSettingsStore, useWindowStore, useTelemetryStore, useNotificationStore } from '../lib/store';
 import { useWindowManager } from '../lib/hooks/useWindowManager';
 import { pickKeyFile } from '../lib/tauri-bridge';
 import { SshDesktopLogo } from '../components/SshDesktopLogo';
 import { MainWindowControls } from '../components/MainWindowControls';
+import OnboardingGuideModal from '../components/OnboardingGuideModal';
 import { clampTelemetryMetric } from './dock-utils';
 
 const TASKBAR_ICONS: Record<string, React.ElementType> = {
@@ -74,6 +75,7 @@ export default function Taskbar({
 
   const [time, setTime] = useState('');
   const [showAppleMenu, setShowAppleMenu] = useState(false);
+  const [showGuideModal, setShowGuideModal] = useState(false);
   const [showLayoutMenu, setShowLayoutMenu] = useState(false);
   const layoutMenuRef = useRef<HTMLDivElement | null>(null);
   const [showAddServerModal, setShowAddServerModal] = useState(false);
@@ -358,6 +360,17 @@ export default function Taskbar({
           <span className="text-[10px] bg-blue-500/20 text-blue-300 px-1.5 py-0.2 rounded font-sans font-medium hidden sm:inline-block border border-blue-400/20">
             Start
           </span>
+        </button>
+
+        {/* Getting Started Guide & Tour Trigger */}
+        <button
+          onClick={() => setShowGuideModal(true)}
+          className={`p-1 rounded-md transition-all cursor-pointer ${
+            isLight ? 'hover:bg-black/10 text-slate-600' : 'hover:bg-white/10 text-blue-400 hover:text-blue-300'
+          }`}
+          title="Getting Started Guide & Interactive Tour (https://sshdesktop.com)"
+        >
+          <HelpCircle className="w-3.5 h-3.5" />
         </button>
       </div>
 
@@ -1108,6 +1121,12 @@ export default function Taskbar({
         </div>,
         document.body
       )}
+
+      {/* Getting Started Guide Tour Modal */}
+      <OnboardingGuideModal
+        isOpen={showGuideModal}
+        onClose={() => setShowGuideModal(false)}
+      />
     </div>
   );
 }
