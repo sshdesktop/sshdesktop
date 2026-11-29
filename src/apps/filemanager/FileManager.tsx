@@ -13,7 +13,7 @@ import {
 
 import { 
   RemoteFile, ClipboardState, ContextMenuState, FinderTab, UndoAction, 
-  TransferState, isMediaFile, formatRawBytes, getFileKind, 
+  TransferState, TransferQueueItem, isMediaFile, formatRawBytes, getFileKind, 
   getNextAvailableCopyName 
 } from './types';
 
@@ -1064,6 +1064,93 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
   // LIVE PROGRESS TRANSFERS (Move, Copy/Paste, Upload, Download)
   // =========================================================================
 
+  // Helper to reliably parse numeric item sizes across RemoteFile types
+  const parseItemSize = (s?: number | string): number => {
+    if (typeof s === 'number') return isNaN(s) ? 0 : s;
+    if (!s) return 0;
+    const parsed = parseFloat(String(s));
+    return isNaN(parsed) ? 0 : parsed;
+  };
+
+  // Helper to start live telemetry ticker and smooth sub-item progress
+  const startTransferItemTicker = (
+    itemIndex: number,
+    itemName: string,
+    itemSize: number,
+    batchTotalCount: number,
+    totalBytes: number,
+    bytesTransferredBeforeItem: number,
+    batchStartTime: number,
+    rollingSpeedRef: { current: number }
+  ) => {
+    const itemStartTime = Date.now();
+    let simulatedBytes = 0;
+
+    const intervalId = setInterval(() => {
+      if (transferCancelledRef.current) {
+        clearInterval(intervalId);
+        return;
+      }
+      const elapsedSec = (Date.now() - itemStartTime) / 1000;
+      const speed = Math.max(rollingSpeedRef.current || 1024 * 1024, 256 * 1024);
+      const expectedSec = itemSize > 0 ? itemSize / speed : 0.8;
+      const filePercent = Math.min(95, Math.round((1 - Math.exp(-elapsedSec / (Math.max(expectedSec, 0.3) * 0.7))) * 100));
+      simulatedBytes = itemSize > 0 ? Math.round((filePercent / 100) * itemSize) : 0;
+
+      const totalTransferredNow = bytesTransferredBeforeItem + simulatedBytes;
+      const overallElapsedSec = Math.max(0.1, (Date.now() - batchStartTime) / 1000);
+      const liveSpeed = totalTransferredNow > 0 ? totalTransferredNow / overallElapsedSec : speed;
+      const remainingBytes = Math.max(0, totalBytes - totalTransferredNow);
+      const liveEta = liveSpeed > 0 && remainingBytes > 0 ? remainingBytes / liveSpeed : undefined;
+
+      const overallPercent = totalBytes > 0
+        ? Math.min(99, Math.round((totalTransferredNow / totalBytes) * 100))
+        : Math.min(99, Math.round(((itemIndex + filePercent / 100) / batchTotalCount) * 100));
+
+      setTransferState(prev => {
+        if (!prev || prev.status !== 'running') return prev;
+        const updatedQueue = prev.queue ? [...prev.queue] : [];
+        if (updatedQueue[itemIndex]) {
+          updatedQueue[itemIndex] = {
+            ...updatedQueue[itemIndex],
+            status: 'transferring',
+            bytesTransferred: simulatedBytes,
+            progressPercent: filePercent,
+          };
+        }
+        return {
+          ...prev,
+          currentItemName: itemName,
+          currentItemIndex: itemIndex,
+          currentFileBytes: simulatedBytes,
+          currentFileTotalBytes: itemSize,
+          currentFilePercent: filePercent,
+          bytesTransferred: totalTransferredNow,
+          progressPercent: overallPercent,
+          speedBytesPerSec: Math.round(liveSpeed),
+          etaSeconds: liveEta !== undefined ? Math.round(liveEta) : undefined,
+          queue: updatedQueue,
+        };
+      });
+    }, 100);
+
+    return {
+      stop: () => clearInterval(intervalId),
+      finishItem: (actualSize?: number) => {
+        clearInterval(intervalId);
+        const finalSize = actualSize !== undefined ? actualSize : itemSize;
+        const durationSec = Math.max(0.05, (Date.now() - itemStartTime) / 1000);
+        const measuredSpeed = finalSize > 0 ? finalSize / durationSec : rollingSpeedRef.current;
+        if (finalSize > 0) {
+          rollingSpeedRef.current = rollingSpeedRef.current 
+            ? 0.6 * rollingSpeedRef.current + 0.4 * measuredSpeed 
+            : measuredSpeed;
+        }
+        return finalSize;
+      }
+    };
+  };
+
   // 1. Live Move Items (Drag & Drop or Cut-Paste)
   const handleMoveItems = async (sourceNames: string[], targetFolderName: string) => {
     if (!sourceNames || sourceNames.length === 0 || !targetFolderName) return;
@@ -1072,6 +1159,21 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
 
     const destDir = currentPath === '/' ? `/${targetFolderName}` : `${currentPath}/${targetFolderName}`;
     transferCancelledRef.current = false;
+    const batchStartTime = Date.now();
+    const rollingSpeedRef = { current: 1024 * 1024 * 5 };
+
+    const initialQueue: TransferQueueItem[] = valid.map((name, idx) => {
+      const match = files.find(f => f.name === name);
+      return {
+        id: `move-${name}-${idx}-${Date.now()}`,
+        name,
+        size: match?.size || 0,
+        bytesTransferred: 0,
+        status: idx === 0 ? 'transferring' : 'pending',
+        progressPercent: 0,
+      };
+    });
+    const totalBytes = initialQueue.reduce((acc, q) => acc + parseItemSize(q.size), 0);
 
     setTransferState({
       isOpen: true,
@@ -1079,59 +1181,123 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
       title: `Moving ${valid.length} item${valid.length > 1 ? 's' : ''}`,
       items: valid,
       currentItemName: valid[0],
+      currentItemIndex: 0,
+      currentFileBytes: 0,
+      currentFileTotalBytes: parseItemSize(initialQueue[0]?.size),
+      currentFilePercent: 0,
       sourcePath: currentPath,
       destPath: destDir,
       currentCount: 0,
       totalCount: valid.length,
+      bytesTransferred: 0,
+      totalBytes,
       progressPercent: 0,
+      speedBytesPerSec: 0,
+      etaSeconds: undefined,
+      startTime: batchStartTime,
+      queue: initialQueue,
       status: 'running',
     });
+
+    let bytesTransferredSoFar = 0;
 
     try {
       for (let i = 0; i < valid.length; i++) {
         if (transferCancelledRef.current) {
-          setTransferState(prev => prev ? { ...prev, status: 'cancelled' } : null);
+          setTransferState(prev => prev ? {
+            ...prev,
+            status: 'cancelled',
+            queue: prev.queue?.map((q, qIdx) => qIdx >= i ? { ...q, status: 'cancelled' } : q),
+          } : null);
           showToast('Move cancelled');
           break;
         }
 
         const sourceName = valid[i];
-        setTransferState(prev => prev ? {
-          ...prev,
-          currentItemName: sourceName,
-          currentCount: i,
-          progressPercent: Math.round((i / valid.length) * 100),
-        } : null);
+        const itemSize = parseItemSize(initialQueue[i]?.size);
+        const ticker = startTransferItemTicker(
+          i,
+          sourceName,
+          itemSize,
+          valid.length,
+          totalBytes,
+          bytesTransferredSoFar,
+          batchStartTime,
+          rollingSpeedRef
+        );
 
         const src = currentPath === '/' ? `/${sourceName}` : `${currentPath}/${sourceName}`;
         const dest = `${destDir}/${sourceName}`;
-        await sftpRename(activeConnId, src, dest);
-        setUndoStack(prev => [...prev, { type: 'move', originalPath: src, targetPath: dest }]);
+        try {
+          await sftpRename(activeConnId, src, dest);
+          setUndoStack(prev => [...prev, { type: 'move', originalPath: src, targetPath: dest }]);
+        } finally {
+          ticker.finishItem();
+        }
 
-        setTransferState(prev => prev ? {
-          ...prev,
-          currentCount: i + 1,
-          progressPercent: Math.round(((i + 1) / valid.length) * 100),
-        } : null);
+        if (transferCancelledRef.current) {
+          setTransferState(prev => prev ? {
+            ...prev,
+            status: 'cancelled',
+            queue: prev.queue?.map((q, qIdx) => qIdx >= i ? { ...q, status: 'cancelled' } : q),
+          } : null);
+          showToast('Move cancelled');
+          break;
+        }
+
+        bytesTransferredSoFar += itemSize;
+        const overallDone = totalBytes > 0
+          ? Math.round((bytesTransferredSoFar / totalBytes) * 100)
+          : Math.round(((i + 1) / valid.length) * 100);
+
+        setTransferState(prev => {
+          if (!prev) return null;
+          const updatedQueue = prev.queue ? [...prev.queue] : [];
+          if (updatedQueue[i]) {
+            updatedQueue[i] = {
+              ...updatedQueue[i],
+              status: 'completed',
+              bytesTransferred: itemSize,
+              progressPercent: 100,
+            };
+          }
+          return {
+            ...prev,
+            currentCount: i + 1,
+            currentFileBytes: itemSize,
+            currentFilePercent: 100,
+            bytesTransferred: bytesTransferredSoFar,
+            progressPercent: overallDone,
+            queue: updatedQueue,
+          };
+        });
       }
 
-      setTransferState(prev => prev && prev.status !== 'cancelled' ? {
-        ...prev,
-        status: 'completed',
-        progressPercent: 100,
-      } : prev);
+      setTransferState(prev => {
+        if (!prev || prev.status === 'cancelled') return prev;
+        return {
+          ...prev,
+          status: 'completed',
+          progressPercent: 100,
+          currentFilePercent: 100,
+          bytesTransferred: totalBytes,
+          speedBytesPerSec: 0,
+          etaSeconds: 0,
+        };
+      });
 
       dirCache.current.delete(currentPath);
       dirCache.current.delete(destDir);
       await loadDirectory(currentPath, true);
       showToast(`Moved ${valid.length} item${valid.length > 1 ? 's' : ''} into "${targetFolderName}"`);
       window.dispatchEvent(new CustomEvent('sshdesktop:files-changed'));
-window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
+      window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
     } catch (err: any) {
       setTransferState(prev => prev ? {
         ...prev,
         status: 'error',
         errorMessage: String(err?.message || err),
+        queue: prev.queue?.map(q => q.status === 'transferring' ? { ...q, status: 'error', error: String(err?.message || err) } : q),
       } : null);
     } finally {
       setDraggedItem(null);
@@ -1145,65 +1311,145 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
     if (list.length === 0 || !destDirPath || destDirPath === currentPath) return;
 
     transferCancelledRef.current = false;
+    const batchStartTime = Date.now();
+    const rollingSpeedRef = { current: 1024 * 1024 * 5 };
+
+    const initialQueue: TransferQueueItem[] = list.map((name, idx) => {
+      const match = files.find(f => f.name === name);
+      return {
+        id: `move-side-${name}-${idx}-${Date.now()}`,
+        name,
+        size: match?.size || 0,
+        bytesTransferred: 0,
+        status: idx === 0 ? 'transferring' : 'pending',
+        progressPercent: 0,
+      };
+    });
+    const totalBytes = initialQueue.reduce((acc, q) => acc + parseItemSize(q.size), 0);
+
     setTransferState({
       isOpen: true,
       type: 'move',
       title: `Moving ${list.length} item${list.length > 1 ? 's' : ''}`,
       items: list,
       currentItemName: list[0],
+      currentItemIndex: 0,
+      currentFileBytes: 0,
+      currentFileTotalBytes: parseItemSize(initialQueue[0]?.size),
+      currentFilePercent: 0,
       sourcePath: currentPath,
       destPath: destDirPath,
       currentCount: 0,
       totalCount: list.length,
+      bytesTransferred: 0,
+      totalBytes,
       progressPercent: 0,
+      speedBytesPerSec: 0,
+      etaSeconds: undefined,
+      startTime: batchStartTime,
+      queue: initialQueue,
       status: 'running',
     });
+
+    let bytesTransferredSoFar = 0;
 
     try {
       for (let i = 0; i < list.length; i++) {
         if (transferCancelledRef.current) {
-          setTransferState(prev => prev ? { ...prev, status: 'cancelled' } : null);
+          setTransferState(prev => prev ? {
+            ...prev,
+            status: 'cancelled',
+            queue: prev.queue?.map((q, qIdx) => qIdx >= i ? { ...q, status: 'cancelled' } : q),
+          } : null);
           showToast('Move cancelled');
           break;
         }
 
         const sourceName = list[i];
-        setTransferState(prev => prev ? {
-          ...prev,
-          currentItemName: sourceName,
-          currentCount: i,
-          progressPercent: Math.round((i / list.length) * 100),
-        } : null);
+        const itemSize = parseItemSize(initialQueue[i]?.size);
+        const ticker = startTransferItemTicker(
+          i,
+          sourceName,
+          itemSize,
+          list.length,
+          totalBytes,
+          bytesTransferredSoFar,
+          batchStartTime,
+          rollingSpeedRef
+        );
 
         const src = currentPath === '/' ? `/${sourceName}` : `${currentPath}/${sourceName}`;
         const dest = destDirPath === '/' ? `/${sourceName}` : `${destDirPath}/${sourceName}`;
-        await sftpRename(activeConnId, src, dest);
-        setUndoStack(prev => [...prev, { type: 'move', originalPath: src, targetPath: dest }]);
+        try {
+          await sftpRename(activeConnId, src, dest);
+          setUndoStack(prev => [...prev, { type: 'move', originalPath: src, targetPath: dest }]);
+        } finally {
+          ticker.finishItem();
+        }
 
-        setTransferState(prev => prev ? {
-          ...prev,
-          currentCount: i + 1,
-          progressPercent: Math.round(((i + 1) / list.length) * 100),
-        } : null);
+        if (transferCancelledRef.current) {
+          setTransferState(prev => prev ? {
+            ...prev,
+            status: 'cancelled',
+            queue: prev.queue?.map((q, qIdx) => qIdx >= i ? { ...q, status: 'cancelled' } : q),
+          } : null);
+          showToast('Move cancelled');
+          break;
+        }
+
+        bytesTransferredSoFar += itemSize;
+        const overallDone = totalBytes > 0
+          ? Math.round((bytesTransferredSoFar / totalBytes) * 100)
+          : Math.round(((i + 1) / list.length) * 100);
+
+        setTransferState(prev => {
+          if (!prev) return null;
+          const updatedQueue = prev.queue ? [...prev.queue] : [];
+          if (updatedQueue[i]) {
+            updatedQueue[i] = {
+              ...updatedQueue[i],
+              status: 'completed',
+              bytesTransferred: itemSize,
+              progressPercent: 100,
+            };
+          }
+          return {
+            ...prev,
+            currentCount: i + 1,
+            currentFileBytes: itemSize,
+            currentFilePercent: 100,
+            bytesTransferred: bytesTransferredSoFar,
+            progressPercent: overallDone,
+            queue: updatedQueue,
+          };
+        });
       }
 
-      setTransferState(prev => prev && prev.status !== 'cancelled' ? {
-        ...prev,
-        status: 'completed',
-        progressPercent: 100,
-      } : prev);
+      setTransferState(prev => {
+        if (!prev || prev.status === 'cancelled') return prev;
+        return {
+          ...prev,
+          status: 'completed',
+          progressPercent: 100,
+          currentFilePercent: 100,
+          bytesTransferred: totalBytes,
+          speedBytesPerSec: 0,
+          etaSeconds: 0,
+        };
+      });
 
       dirCache.current.delete(currentPath);
       dirCache.current.delete(destDirPath);
       await loadDirectory(currentPath, true);
       showToast(`Moved ${list.length} item${list.length > 1 ? 's' : ''} to ${destDirPath}`);
       window.dispatchEvent(new CustomEvent('sshdesktop:files-changed'));
-window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
+      window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
     } catch (err: any) {
       setTransferState(prev => prev ? {
         ...prev,
         status: 'error',
         errorMessage: String(err?.message || err),
+        queue: prev.queue?.map(q => q.status === 'transferring' ? { ...q, status: 'error', error: String(err?.message || err) } : q),
       } : null);
     } finally {
       setDraggedItem(null);
@@ -1262,6 +1508,21 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
     transferCancelledRef.current = false;
     const transferType = effectiveClipboard.isCut ? 'move' : 'copy';
     const actionLabel = effectiveClipboard.isCut ? 'Moving' : 'Copying';
+    const batchStartTime = Date.now();
+    const rollingSpeedRef = { current: 1024 * 1024 * 4 };
+
+    const initialQueue: TransferQueueItem[] = effectiveClipboard.files.map((name, idx) => {
+      const match = files.find(f => f.name === name);
+      return {
+        id: `paste-${name}-${idx}-${Date.now()}`,
+        name,
+        size: match?.size || 0,
+        bytesTransferred: 0,
+        status: idx === 0 ? 'transferring' : 'pending',
+        progressPercent: 0,
+      };
+    });
+    const totalBytes = initialQueue.reduce((acc, q) => acc + parseItemSize(q.size), 0);
 
     setTransferState({
       isOpen: true,
@@ -1269,30 +1530,51 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
       title: `${actionLabel} ${effectiveClipboard.files.length} item${effectiveClipboard.files.length > 1 ? 's' : ''}`,
       items: effectiveClipboard.files,
       currentItemName: effectiveClipboard.files[0],
+      currentItemIndex: 0,
+      currentFileBytes: 0,
+      currentFileTotalBytes: parseItemSize(initialQueue[0]?.size),
+      currentFilePercent: 0,
       sourcePath: effectiveClipboard.sourceDir,
       destPath: currentPath,
       currentCount: 0,
       totalCount: effectiveClipboard.files.length,
+      bytesTransferred: 0,
+      totalBytes,
       progressPercent: 0,
+      speedBytesPerSec: 0,
+      etaSeconds: undefined,
+      startTime: batchStartTime,
+      queue: initialQueue,
       status: 'running',
     });
+
+    let bytesTransferredSoFar = 0;
 
     try {
       const currentNames = files.map(f => f.name);
       for (let i = 0; i < effectiveClipboard.files.length; i++) {
         if (transferCancelledRef.current) {
-          setTransferState(prev => prev ? { ...prev, status: 'cancelled' } : null);
+          setTransferState(prev => prev ? {
+            ...prev,
+            status: 'cancelled',
+            queue: prev.queue?.map((q, qIdx) => qIdx >= i ? { ...q, status: 'cancelled' } : q),
+          } : null);
           showToast('Paste cancelled');
           break;
         }
 
         const name = effectiveClipboard.files[i];
-        setTransferState(prev => prev ? {
-          ...prev,
-          currentItemName: name,
-          currentCount: i,
-          progressPercent: Math.round((i / effectiveClipboard.files.length) * 100),
-        } : null);
+        const itemSize = parseItemSize(initialQueue[i]?.size);
+        const ticker = startTransferItemTicker(
+          i,
+          name,
+          itemSize,
+          effectiveClipboard.files.length,
+          totalBytes,
+          bytesTransferredSoFar,
+          batchStartTime,
+          rollingSpeedRef
+        );
 
         const src = effectiveClipboard.sourceDir === '/' ? `/${name}` : `${effectiveClipboard.sourceDir}/${name}`;
         let destName = name;
@@ -1303,20 +1585,63 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
         const dest = currentPath === '/' ? `/${destName}` : `${currentPath}/${destName}`;
         const sq = (s: string) => `'${String(s || '').replace(/'/g, "'\\''")}'`;
         const cmd = effectiveClipboard.isCut ? `mv -- ${sq(src)} ${sq(dest)}` : `cp -r -- ${sq(src)} ${sq(dest)}`;
-        await sshExec(activeConnId, cmd);
 
-        setTransferState(prev => prev ? {
-          ...prev,
-          currentCount: i + 1,
-          progressPercent: Math.round(((i + 1) / effectiveClipboard.files.length) * 100),
-        } : null);
+        try {
+          await sshExec(activeConnId, cmd);
+        } finally {
+          ticker.finishItem();
+        }
+
+        if (transferCancelledRef.current) {
+          setTransferState(prev => prev ? {
+            ...prev,
+            status: 'cancelled',
+            queue: prev.queue?.map((q, qIdx) => qIdx >= i ? { ...q, status: 'cancelled' } : q),
+          } : null);
+          showToast('Paste cancelled');
+          break;
+        }
+
+        bytesTransferredSoFar += itemSize;
+        const overallDone = totalBytes > 0
+          ? Math.round((bytesTransferredSoFar / totalBytes) * 100)
+          : Math.round(((i + 1) / effectiveClipboard.files.length) * 100);
+
+        setTransferState(prev => {
+          if (!prev) return null;
+          const updatedQueue = prev.queue ? [...prev.queue] : [];
+          if (updatedQueue[i]) {
+            updatedQueue[i] = {
+              ...updatedQueue[i],
+              status: 'completed',
+              bytesTransferred: itemSize,
+              progressPercent: 100,
+            };
+          }
+          return {
+            ...prev,
+            currentCount: i + 1,
+            currentFileBytes: itemSize,
+            currentFilePercent: 100,
+            bytesTransferred: bytesTransferredSoFar,
+            progressPercent: overallDone,
+            queue: updatedQueue,
+          };
+        });
       }
 
-      setTransferState(prev => prev && prev.status !== 'cancelled' ? {
-        ...prev,
-        status: 'completed',
-        progressPercent: 100,
-      } : prev);
+      setTransferState(prev => {
+        if (!prev || prev.status === 'cancelled') return prev;
+        return {
+          ...prev,
+          status: 'completed',
+          progressPercent: 100,
+          currentFilePercent: 100,
+          bytesTransferred: totalBytes,
+          speedBytesPerSec: 0,
+          etaSeconds: 0,
+        };
+      });
 
       const count = effectiveClipboard.files.length;
       if (effectiveClipboard.isCut) {
@@ -1327,12 +1652,13 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
       await loadDirectory(currentPath, true);
       showToast(`Pasted ${count} item${count > 1 ? 's' : ''}`);
       window.dispatchEvent(new CustomEvent('sshdesktop:files-changed'));
-window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
+      window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
     } catch (err: any) {
       setTransferState(prev => prev ? {
         ...prev,
         status: 'error',
         errorMessage: String(err?.message || err),
+        queue: prev.queue?.map(q => q.status === 'transferring' ? { ...q, status: 'error', error: String(err?.message || err) } : q),
       } : null);
     }
   };
@@ -1341,6 +1667,21 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
     if (selectedFiles.size === 0) return;
     const items = Array.from(selectedFiles);
     transferCancelledRef.current = false;
+    const batchStartTime = Date.now();
+    const rollingSpeedRef = { current: 1024 * 1024 * 4 };
+
+    const initialQueue: TransferQueueItem[] = items.map((name, idx) => {
+      const match = files.find(f => f.name === name);
+      return {
+        id: `dup-${name}-${idx}-${Date.now()}`,
+        name,
+        size: match?.size || 0,
+        bytesTransferred: 0,
+        status: idx === 0 ? 'transferring' : 'pending',
+        progressPercent: 0,
+      };
+    });
+    const totalBytes = initialQueue.reduce((acc, q) => acc + parseItemSize(q.size), 0);
 
     setTransferState({
       isOpen: true,
@@ -1348,61 +1689,126 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
       title: `Duplicating ${items.length} item${items.length > 1 ? 's' : ''}`,
       items,
       currentItemName: items[0],
+      currentItemIndex: 0,
+      currentFileBytes: 0,
+      currentFileTotalBytes: parseItemSize(initialQueue[0]?.size),
+      currentFilePercent: 0,
       sourcePath: currentPath,
       destPath: currentPath,
       currentCount: 0,
       totalCount: items.length,
+      bytesTransferred: 0,
+      totalBytes,
       progressPercent: 0,
+      speedBytesPerSec: 0,
+      etaSeconds: undefined,
+      startTime: batchStartTime,
+      queue: initialQueue,
       status: 'running',
     });
+
+    let bytesTransferredSoFar = 0;
 
     try {
       const currentNames = files.map(f => f.name);
       for (let i = 0; i < items.length; i++) {
         if (transferCancelledRef.current) {
-          setTransferState(prev => prev ? { ...prev, status: 'cancelled' } : null);
+          setTransferState(prev => prev ? {
+            ...prev,
+            status: 'cancelled',
+            queue: prev.queue?.map((q, qIdx) => qIdx >= i ? { ...q, status: 'cancelled' } : q),
+          } : null);
           showToast('Duplicate cancelled');
           break;
         }
 
         const name = items[i];
-        setTransferState(prev => prev ? {
-          ...prev,
-          currentItemName: name,
-          currentCount: i,
-          progressPercent: Math.round((i / items.length) * 100),
-        } : null);
+        const itemSize = parseItemSize(initialQueue[i]?.size);
+        const ticker = startTransferItemTicker(
+          i,
+          name,
+          itemSize,
+          items.length,
+          totalBytes,
+          bytesTransferredSoFar,
+          batchStartTime,
+          rollingSpeedRef
+        );
 
         const src = currentPath === '/' ? `/${name}` : `${currentPath}/${name}`;
         const copyName = getNextAvailableCopyName(name, currentNames);
         currentNames.push(copyName);
         const dest = currentPath === '/' ? `/${copyName}` : `${currentPath}/${copyName}`;
         const sq = (s: string) => `'${String(s || '').replace(/'/g, "'\\''")}'`;
-        await sshExec(activeConnId, `cp -r -- ${sq(src)} ${sq(dest)}`);
 
-        setTransferState(prev => prev ? {
-          ...prev,
-          currentCount: i + 1,
-          progressPercent: Math.round(((i + 1) / items.length) * 100),
-        } : null);
+        try {
+          await sshExec(activeConnId, `cp -r -- ${sq(src)} ${sq(dest)}`);
+        } finally {
+          ticker.finishItem();
+        }
+
+        if (transferCancelledRef.current) {
+          setTransferState(prev => prev ? {
+            ...prev,
+            status: 'cancelled',
+            queue: prev.queue?.map((q, qIdx) => qIdx >= i ? { ...q, status: 'cancelled' } : q),
+          } : null);
+          showToast('Duplicate cancelled');
+          break;
+        }
+
+        bytesTransferredSoFar += itemSize;
+        const overallDone = totalBytes > 0
+          ? Math.round((bytesTransferredSoFar / totalBytes) * 100)
+          : Math.round(((i + 1) / items.length) * 100);
+
+        setTransferState(prev => {
+          if (!prev) return null;
+          const updatedQueue = prev.queue ? [...prev.queue] : [];
+          if (updatedQueue[i]) {
+            updatedQueue[i] = {
+              ...updatedQueue[i],
+              status: 'completed',
+              bytesTransferred: itemSize,
+              progressPercent: 100,
+            };
+          }
+          return {
+            ...prev,
+            currentCount: i + 1,
+            currentFileBytes: itemSize,
+            currentFilePercent: 100,
+            bytesTransferred: bytesTransferredSoFar,
+            progressPercent: overallDone,
+            queue: updatedQueue,
+          };
+        });
       }
 
-      setTransferState(prev => prev && prev.status !== 'cancelled' ? {
-        ...prev,
-        status: 'completed',
-        progressPercent: 100,
-      } : prev);
+      setTransferState(prev => {
+        if (!prev || prev.status === 'cancelled') return prev;
+        return {
+          ...prev,
+          status: 'completed',
+          progressPercent: 100,
+          currentFilePercent: 100,
+          bytesTransferred: totalBytes,
+          speedBytesPerSec: 0,
+          etaSeconds: 0,
+        };
+      });
 
       dirCache.current.delete(currentPath);
       await loadDirectory(currentPath, true);
       showToast(`Duplicated ${items.length} item${items.length > 1 ? 's' : ''}`);
       window.dispatchEvent(new CustomEvent('sshdesktop:files-changed'));
-window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
+      window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
     } catch (err: any) {
       setTransferState(prev => prev ? {
         ...prev,
         status: 'error',
         errorMessage: String(err?.message || err),
+        queue: prev.queue?.map(q => q.status === 'transferring' ? { ...q, status: 'error', error: String(err?.message || err) } : q),
       } : null);
     }
   };
@@ -1430,13 +1836,29 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
     if (itemsToUpload.length === 0) return;
     const totalBytes = itemsToUpload.reduce((acc, it) => acc + it.file.size, 0);
 
+    const initialQueue: TransferQueueItem[] = itemsToUpload.map((it, idx) => ({
+      id: `upload-${it.targetName}-${idx}-${Date.now()}`,
+      name: it.targetName,
+      size: it.file.size,
+      bytesTransferred: 0,
+      status: idx === 0 ? 'transferring' : 'pending',
+      progressPercent: 0,
+    }));
+
     transferCancelledRef.current = false;
+    const batchStartTime = Date.now();
+    const rollingSpeedRef = { current: 1024 * 1024 * 2 };
+
     setTransferState({
       isOpen: true,
       type: 'upload',
       title: `Uploading ${itemsToUpload.length} file${itemsToUpload.length > 1 ? 's' : ''}`,
       items: itemsToUpload.map(it => it.targetName),
       currentItemName: itemsToUpload[0].targetName,
+      currentItemIndex: 0,
+      currentFileBytes: 0,
+      currentFileTotalBytes: itemsToUpload[0].file.size,
+      currentFilePercent: 0,
       sourcePath: 'My Computer',
       destPath: currentPath,
       currentCount: 0,
@@ -1444,46 +1866,98 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
       bytesTransferred: 0,
       totalBytes,
       progressPercent: 0,
+      speedBytesPerSec: 0,
+      etaSeconds: undefined,
+      startTime: batchStartTime,
+      queue: initialQueue,
       status: 'running',
     });
 
-    let uploadedBytes = 0;
+    let uploadedBytesSoFar = 0;
 
     try {
       for (let i = 0; i < itemsToUpload.length; i++) {
         if (transferCancelledRef.current) {
-          setTransferState(prev => prev ? { ...prev, status: 'cancelled' } : null);
+          setTransferState(prev => prev ? {
+            ...prev,
+            status: 'cancelled',
+            queue: prev.queue?.map((q, qIdx) => qIdx >= i ? { ...q, status: 'cancelled' } : q),
+          } : null);
           showToast('Upload cancelled');
           break;
         }
 
         const item = itemsToUpload[i];
-        setTransferState(prev => prev ? {
-          ...prev,
-          currentItemName: item.targetName,
-          currentCount: i,
-          progressPercent: totalBytes > 0 ? Math.round((uploadedBytes / totalBytes) * 100) : Math.round((i / itemsToUpload.length) * 100),
-        } : null);
+        const itemSize = item.file.size;
+        const ticker = startTransferItemTicker(
+          i,
+          item.targetName,
+          itemSize,
+          itemsToUpload.length,
+          totalBytes,
+          uploadedBytesSoFar,
+          batchStartTime,
+          rollingSpeedRef
+        );
 
-        const dest = currentPath === '/' ? `/${item.targetName}` : `${currentPath}/${item.targetName}`;
-        const buf = await item.file.arrayBuffer();
-        await sftpWriteFile(activeConnId, dest, Array.from(new Uint8Array(buf)));
-        uploadedBytes += item.file.size;
+        try {
+          const dest = currentPath === '/' ? `/${item.targetName}` : `${currentPath}/${item.targetName}`;
+          const buf = await item.file.arrayBuffer();
+          await sftpWriteFile(activeConnId, dest, Array.from(new Uint8Array(buf)));
+        } finally {
+          ticker.finishItem();
+        }
 
-        setTransferState(prev => prev ? {
-          ...prev,
-          currentCount: i + 1,
-          bytesTransferred: uploadedBytes,
-          progressPercent: totalBytes > 0 ? Math.round((uploadedBytes / totalBytes) * 100) : Math.round(((i + 1) / itemsToUpload.length) * 100),
-        } : null);
+        if (transferCancelledRef.current) {
+          setTransferState(prev => prev ? {
+            ...prev,
+            status: 'cancelled',
+            queue: prev.queue?.map((q, qIdx) => qIdx >= i ? { ...q, status: 'cancelled' } : q),
+          } : null);
+          showToast('Upload cancelled');
+          break;
+        }
+
+        uploadedBytesSoFar += itemSize;
+        const overallDone = totalBytes > 0
+          ? Math.round((uploadedBytesSoFar / totalBytes) * 100)
+          : Math.round(((i + 1) / itemsToUpload.length) * 100);
+
+        setTransferState(prev => {
+          if (!prev) return null;
+          const updatedQueue = prev.queue ? [...prev.queue] : [];
+          if (updatedQueue[i]) {
+            updatedQueue[i] = {
+              ...updatedQueue[i],
+              status: 'completed',
+              bytesTransferred: itemSize,
+              progressPercent: 100,
+            };
+          }
+          return {
+            ...prev,
+            currentCount: i + 1,
+            currentFileBytes: itemSize,
+            currentFilePercent: 100,
+            bytesTransferred: uploadedBytesSoFar,
+            progressPercent: overallDone,
+            queue: updatedQueue,
+          };
+        });
       }
 
-      setTransferState(prev => prev && prev.status !== 'cancelled' ? {
-        ...prev,
-        status: 'completed',
-        progressPercent: 100,
-        bytesTransferred: totalBytes,
-      } : prev);
+      setTransferState(prev => {
+        if (!prev || prev.status === 'cancelled') return prev;
+        return {
+          ...prev,
+          status: 'completed',
+          progressPercent: 100,
+          currentFilePercent: 100,
+          bytesTransferred: totalBytes,
+          speedBytesPerSec: 0,
+          etaSeconds: 0,
+        };
+      });
 
       showToast(`Uploaded ${itemsToUpload.length} file(s) to ${currentPath}`);
       notifySuccess(`Uploaded ${itemsToUpload.length} file(s) to ${currentPath}`, 'Upload Complete', 'Files');
@@ -1496,6 +1970,7 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
         ...prev,
         status: 'error',
         errorMessage: String(err?.message || err),
+        queue: prev.queue?.map(q => q.status === 'transferring' ? { ...q, status: 'error', error: String(err?.message || err) } : q),
       } : null);
       notifyError(`Upload failed: ${err?.message || err}`, 'Transfer Failed', 'Files');
     } finally {
@@ -1586,51 +2061,127 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
     }
 
     transferCancelledRef.current = false;
+    const batchStartTime = Date.now();
+    const rollingSpeedRef = { current: 1024 * 1024 * 3 };
+
+    const initialQueue: TransferQueueItem[] = itemsToDownload.map((f, idx) => ({
+      id: `dl-${f.name}-${idx}-${Date.now()}`,
+      name: f.name,
+      size: f.size || 0,
+      bytesTransferred: 0,
+      status: idx === 0 ? 'transferring' : 'pending',
+      progressPercent: 0,
+    }));
+    const totalBytes = initialQueue.reduce((acc, q) => acc + parseItemSize(q.size), 0);
+
     setTransferState({
       isOpen: true,
       type: 'download',
       title: `Downloading ${itemsToDownload.length} item${itemsToDownload.length > 1 ? 's' : ''}`,
       items: itemsToDownload.map(f => f.name),
       currentItemName: itemsToDownload[0].name,
+      currentItemIndex: 0,
+      currentFileBytes: 0,
+      currentFileTotalBytes: parseItemSize(initialQueue[0]?.size),
+      currentFilePercent: 0,
       sourcePath: currentPath,
       destPath: 'Downloads Folder',
       currentCount: 0,
       totalCount: itemsToDownload.length,
+      bytesTransferred: 0,
+      totalBytes,
       progressPercent: 0,
+      speedBytesPerSec: 0,
+      etaSeconds: undefined,
+      startTime: batchStartTime,
+      queue: initialQueue,
       status: 'running',
     });
+
+    let bytesTransferredSoFar = 0;
 
     try {
       for (let i = 0; i < itemsToDownload.length; i++) {
         if (transferCancelledRef.current) {
-          setTransferState(prev => prev ? { ...prev, status: 'cancelled' } : null);
+          setTransferState(prev => prev ? {
+            ...prev,
+            status: 'cancelled',
+            queue: prev.queue?.map((q, qIdx) => qIdx >= i ? { ...q, status: 'cancelled' } : q),
+          } : null);
           showToast('Download cancelled');
           break;
         }
 
         const file = itemsToDownload[i];
-        setTransferState(prev => prev ? {
-          ...prev,
-          currentItemName: file.name,
-          currentCount: i,
-          progressPercent: Math.round((i / itemsToDownload.length) * 100),
-        } : null);
+        const itemSize = parseItemSize(initialQueue[i]?.size);
+        const ticker = startTransferItemTicker(
+          i,
+          file.name,
+          itemSize,
+          itemsToDownload.length,
+          totalBytes,
+          bytesTransferredSoFar,
+          batchStartTime,
+          rollingSpeedRef
+        );
 
         const filePath = file.fullPath || (currentPath === '/' ? `/${file.name}` : `${currentPath}/${file.name}`);
-        await sftpDownloadFile(activeConnId, filePath);
+        try {
+          await sftpDownloadFile(activeConnId, filePath);
+        } finally {
+          ticker.finishItem();
+        }
 
-        setTransferState(prev => prev ? {
-          ...prev,
-          currentCount: i + 1,
-          progressPercent: Math.round(((i + 1) / itemsToDownload.length) * 100),
-        } : null);
+        if (transferCancelledRef.current) {
+          setTransferState(prev => prev ? {
+            ...prev,
+            status: 'cancelled',
+            queue: prev.queue?.map((q, qIdx) => qIdx >= i ? { ...q, status: 'cancelled' } : q),
+          } : null);
+          showToast('Download cancelled');
+          break;
+        }
+
+        bytesTransferredSoFar += itemSize;
+        const overallDone = totalBytes > 0
+          ? Math.round((bytesTransferredSoFar / totalBytes) * 100)
+          : Math.round(((i + 1) / itemsToDownload.length) * 100);
+
+        setTransferState(prev => {
+          if (!prev) return null;
+          const updatedQueue = prev.queue ? [...prev.queue] : [];
+          if (updatedQueue[i]) {
+            updatedQueue[i] = {
+              ...updatedQueue[i],
+              status: 'completed',
+              bytesTransferred: itemSize,
+              progressPercent: 100,
+            };
+          }
+          return {
+            ...prev,
+            currentCount: i + 1,
+            currentFileBytes: itemSize,
+            currentFilePercent: 100,
+            bytesTransferred: bytesTransferredSoFar,
+            progressPercent: overallDone,
+            queue: updatedQueue,
+          };
+        });
       }
 
-      setTransferState(prev => prev && prev.status !== 'cancelled' ? {
-        ...prev,
-        status: 'completed',
-        progressPercent: 100,
-      } : prev);
+      setTransferState(prev => {
+        if (!prev || prev.status === 'cancelled') return prev;
+        return {
+          ...prev,
+          status: 'completed',
+          progressPercent: 100,
+          currentFilePercent: 100,
+          bytesTransferred: totalBytes,
+          speedBytesPerSec: 0,
+          etaSeconds: 0,
+        };
+      });
 
       showToast(`Downloaded ${itemsToDownload.length} item(s) to Downloads`);
       notifySuccess(`Downloaded ${itemsToDownload.length} item(s) to Downloads folder`, 'Download Complete', 'Files');
@@ -1639,6 +2190,7 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
         ...prev,
         status: 'error',
         errorMessage: String(err?.message || err),
+        queue: prev.queue?.map(q => q.status === 'transferring' ? { ...q, status: 'error', error: String(err?.message || err) } : q),
       } : null);
       notifyError(`Download failed: ${err?.message || err}`, 'Transfer Failed', 'Files');
     }
