@@ -6143,8 +6143,29 @@ fi
 
     case 'sftp_delete': {
       if (!entry) return;
-      const target = String(args?.path || '').trim();
-      if (!target || target === '/') throw new Error('Refusing unsafe delete target');
+      const rawTarget = String(args?.path || '').trim();
+      const target = rawTarget.length > 1 ? rawTarget.replace(/\/+$/, '') : rawTarget;
+      if (!target) throw new Error('Refusing unsafe delete target: path is empty');
+
+      const protectedRoots = [
+        '/', '/bin', '/sbin', '/usr', '/usr/bin', '/usr/sbin', '/usr/lib', '/usr/lib64',
+        '/lib', '/lib64', '/boot', '/dev', '/proc', '/sys', '/run', '/etc', '/home',
+        '/root', '/var', '/opt', '/srv', '/tmp', '/mnt', '/media'
+      ];
+      if (protectedRoots.includes(target)) {
+        throw new Error(`System protection active: Refusing to delete protected system root '${target}'`);
+      }
+      const protectedSubpaths = ['/boot/', '/dev/', '/proc/', '/sys/'];
+      if (protectedSubpaths.some(p => target.startsWith(p))) {
+        throw new Error(`System protection active: Refusing to delete protected system path '${target}'`);
+      }
+      const protectedFiles = [
+        '/etc/passwd', '/etc/shadow', '/etc/sudoers', '/etc/fstab', '/etc/group', '/etc/gshadow'
+      ];
+      if (protectedFiles.includes(target)) {
+        throw new Error(`System protection active: Refusing to delete critical system file '${target}'`);
+      }
+
       const qPath = shellQuote(target);
       const res = await runRemoteExec(entry.client, `rm -rf -- ${qPath} 2>&1`);
       if (res.exit_code !== 0) {

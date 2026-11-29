@@ -1814,6 +1814,7 @@ export default function CodeEditor() {
       setSelectedTreePath('');
       setShowDeleteModal(null);
       await refreshProjectTree();
+      showEditorToast(`Deleted ${showDeleteModal.items.length === 1 ? 'item' : `${showDeleteModal.items.length} items`} successfully`);
     } catch (err: any) {
       setDeleteModalError(parsePermissionError(err));
     } finally {

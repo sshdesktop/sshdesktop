@@ -819,20 +819,68 @@ pub async fn sftp_delete(
     }
     let canonical = canonical.trim();
     let canonical = if canonical.len() > 1 { canonical.trim_end_matches('/') } else { canonical };
-    let protected = ["/", "/home", "/root", "/etc", "/usr", "/boot", "/sys", "/proc", "/dev", "/bin", "/sbin", "/lib", "/lib64", "/var", "/run"];
-    let is_protected = protected.iter().any(|root| {
-        canonical == *root || (*root != "/" && canonical.starts_with(&format!("{}/", root)))
-    });
-    if is_protected {
+    // 1. Root and top-level system mount/base directories must NEVER be deleted themselves
+    let protected_roots = [
+        "/",
+        "/bin",
+        "/sbin",
+        "/usr",
+        "/usr/bin",
+        "/usr/sbin",
+        "/usr/lib",
+        "/usr/lib64",
+        "/lib",
+        "/lib64",
+        "/boot",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/run",
+        "/etc",
+        "/home",
+        "/root",
+        "/var",
+        "/opt",
+        "/srv",
+        "/tmp",
+        "/mnt",
+        "/media",
+    ];
+    if protected_roots.iter().any(|&r| canonical == r) {
+        return Err(format!("System protection active: Refusing to delete protected system root '{}'", canonical));
+    }
+
+    // 2. Kernel/virtual filesystems and device nodes whose children must never be deleted
+    let protected_subpaths = [
+        "/boot/",
+        "/dev/",
+        "/proc/",
+        "/sys/",
+    ];
+    if protected_subpaths.iter().any(|&p| canonical.starts_with(p)) {
         return Err(format!("System protection active: Refusing to delete protected system path '{}'", canonical));
     }
+
+    // 3. Sensitive core OS system identity and security configuration files
+    let protected_files = [
+        "/etc/passwd",
+        "/etc/shadow",
+        "/etc/sudoers",
+        "/etc/fstab",
+        "/etc/group",
+        "/etc/gshadow",
+    ];
+    if protected_files.iter().any(|&f| canonical == f) {
+        return Err(format!("System protection active: Refusing to delete critical system file '{}'", canonical));
+    }
+
     let escaped = shell_escape(canonical);
-    let (stdout, code) = run_cmd(&state, &conn_id, &format!("rm -rf '{}' 2>&1", escaped)).await;
+    let (stdout, code) = run_cmd(&state, &conn_id, &format!("rm -rf -- '{}' 2>&1", escaped)).await;
     if code == 0 {
         return Ok(());
     }
     // Fallback to elevated execution if permission denied
-    let (s_out, s_code) = crate::ssh::exec::run_cmd_priv(&state, &conn_id, &format!("rm -rf '{}' 2>&1", escaped)).await;
+    let (s_out, s_code) = crate::ssh::exec::run_cmd_priv(&state, &conn_id, &format!("rm -rf -- '{}' 2>&1", escaped)).await;
     if s_code == 0 {
         return Ok(());
     }
