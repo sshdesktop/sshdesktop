@@ -24,7 +24,6 @@ interface HomeDashboardViewProps {
   onOpenProfileManager: () => void;
   onOpenAboutModal: () => void;
   onOpenOnboardingTour?: () => void;
-  onSwitchToLockscreen: () => void;
   probeStatuses: Record<string, ProbeStatus>;
   onProbeHost: (conn: SavedConnection) => Promise<void>;
   onProbeAll: () => Promise<void>;
@@ -44,7 +43,6 @@ export default function HomeDashboardView({
   onOpenProfileManager,
   onOpenAboutModal,
   onOpenOnboardingTour,
-  onSwitchToLockscreen,
   probeStatuses,
   onProbeHost,
   onProbeAll,
