@@ -438,20 +438,20 @@ else:
     if (isZip) {
       cmd += `(unzip -o ${escapedArch} ${escapedEntry} '${cleanEntry}/*' './${cleanEntry}' './${cleanEntry}/*' -d ${escapedDest} 2>/dev/null || ${pyExtractScript})`;
     } else {
-      cmd += `(tar -xf ${escapedArch} -C ${escapedDest} ${escapedEntry} './${cleanEntry}' '${cleanEntry}/*' './${cleanEntry}/*' 2>/dev/null || ${pyExtractScript})`;
+      cmd += `(tar --overwrite -xf ${escapedArch} -C ${escapedDest} ${escapedEntry} './${cleanEntry}' '${cleanEntry}/*' './${cleanEntry}/*' 2>/dev/null || tar -xf ${escapedArch} -C ${escapedDest} ${escapedEntry} './${cleanEntry}' '${cleanEntry}/*' './${cleanEntry}/*' 2>/dev/null || ${pyExtractScript})`;
     }
   } else {
     // Extract all
     if (isZip) {
       cmd += `(unzip -o ${escapedArch} -d ${escapedDest} || python3 -m zipfile -e ${escapedArch} ${escapedDest})`;
     } else if (lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) {
-      cmd += `tar -xzvf ${escapedArch} -C ${escapedDest}`;
+      cmd += `(tar --overwrite -xzvf ${escapedArch} -C ${escapedDest} 2>/dev/null || tar -xzvf ${escapedArch} -C ${escapedDest})`;
     } else if (lower.endsWith('.tar.bz2') || lower.endsWith('.tbz2')) {
-      cmd += `tar -xjvf ${escapedArch} -C ${escapedDest}`;
+      cmd += `(tar --overwrite -xjvf ${escapedArch} -C ${escapedDest} 2>/dev/null || tar -xjvf ${escapedArch} -C ${escapedDest})`;
     } else if (lower.endsWith('.tar.xz') || lower.endsWith('.txz')) {
-      cmd += `tar -xJvf ${escapedArch} -C ${escapedDest}`;
+      cmd += `(tar --overwrite -xJvf ${escapedArch} -C ${escapedDest} 2>/dev/null || tar -xJvf ${escapedArch} -C ${escapedDest})`;
     } else {
-      cmd += `tar -xvf ${escapedArch} -C ${escapedDest}`;
+      cmd += `(tar --overwrite -xvf ${escapedArch} -C ${escapedDest} 2>/dev/null || tar -xvf ${escapedArch} -C ${escapedDest})`;
     }
   }
 

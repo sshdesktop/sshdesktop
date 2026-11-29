@@ -61,8 +61,8 @@ async fn run_scp_transfer(
             command.stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
-            let output = tokio::time::timeout(std::time::Duration::from_secs(300), command.output())
-                .await.map_err(|_| "PuTTY file transfer timed out after 300 seconds.".to_string())?
+            let output = tokio::time::timeout(std::time::Duration::from_secs(14400), command.output())
+                .await.map_err(|_| "PuTTY file transfer timed out after 4 hours.".to_string())?
                 .map_err(|e| format!("Failed to start pscp: {}", e))?;
             if output.status.success() { return Ok(()); }
             return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
@@ -94,8 +94,8 @@ async fn run_scp_transfer(
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let output = tokio::time::timeout(std::time::Duration::from_secs(300), cmd.output())
-        .await.map_err(|_| "SCP file transfer timed out after 300 seconds.".to_string())?
+    let output = tokio::time::timeout(std::time::Duration::from_secs(14400), cmd.output())
+        .await.map_err(|_| "SCP file transfer timed out after 4 hours.".to_string())?
         .map_err(|e| format!("Failed to start SCP: {}", e))?;
     if output.status.success() {
         Ok(())
@@ -524,7 +524,7 @@ pub async fn sftp_write_bytes(
             {
                 const SFTP_CHUNK_SIZE: usize = 64 * 1024;
                 let transfer_res = tokio::time::timeout(
-                    std::time::Duration::from_secs(300),
+                    std::time::Duration::from_secs(14400),
                     async {
                         for chunk in bytes.chunks(SFTP_CHUNK_SIZE) {
                             file.write_all(chunk).await?;

@@ -3130,6 +3130,7 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
         currentPath={currentPath}
         items={liveArchiveModal.items}
         targetArchive={liveArchiveModal.targetArchive}
+        existingNames={files.map(f => f.name)}
         onSuccess={async (outputName) => {
           dirCache.current.delete(currentPath);
           await loadDirectory(currentPath, true);

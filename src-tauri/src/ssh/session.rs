@@ -140,7 +140,7 @@ pub async fn run_exec_channel_with_stdin(
     if stdin_data.len() > MAX_STDIN_BYTES {
         return Err("Remote command input exceeded the 64 MiB safety limit.".into());
     }
-    let result = tokio::time::timeout(std::time::Duration::from_secs(300), async {
+    let result = tokio::time::timeout(std::time::Duration::from_secs(14400), async {
         let mut channel = tokio::time::timeout(
             std::time::Duration::from_secs(15),
             handle.channel_open_session()
@@ -197,7 +197,7 @@ pub async fn run_exec_channel_with_stdin(
     match result {
         Ok(inner) => inner,
         Err(_) => {
-            log::warn!("SSH Desktop: run_exec_channel_with_stdin timed out after 300s");
+            log::warn!("SSH Desktop: run_exec_channel_with_stdin timed out after 14400s");
             Err("Command timed out while sending input or waiting for remote completion.".into())
         }
     }
@@ -223,17 +223,17 @@ pub async fn run_stream_channel(
     const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
 
     loop {
-        let msg = match tokio::time::timeout(std::time::Duration::from_secs(300), channel.wait()).await {
+        let msg = match tokio::time::timeout(std::time::Duration::from_secs(14400), channel.wait()).await {
             Ok(msg) => msg,
             Err(_) => {
                 let _ = app.emit("exec-output", crate::ssh::exec::StreamChunk {
                     stream_id: stream_id.to_string(),
-                    data: "\r\n[SSH command stream timed out after 5 minutes without output]\r\n".into(),
+                    data: "\r\n[SSH command stream timed out after 4 hours without output]\r\n".into(),
                     is_stderr: true,
                     is_done: true,
                     exit_code: Some(1),
                 });
-                return Err("SSH command stream was idle for 5 minutes".into());
+                return Err("SSH command stream was idle for 4 hours".into());
             }
         };
         let Some(msg) = msg else { break };
@@ -327,18 +327,18 @@ pub async fn run_log_stream_channel(
     const MAX_LOG_STREAM_BYTES: usize = 64 * 1024 * 1024;
     loop {
         let msg = match tokio::time::timeout(
-            std::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(14400),
             channel.wait()
         ).await {
             Ok(msg) => msg,
             Err(_) => {
                 let _ = app.emit("log-stream-data", serde_json::json!({
                     "stream_id": stream_id,
-                    "data": "\\r\\n[SSH log stream timed out after 5 minutes without output]\\r\\n",
+                    "data": "\r\n[SSH log stream timed out after 4 hours without output]\r\n",
                     "done": true,
                     "exit_code": 1
                 }));
-                return Err("SSH log stream was idle for 5 minutes".into());
+                return Err("SSH log stream was idle for 4 hours".into());
             }
         };
         let Some(msg) = msg else { break };
@@ -477,7 +477,7 @@ pub async fn connect_session_full(
     };
     client_config.keepalive_interval = keepalive;
     client_config.keepalive_max = 3;
-    client_config.inactivity_timeout = Some(std::time::Duration::from_secs(300));
+    client_config.inactivity_timeout = Some(std::time::Duration::from_secs(14400));
     let config = Arc::new(client_config);
 
     let handler = ClientHandler {
