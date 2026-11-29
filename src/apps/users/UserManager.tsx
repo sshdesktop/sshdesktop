@@ -5,8 +5,9 @@ import {
   Terminal, Key, X, Check, Plus, Folder, UserCheck, ShieldAlert, 
   LogOut, Layers, AlertCircle, CheckCircle2, ChevronRight, UserX,
   Settings, ExternalLink, HardDrive, ShieldCheck, Copy, MoreHorizontal,
-  UserMinus, AlertTriangle
+  UserMinus, AlertTriangle, History
 } from 'lucide-react';
+import { UserLogsView } from './components/UserLogsView';
 import { 
   userList, groupList, userAdd, userDelete, userLock, userUnlock, sshExec,
   groupAdd, groupDelete, groupAddUser, groupRemoveUser, whoIsLoggedIn,
@@ -57,7 +58,16 @@ const AVATAR_COLORS = [
 
 export default function UserManager() {
   const containerRef = useRef<HTMLDivElement>(null);
-  const [tab, setTab] = useState<'users' | 'groups' | 'sessions'>('users');
+  const [tab, setTab] = useState<'users' | 'groups' | 'sessions' | 'logs'>('users');
+  const [selectedLogUser, setSelectedLogUser] = useState<string | null>(null);
+
+  const handleViewUserLogs = useCallback((username?: string) => {
+    if (username) {
+      setSelectedLogUser(username);
+    }
+    setTab('logs');
+    setContextMenu(null);
+  }, []);
   const [users, setUsers] = useState<UserEntry[]>([]);
   const [groups, setGroups] = useState<GroupEntry[]>([]);
   const [sessions, setSessions] = useState<ActiveSession[]>([]);
@@ -851,6 +861,7 @@ export default function UserManager() {
             { id: 'users', label: 'Users', count: users.length, icon: Users },
             { id: 'groups', label: 'Groups', count: groups.length, icon: Layers },
             { id: 'sessions', label: 'Active Logins', count: sessions.length, icon: UserCheck },
+            { id: 'logs', label: 'User Logs', count: undefined, icon: History },
           ].map(t => {
             const isActive = tab === t.id;
             const Icon = t.icon;
@@ -864,11 +875,13 @@ export default function UserManager() {
               >
                 <Icon className={`w-3.5 h-3.5 ${isActive ? 'text-blue-400' : 'text-gray-400'}`} />
                 <span>{t.label}</span>
-                <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono transition-colors ${
-                  isActive ? 'bg-blue-500/25 text-blue-300 font-bold' : 'bg-white/5 text-gray-500'
-                }`}>
-                  {t.count}
-                </span>
+                {t.count !== undefined && (
+                  <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono transition-colors ${
+                    isActive ? 'bg-blue-500/25 text-blue-300 font-bold' : 'bg-white/5 text-gray-500'
+                  }`}>
+                    {t.count}
+                  </span>
+                )}
 
                 {/* Animated Straight Line Moving Left Right */}
                 {isActive && (
@@ -917,30 +930,34 @@ export default function UserManager() {
             </button>
           )}
 
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400" />
-            <input
-              type="text"
-              placeholder="Filter..."
-              value={search}
-              onChange={e => setSearch(e.target.value)}
-              className="bg-[#101018] border border-white/10 rounded-xl pl-8 pr-7 py-1 text-xs text-gray-200 focus:outline-none focus:border-blue-500 w-36 focus:w-48 transition-all shadow-inner"
-            />
-            {search && (
-              <button onClick={() => setSearch('')} className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-500 hover:text-white p-0.5 cursor-pointer">
-                <X className="w-3 h-3" />
-              </button>
-            )}
-          </div>
+          {tab !== 'logs' && (
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400" />
+              <input
+                type="text"
+                placeholder="Filter..."
+                value={search}
+                onChange={e => setSearch(e.target.value)}
+                className="bg-[#101018] border border-white/10 rounded-xl pl-8 pr-7 py-1 text-xs text-gray-200 focus:outline-none focus:border-blue-500 w-36 focus:w-48 transition-all shadow-inner"
+              />
+              {search && (
+                <button onClick={() => setSearch('')} className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-500 hover:text-white p-0.5 cursor-pointer">
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+          )}
 
-          <button
-            onClick={loadData}
-            disabled={loading}
-            className="p-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-xl text-gray-300 hover:text-white transition-all active:scale-95 disabled:opacity-50 cursor-pointer"
-            title="Refresh Users & Groups"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-blue-400' : ''}`} />
-          </button>
+          {tab !== 'logs' && (
+            <button
+              onClick={loadData}
+              disabled={loading}
+              className="p-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-xl text-gray-300 hover:text-white transition-all active:scale-95 disabled:opacity-50 cursor-pointer"
+              title="Refresh Users & Groups"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-blue-400' : ''}`} />
+            </button>
+          )}
         </div>
       </div>
 
@@ -1053,12 +1070,20 @@ export default function UserManager() {
 
                     <div className="flex items-center space-x-2">
                       <button
+                        onClick={() => handleViewUserLogs(selectedUserObj.username)}
+                        className="px-3 py-1.5 bg-purple-500/15 hover:bg-purple-500/25 border border-purple-500/30 text-purple-200 rounded-xl text-xs font-semibold shadow-sm transition-all active:scale-95 flex items-center space-x-1.5 cursor-pointer"
+                        title="View authentication and activity audit logs for this user"
+                      >
+                        <History className="w-3.5 h-3.5 text-purple-300" />
+                        <span>View Logs</span>
+                      </button>
+                      <button
                         onClick={() => {
                           setPasswordModalUser(selectedUserObj.username);
                           setNewPassword('');
                           setPasswordStatus(null);
                         }}
-                        className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-semibold shadow-md transition-all active:scale-95 flex items-center space-x-1.5"
+                        className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-semibold shadow-md transition-all active:scale-95 flex items-center space-x-1.5 cursor-pointer"
                       >
                         <Key className="w-3.5 h-3.5" />
                         <span>Change Password</span>
@@ -1376,6 +1401,16 @@ export default function UserManager() {
               </tbody>
             </table>
           </div>
+        )}
+
+        {/* 4. USER LOGS & AUDIT TRAIL TAB */}
+        {tab === 'logs' && (
+          <UserLogsView
+            connId={activeConnId}
+            initialSelectedUser={selectedLogUser}
+            onClearInitialUser={() => setSelectedLogUser(null)}
+            availableUsers={users.map(u => u.username)}
+          />
         )}
       </div>
 
@@ -1875,6 +1910,13 @@ export default function UserManager() {
                 >
                   {contextMenu.data.isLocked ? <Unlock className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
                   <span>{contextMenu.data.isLocked ? 'Unlock Account' : 'Lock Account'}</span>
+                </button>
+                <button
+                  onClick={() => handleViewUserLogs(contextMenu.data.username)}
+                  className="w-full flex items-center space-x-2 px-2.5 py-1.5 hover:bg-purple-600 hover:text-white rounded-xl transition-colors text-left"
+                >
+                  <History className="w-3.5 h-3.5 text-purple-300" />
+                  <span>View Activity Logs</span>
                 </button>
               </div>
               <div className="py-1">

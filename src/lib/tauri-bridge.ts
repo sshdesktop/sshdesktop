@@ -960,6 +960,28 @@ export async function whoIsLoggedIn(connId: string): Promise<string> {
   return safeInvoke<string>('who_is_logged_in', { connId }, '');
 }
 
+export async function lastLogins(connId: string): Promise<string> {
+  return safeInvoke<string>('last_logins', { connId }, '');
+}
+
+export async function fetchUserLogsRaw(connId: string): Promise<string> {
+  const script = [
+    'echo "===LAST==="; last -n 80 2>/dev/null || true;',
+    'echo "===LASTB==="; (lastb -n 50 2>/dev/null || sudo -n lastb -n 50 2>/dev/null || true);',
+    'echo "===SUDO==="; (journalctl _COMM=sudo -n 60 --no-pager 2>/dev/null || grep -E "sudo:.*COMMAND=" /var/log/auth.log 2>/dev/null | tail -n 60 || grep -E "sudo:.*COMMAND=" /var/log/secure 2>/dev/null | tail -n 60 || true);',
+    'echo "===SSHD==="; (journalctl _COMM=sshd -n 60 --no-pager 2>/dev/null || grep -E "sshd\\[.*\\]: (Accepted|Failed|Invalid)" /var/log/auth.log 2>/dev/null | tail -n 60 || grep -E "sshd\\[.*\\]: (Accepted|Failed|Invalid)" /var/log/secure 2>/dev/null | tail -n 60 || true);',
+    'echo "===LASTLOG==="; (lastlog 2>/dev/null | head -n 120 || true);'
+  ].join(' ');
+
+  try {
+    const res = await sshExec(connId, script);
+    return res.stdout || '';
+  } catch (err) {
+    console.warn('fetchUserLogsRaw fallback error:', err);
+    return '';
+  }
+}
+
 export async function cronList(connId: string): Promise<any[]> {
   try {
     return await safeInvoke<any[]>('cron_list', { connId }, []);
