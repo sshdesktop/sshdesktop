@@ -20,6 +20,8 @@ import {
 import { WALLPAPERS } from '../shell/Desktop';
 import { SshDesktopLogo } from '../components/SshDesktopLogo';
 import { MainWindowControls } from '../components/MainWindowControls';
+import HomeDashboardView, { type ProbeStatus } from './components/HomeDashboardView';
+import type { SavedConnection } from '../lib/types';
 
 interface UploadedKeyInfo {
   name: string;
@@ -93,6 +95,55 @@ export default function ConnectionScreen() {
   // Pre-flight connection probe state
   const [isTestingProbe, setIsTestingProbe] = useState(false);
   const [probeResult, setProbeResult] = useState<{ status: 'idle' | 'success' | 'failed'; latency?: number; message?: string }>({ status: 'idle' });
+
+  // Home View Mode: 'dashboard' (Enterprise Infrastructure Hub) vs 'lockscreen' (macOS Lock Screen)
+  const [homeViewMode, setHomeViewMode] = useState<'dashboard' | 'lockscreen'>(() => {
+    return (localStorage.getItem('sshdesktop_home_view_mode') as 'dashboard' | 'lockscreen') || 'dashboard';
+  });
+  const [probeStatuses, setProbeStatuses] = useState<Record<string, ProbeStatus>>({});
+  const [isProbingAll, setIsProbingAll] = useState(false);
+
+  // Probe single host for dashboard
+  const handleProbeSingleHost = async (conn: SavedConnection) => {
+    setProbeStatuses(prev => ({
+      ...prev,
+      [conn.id]: { status: 'testing' }
+    }));
+    const startTime = performance.now();
+    try {
+      const ok = await sshTestConnection({
+        host: conn.host,
+        port: Number(conn.port) || 22,
+        username: conn.username || 'root'
+      });
+      const latency = Math.round(performance.now() - startTime);
+      setProbeStatuses(prev => ({
+        ...prev,
+        [conn.id]: {
+          status: ok ? 'online' : 'offline',
+          latency,
+          message: ok ? `Port ${conn.port || 22} reachable (${latency}ms)` : `Port ${conn.port || 22} unreachable`
+        }
+      }));
+    } catch (err: any) {
+      const latency = Math.round(performance.now() - startTime);
+      setProbeStatuses(prev => ({
+        ...prev,
+        [conn.id]: { status: 'offline', latency, message: err?.message || 'Connection timed out' }
+      }));
+    }
+  };
+
+  // Probe all hosts in small concurrent batches
+  const handleProbeAllHosts = async () => {
+    if (isProbingAll || connections.length === 0) return;
+    setIsProbingAll(true);
+    for (let i = 0; i < connections.length; i += 3) {
+      const batch = connections.slice(i, i + 3);
+      await Promise.allSettled(batch.map(c => handleProbeSingleHost(c)));
+    }
+    setIsProbingAll(false);
+  };
 
   // Live Apple Clock & Date
   const [liveTime, setLiveTime] = useState('');
@@ -550,11 +601,12 @@ export default function ConnectionScreen() {
 
     try {
       const conn = overrideConn || (connId ? connections.find(c => c.id === connId) : null);
-      const targetHost = (host.trim() || conn?.host || '').trim();
-      const targetPort = Number(port) || conn?.port || 22;
-      const targetUsername = (username.trim() || conn?.username || 'root').trim();
-      const effectivePassword = password || (conn as any)?.password;
-      const effectiveKey = privateKeyPath || (conn as any)?.privateKeyPath || (conn as any)?.private_key_path || uploadedKey?.content;
+      const targetHost = (overrideConn?.host || conn?.host || host.trim() || '').trim();
+      const targetPort = Number(overrideConn?.port || conn?.port || port) || 22;
+      const targetUsername = (overrideConn?.username || conn?.username || username.trim() || 'root').trim();
+      const effectiveAuthMethod = overrideConn?.authMethod || (overrideConn as any)?.auth_method || conn?.authMethod || (conn as any)?.auth_method || authMethod;
+      const effectivePassword = overrideConn?.password || conn?.password || password;
+      const effectiveKey = overrideConn?.privateKeyPath || (overrideConn as any)?.private_key_path || conn?.privateKeyPath || (conn as any)?.private_key_path || privateKeyPath || uploadedKey?.content;
 
       if (!targetHost) {
         setErrorMsg('Please provide a remote Linux server host IP or domain.');
@@ -597,7 +649,7 @@ export default function ConnectionScreen() {
         }
       }
 
-      if (authMethod === 'password' && !effectivePassword) {
+      if (effectiveAuthMethod === 'password' && !effectivePassword) {
         setErrorMsg('Please enter your SSH user password.');
         setShake(true);
         setTimeout(() => setShake(false), 500);
@@ -605,7 +657,7 @@ export default function ConnectionScreen() {
         return;
       }
 
-      if (authMethod === 'key' && !effectiveKey) {
+      if (effectiveAuthMethod === 'key' && !effectiveKey) {
         setErrorMsg('Please select or specify your SSH private key file.');
         setShake(true);
         setTimeout(() => setShake(false), 500);
@@ -631,19 +683,19 @@ export default function ConnectionScreen() {
       const targetId = connId || `server-${Date.now()}`;
       const targetConfig: any = {
         id: targetId,
-        name: serverName.trim() || `${targetUsername}@${targetHost}`,
+        name: overrideConn?.name || conn?.name || serverName.trim() || `${targetUsername}@${targetHost}`,
         host: targetHost,
         port: targetPort,
         username: targetUsername,
-        authMethod,
+        authMethod: effectiveAuthMethod,
         password: effectivePassword || undefined,
-        privateKeyPath: authMethod === 'key' ? effectiveKey : undefined,
-        passphrase: authMethod === 'key' ? (keyPassphrase || undefined) : undefined,
-        color: conn?.color || '#89b4fa',
-        group: conn?.group || 'Servers',
-        tags: conn?.tags || ['Linux', 'SSH2 direct'],
-        proxy_jump: conn?.proxy_jump || (conn as any)?.proxyJump,
-        keepalive_interval_sec: conn?.keepalive_interval_sec ?? (conn as any)?.keepaliveIntervalSec,
+        privateKeyPath: effectiveAuthMethod === 'key' ? effectiveKey : undefined,
+        passphrase: effectiveAuthMethod === 'key' ? (overrideConn?.passphrase || conn?.passphrase || keyPassphrase || undefined) : undefined,
+        color: overrideConn?.color || conn?.color || '#89b4fa',
+        group: overrideConn?.group || conn?.group || 'Servers',
+        tags: overrideConn?.tags || conn?.tags || ['Linux', 'SSH2 direct'],
+        proxy_jump: overrideConn?.proxy_jump || (overrideConn as any)?.proxyJump || conn?.proxy_jump || (conn as any)?.proxyJump,
+        keepalive_interval_sec: overrideConn?.keepalive_interval_sec ?? (overrideConn as any)?.keepaliveIntervalSec ?? conn?.keepalive_interval_sec ?? (conn as any)?.keepaliveIntervalSec,
         created_at: conn?.created_at || Date.now()
       };
 
@@ -661,17 +713,17 @@ export default function ConnectionScreen() {
         } else if (conn) {
           const updatedProfile = {
             ...conn,
-            name: serverName.trim() || conn.name,
+            name: overrideConn?.name || serverName.trim() || conn.name,
             host: targetHost,
             port: targetPort,
             username: targetUsername,
-            authMethod,
-            auth_method: authMethod,
+            authMethod: effectiveAuthMethod,
+            auth_method: effectiveAuthMethod,
             password: effectivePassword || undefined,
-            privateKeyPath: authMethod === 'key' ? sanitizeKeyPath(effectiveKey) : undefined,
-            private_key_path: authMethod === 'key' ? sanitizeKeyPath(effectiveKey) : undefined,
-            proxy_jump: conn?.proxy_jump || (conn as any)?.proxyJump,
-            keepalive_interval_sec: conn?.keepalive_interval_sec ?? (conn as any)?.keepaliveIntervalSec,
+            privateKeyPath: effectiveAuthMethod === 'key' ? sanitizeKeyPath(effectiveKey) : undefined,
+            private_key_path: effectiveAuthMethod === 'key' ? sanitizeKeyPath(effectiveKey) : undefined,
+            proxy_jump: overrideConn?.proxy_jump || (overrideConn as any)?.proxyJump || conn?.proxy_jump || (conn as any)?.proxyJump,
+            keepalive_interval_sec: overrideConn?.keepalive_interval_sec ?? (overrideConn as any)?.keepaliveIntervalSec ?? conn?.keepalive_interval_sec ?? (conn as any)?.keepaliveIntervalSec,
           };
           updateConnection(connId, updatedProfile);
         }
@@ -1157,6 +1209,42 @@ export default function ConnectionScreen() {
           <span className="text-white/70 text-[11px] hidden sm:inline">Linux Remote Desktop</span>
         </div>
 
+        {/* View Mode Switcher: Hub vs Lockscreen */}
+        <div className="flex items-center bg-black/40 border border-white/10 rounded-xl p-0.5 space-x-0.5">
+          <button
+            type="button"
+            onClick={() => {
+              setHomeViewMode('dashboard');
+              localStorage.setItem('sshdesktop_home_view_mode', 'dashboard');
+            }}
+            className={`flex items-center space-x-1.5 px-3 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+              homeViewMode === 'dashboard'
+                ? 'bg-blue-600 text-white shadow-sm'
+                : 'text-white/60 hover:text-white hover:bg-white/5'
+            }`}
+            title="Enterprise Infrastructure Operations Hub"
+          >
+            <LayoutGrid className="w-3.5 h-3.5" />
+            <span>Infrastructure Hub</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setHomeViewMode('lockscreen');
+              localStorage.setItem('sshdesktop_home_view_mode', 'lockscreen');
+            }}
+            className={`flex items-center space-x-1.5 px-3 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+              homeViewMode === 'lockscreen'
+                ? 'bg-blue-600 text-white shadow-sm'
+                : 'text-white/60 hover:text-white hover:bg-white/5'
+            }`}
+            title="macOS Minimalist Lock Screen"
+          >
+            <Lock className="w-3.5 h-3.5" />
+            <span>Lock Screen</span>
+          </button>
+        </div>
+
         {/* Right Status Controls */}
         <div className="flex items-center space-x-3.5 text-[11px] font-medium">
           {/* Probe Latency Badge */}
@@ -1226,8 +1314,38 @@ export default function ConnectionScreen() {
         </div>
       </div>
 
-      {/* Main Center Canvas - Full Scrollable Viewport without clipping */}
-      <div className="relative z-10 flex-1 overflow-y-auto overflow-x-hidden flex flex-col items-center justify-center p-3 sm:p-5 w-full">
+      {/* Main Center Canvas: Enterprise Infrastructure Hub OR Classic macOS Lock Screen */}
+      {homeViewMode === 'dashboard' ? (
+        <HomeDashboardView
+          connections={connections}
+          onConnect={async (conn, pwdOverride) => {
+            setSelectedId(conn.id);
+            if (pwdOverride) {
+              await handleLaunch(conn.id, { ...conn, password: pwdOverride });
+            } else {
+              await handleLaunch(conn.id, conn);
+            }
+          }}
+          onOpenAddModal={handleOpenAddModal}
+          onOpenEditModal={handleOpenEditModal}
+          onDeleteConnection={removeConnection}
+          onOpenImportModal={() => setShowImportModal(true)}
+          onOpenKeyGenModal={() => setShowKeyGenModal(true)}
+          onOpenProfileManager={() => setShowProfileManagerModal(true)}
+          onOpenAboutModal={() => setShowAboutModal(true)}
+          onSwitchToLockscreen={() => {
+            setHomeViewMode('lockscreen');
+            localStorage.setItem('sshdesktop_home_view_mode', 'lockscreen');
+          }}
+          probeStatuses={probeStatuses}
+          onProbeHost={handleProbeSingleHost}
+          onProbeAll={handleProbeAllHosts}
+          isProbingAll={isProbingAll}
+          agentKeyCount={agentStatus?.keys?.length || 0}
+          localKeyCount={localKeys.length}
+        />
+      ) : (
+        <div className="relative z-10 flex-1 overflow-y-auto overflow-x-hidden flex flex-col items-center justify-center p-3 sm:p-5 w-full">
         <div className="w-full max-w-md my-auto flex flex-col items-center space-y-3.5 sm:space-y-4">
           
           {/* Apple Display Clock Header */}
@@ -2042,6 +2160,7 @@ export default function ConnectionScreen() {
           )}
         </div>
       </div>
+      )}
 
       {/* Bottom Session Controls Bar */}
       <div className="relative z-30 shrink-0 w-full px-6 py-2 bg-black/30 backdrop-blur-xl border-t border-white/10 flex items-center justify-between text-[11px] text-white/70">

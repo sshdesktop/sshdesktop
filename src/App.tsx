@@ -1,6 +1,6 @@
 import React, { useEffect } from 'react';
 import { useConnectionStore, useWindowStore, useSettingsStore, useNotificationStore } from './lib/store';
-import { storeSaveConnection, settingsGet, isConnectionClosed } from './lib/tauri-bridge';
+import { isTauri, storeSaveConnection, settingsGet, isConnectionClosed } from './lib/tauri-bridge';
 import ConnectionScreen from './pages/ConnectionScreen';
 import Desktop from './shell/Desktop';
 import DisconnectAlertModal from './shell/DisconnectAlertModal';
@@ -9,20 +9,29 @@ import NotificationCenterDrawer from './shell/NotificationCenterDrawer';
 import WebAuthGate, { isWebAuthenticated } from './shell/WebAuthGate';
 
 export default function App() {
-  const isTauriNative = typeof window !== 'undefined' && Boolean((window as any).__TAURI_INTERNALS__);
+  const isNative = isTauri();
   const [isAuthenticated, setIsAuthenticated] = React.useState<boolean>(() => {
-    return isTauriNative || isWebAuthenticated();
+    return isNative || isWebAuthenticated();
   });
 
-  // Automatically enforce 1-hour session timeout & session expiration events
+  // Re-verify on mount in case Tauri v2 window bindings settle after first millisecond
+  useEffect(() => {
+    if (!isAuthenticated && isTauri()) {
+      setIsAuthenticated(true);
+    }
+  }, [isAuthenticated]);
+
+  // Automatically enforce session timeout for web mode (native desktop mode does not expire)
   useEffect(() => {
     const handleSessionExpired = () => {
-      setIsAuthenticated(false);
+      if (!isTauri()) {
+        setIsAuthenticated(false);
+      }
     };
     window.addEventListener('sshdesktop-session-expired', handleSessionExpired);
 
     const interval = setInterval(() => {
-      if (!isTauriNative && !isWebAuthenticated()) {
+      if (!isTauri() && !isWebAuthenticated()) {
         setIsAuthenticated(false);
       }
     }, 15000);
@@ -31,7 +40,7 @@ export default function App() {
       window.removeEventListener('sshdesktop-session-expired', handleSessionExpired);
       clearInterval(interval);
     };
-  }, [isTauriNative]);
+  }, []);
   const activeConnectionId = useConnectionStore((state) => state.activeConnectionId);
   const theme = useSettingsStore((state) => state.theme);
   const launchingAppId = useWindowStore((state) => state.launchingAppId);
