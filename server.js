@@ -1075,7 +1075,7 @@ function enforcePolicyPermission(cmd, args, currentSession = null) {
     'disk_create_label', 'disk_create_partition', 'disk_delete_partition', 'disk_resize_partition',
     'disk_set_partition_flag', 'disk_format_filesystem', 'disk_set_label', 'disk_manage_swap', 'disk_manage_tmp',
     'service_action', 'package_install', 'package_remove', 'cron_add', 'cron_delete',
-    'sftp_write_file', 'sftp_write_text_file', 'sftp_delete', 'sftp_rename', 'sftp_chmod', 'sftp_chown',
+    'sftp_write_file', 'sftp_write_text_file', 'sftp_upload_chunk', 'sftp_upload_cancel', 'sftp_delete', 'sftp_rename', 'sftp_chmod', 'sftp_chown',
     'sftp_mkdir', 'sftp_extract_archive_pure', 'backup_import_config',
     'tokens_create', 'tokens_revoke', 'vault_rotate_key', 'policy_set_mode',
     'auth_totp_setup', 'auth_totp_enable', 'auth_totp_disable',
@@ -5982,8 +5982,18 @@ fi
     case 'sftp_write_file': {
       const targetPath = String(args?.path || '').trim();
       if (!targetPath) throw new Error('Missing destination path');
-      const buf = Array.isArray(args?.content) ? Buffer.from(args.content) : Buffer.from(args?.content || '');
-      if (buf.length > 48 * 1024 * 1024) throw new Error('Upload exceeds 48 MiB limit');
+      let buf;
+      if (args?.base64 || args?.encoding === 'base64') {
+        buf = Buffer.from(String(args?.content || ''), 'base64');
+      } else if (Array.isArray(args?.content)) {
+        buf = Buffer.from(args.content);
+      } else if (typeof args?.content === 'string') {
+        const isB64Candidate = args.content.length > 64 && /^[A-Za-z0-9+/=\r\n]+$/.test(args.content.substring(0, 100));
+        buf = isB64Candidate ? Buffer.from(args.content, 'base64') : Buffer.from(args.content, 'utf8');
+      } else {
+        buf = Buffer.from(args?.content || '');
+      }
+      if (buf.length > 256 * 1024 * 1024) throw new Error('Upload exceeds 256 MiB limit');
       if (!entry || !entry.client) {
         if (process.env.SSHDESKTOP_ENABLE_LOCAL_FS !== 'true') {
           throw new Error('No active SSH connection. Local host filesystem access is disabled by policy.');
@@ -6027,6 +6037,98 @@ fi
         }
         throw err;
       }
+    }
+
+    case 'sftp_upload_chunk': {
+      const targetPath = String(args?.path || '').trim();
+      if (!targetPath) throw new Error('Missing destination path');
+      const uploadId = String(args?.uploadId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+      if (!uploadId) throw new Error('Missing uploadId');
+      const chunkIndex = Number(args?.chunkIndex) || 0;
+      const totalChunks = Number(args?.totalChunks) || 1;
+      const totalSize = Number(args?.totalSize) || 0;
+
+      let chunkB64 = '';
+      let chunkByteLen = 0;
+      if (typeof args?.data === 'string') {
+        chunkB64 = args.data;
+        chunkByteLen = Math.floor((args.data.length * 3) / 4);
+      } else if (Array.isArray(args?.data)) {
+        const b = Buffer.from(args.data);
+        chunkB64 = b.toString('base64');
+        chunkByteLen = b.length;
+      } else {
+        throw new Error('Missing or invalid chunk data');
+      }
+
+      if (!entry || !entry.client) {
+        throw new Error('No active SSH connection.');
+      }
+
+      const parent = targetPath.substring(0, targetPath.lastIndexOf('/')) || '/';
+      const tmpFile = `${parent === '/' ? '' : parent}/.sshdesktop_chunk_${uploadId}.tmp`;
+      const qTmp = shellQuote(tmpFile);
+      const qDst = shellQuote(targetPath);
+
+      const appendCmd = chunkIndex === 0
+        ? `umask 077 && (base64 -d || base64 -D) > ${qTmp}`
+        : `(base64 -d || base64 -D) >> ${qTmp}`;
+
+      let appendRes = await runRemoteExecWithStdin(entry.client, appendCmd, chunkB64, 60000);
+      let activeTmp = tmpFile;
+
+      if (appendRes.exit_code !== 0) {
+        // Fall back to staging in /tmp if parent folder is not writable
+        const altTmp = `/tmp/.sshdesktop_chunk_${uploadId}.tmp`;
+        const qAlt = shellQuote(altTmp);
+        const altCmd = chunkIndex === 0
+          ? `umask 077 && (base64 -d || base64 -D) > ${qAlt}`
+          : `(base64 -d || base64 -D) >> ${qAlt}`;
+        appendRes = await runRemoteExecWithStdin(entry.client, altCmd, chunkB64, 60000);
+        activeTmp = altTmp;
+        if (appendRes.exit_code !== 0) {
+          throw new Error(`Failed writing upload chunk ${chunkIndex + 1}/${totalChunks}: ${appendRes.stderr || 'Permission denied'}`);
+        }
+      }
+
+      if (chunkIndex === totalChunks - 1) {
+        const qActiveTmp = shellQuote(activeTmp);
+
+        // Verify size if expected totalSize provided
+        if (totalSize > 0) {
+          const sizeRes = await runRemoteExec(entry.client, `wc -c < ${qActiveTmp} 2>/dev/null || stat -c '%s' ${qActiveTmp} 2>/dev/null || echo 0`);
+          const actualRemoteSize = parseInt((sizeRes?.stdout || '').trim(), 10);
+          if (actualRemoteSize > 0 && actualRemoteSize !== totalSize) {
+            await runRemoteExec(entry.client, `rm -f -- ${qActiveTmp}`).catch(() => {});
+            throw new Error(`Upload size verification mismatch: expected ${totalSize} bytes, got ${actualRemoteSize} bytes on remote server.`);
+          }
+        }
+
+        const mvCmd = `if [ -f ${qDst} ] && [ ! -L ${qDst} ]; then chmod $(stat -c '%a' ${qDst} 2>/dev/null || echo 644) ${qActiveTmp} 2>/dev/null || chmod 644 ${qActiveTmp}; else chmod 644 ${qActiveTmp}; fi && mv -f -- ${qActiveTmp} ${qDst}`;
+        const mvRes = await runRemoteExec(entry.client, mvCmd);
+        if (mvRes.exit_code !== 0) {
+          const privRes = await runRemotePrivExec(entry, mvCmd);
+          if (privRes.exit_code !== 0) {
+            await runRemoteExec(entry.client, `rm -f -- ${qActiveTmp}`).catch(() => {});
+            throw new Error(`Failed to place uploaded file '${targetPath}': ${privRes.stderr || mvRes.stderr || 'Permission denied'}`);
+          }
+        }
+        appendAuditEvent({ event: 'sftp_upload_chunk_complete', target: targetPath, bytes: totalSize || chunkByteLen, status: 'ok' });
+      }
+
+      return { success: true, chunkIndex, totalChunks };
+    }
+
+    case 'sftp_upload_cancel': {
+      const uploadId = String(args?.uploadId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+      const path = String(args?.path || '');
+      if (entry && entry.client && uploadId) {
+        const parent = path.substring(0, path.lastIndexOf('/')) || '/';
+        const tmpFile1 = `${parent === '/' ? '' : parent}/.sshdesktop_chunk_${uploadId}.tmp`;
+        const tmpFile2 = `/tmp/.sshdesktop_chunk_${uploadId}.tmp`;
+        await runRemoteExec(entry.client, `rm -f -- ${shellQuote(tmpFile1)} ${shellQuote(tmpFile2)}`).catch(() => {});
+      }
+      return { cancelled: true };
     }
 
     case 'sftp_mkdir': {
@@ -8355,6 +8457,81 @@ const backendServer = http.createServer({ maxHeaderSize: 16 * 1024 }, async (req
     return;
   }
 
+  // Dedicated Streaming File Upload Endpoint (Raw Binary Stream to SFTP)
+  if (req.url.startsWith('/api/upload') && req.method === 'POST') {
+    if (String(req.headers['x-requested-with'] || '') !== 'SSHDesktop') {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Forbidden: Missing required X-Requested-With header.' }));
+      return;
+    }
+    const token = extractSessionToken(req, {});
+    const session = getSession(token) || resolveApiToken(token);
+    if (!session) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Session expired or unauthorized.', code: 'SESSION_EXPIRED' }));
+      return;
+    }
+
+    const parsedUrl = new URL(req.url, 'http://localhost');
+    const connId = parsedUrl.searchParams.get('connId');
+    const targetPath = parsedUrl.searchParams.get('path');
+    if (!targetPath) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Missing destination path' }));
+      return;
+    }
+
+    const entry = getActiveEntry(connId);
+    if (!entry || !entry.client) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'No active SSH connection' }));
+      return;
+    }
+
+    try {
+      const sftp = entry.sftp || await getSftp(entry.client);
+      const parent = targetPath.substring(0, targetPath.lastIndexOf('/')) || '/';
+      const tmpName = `.sshdesktop_up_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.tmp`;
+      const tmpPath = parent === '/' ? `/${tmpName}` : `${parent}/${tmpName}`;
+
+      let writeStream;
+      let usingTmpPath = tmpPath;
+      try {
+        writeStream = sftp.createWriteStream(tmpPath, { flags: 'w', mode: 0o600 });
+      } catch {
+        usingTmpPath = `/tmp/${tmpName}`;
+        writeStream = sftp.createWriteStream(usingTmpPath, { flags: 'w', mode: 0o600 });
+      }
+
+      await new Promise((resolve, reject) => {
+        req.pipe(writeStream);
+        writeStream.on('close', () => resolve());
+        writeStream.on('error', err => reject(err));
+        req.on('error', err => reject(err));
+      });
+
+      const qTmp = shellQuote(usingTmpPath);
+      const qDst = shellQuote(targetPath);
+      const mvCmd = `if [ -f ${qDst} ] && [ ! -L ${qDst} ]; then chmod $(stat -c '%a' ${qDst} 2>/dev/null || echo 644) ${qTmp} 2>/dev/null || chmod 644 ${qTmp}; else chmod 644 ${qTmp}; fi && mv -f -- ${qTmp} ${qDst}`;
+      const mvRes = await runRemoteExec(entry.client, mvCmd);
+      if (mvRes.exit_code !== 0) {
+        const privRes = await runRemotePrivExec(entry, mvCmd);
+        if (privRes.exit_code !== 0) {
+          await runRemoteExec(entry.client, `rm -f -- ${qTmp}`).catch(() => {});
+          throw new Error(`Failed to place uploaded file: ${privRes.stderr || mvRes.stderr || 'Permission denied'}`);
+        }
+      }
+
+      appendAuditEvent({ event: 'sftp_upload_stream', target: targetPath, status: 'ok' });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true }));
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message || 'Upload failed' }));
+    }
+    return;
+  }
+
   // Unified Web IPC Invoke Endpoint with HttpOnly Session Cookie + CSRF Protection
   if (req.url === '/api/invoke' && req.method === 'POST') {
     const reqReferer = String(req.headers['referer'] || '');
@@ -8375,7 +8552,7 @@ const backendServer = http.createServer({ maxHeaderSize: 16 * 1024 }, async (req
     }
 
     const bodyChunks = [];
-    const MAX_INVOKE_BODY = 10 * 1024 * 1024; // 10 MiB measured in actual request bytes
+    const MAX_INVOKE_BODY = 128 * 1024 * 1024; // 128 MiB measured in actual request bytes
     let bodyBytes = 0;
     let bodyOverflow = false;
 
@@ -8386,7 +8563,7 @@ const backendServer = http.createServer({ maxHeaderSize: 16 * 1024 }, async (req
         bodyOverflow = true;
         bodyChunks.length = 0;
         res.writeHead(413, { 'Content-Type': 'application/json', 'Connection': 'close' });
-        res.end(JSON.stringify({ error: 'Payload Too Large: Maximum request body is 10 MiB' }), () => {
+        res.end(JSON.stringify({ error: 'Payload Too Large: Maximum request body is 128 MiB' }), () => {
           try { req.socket.destroy(); } catch {}
         });
         req.pause();

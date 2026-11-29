@@ -8,7 +8,7 @@ import {
 } from 'lucide-react';
 import { useConnectionStore } from '../../../lib/store';
 import { 
-  sftpListDir, sftpReadTextFile, sftpWriteFile, sftpWriteTextFile, 
+  sftpListDir, sftpReadTextFile, sftpWriteFile, sftpWriteTextFile, sftpUploadFile,
   sftpMkdir, sftpDelete, sftpRename, sftpChmod, sftpDownloadToDownloads,
   sshExec
 } from '../../../lib/tauri-bridge';
@@ -226,9 +226,8 @@ export default function SshSftpManager() {
       for (let i = 0; i < arr.length; i++) {
         const file = arr[i];
         setUploadProgress({ current: i + 1, total: arr.length, name: file.name });
-        const buf = await file.arrayBuffer();
         const targetPath = currentPath === '/' ? `/${file.name}` : `${currentPath}/${file.name}`;
-        await sftpWriteFile(activeConnectionId, targetPath, Array.from(new Uint8Array(buf)));
+        await sftpUploadFile(activeConnectionId, targetPath, file);
       }
       showToast(`Uploaded ${arr.length} file(s) successfully`);
       loadDirectory(currentPath);

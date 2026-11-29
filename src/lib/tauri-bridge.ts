@@ -447,13 +447,169 @@ export async function sftpWriteTextFile(
   }, undefined);
 }
 
+export interface UploadProgressCallback {
+  (bytesUploaded: number, currentItemBytes: number, speedBytesPerSec?: number): void;
+}
+
+export async function sftpUploadFile(
+  connId: string,
+  remotePath: string,
+  file: File | Blob,
+  onProgress?: UploadProgressCallback,
+  signal?: AbortSignal,
+): Promise<void> {
+  const totalSize = file.size;
+
+  // Web mode: Direct streaming via /api/upload with native XHR byte-progress
+  if (!isTauri()) {
+    try {
+      await new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) {
+          return reject(new Error('Upload cancelled'));
+        }
+
+        const xhr = new XMLHttpRequest();
+        let lastLoaded = 0;
+        let lastTime = Date.now();
+
+        xhr.upload.onprogress = (e) => {
+          if (e.lengthComputable && onProgress) {
+            const now = Date.now();
+            const elapsedSec = (now - lastTime) / 1000;
+            let speed: number | undefined;
+            if (elapsedSec >= 0.25) {
+              speed = (e.loaded - lastLoaded) / elapsedSec;
+              lastLoaded = e.loaded;
+              lastTime = now;
+            }
+            onProgress(e.loaded, e.total, speed);
+          }
+        };
+
+        xhr.onload = () => {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            if (onProgress) onProgress(totalSize, totalSize);
+            resolve();
+          } else {
+            let errMsg = `Upload failed with HTTP ${xhr.status}`;
+            try {
+              const res = JSON.parse(xhr.responseText);
+              errMsg = res.error || errMsg;
+            } catch {}
+            reject(new Error(errMsg));
+          }
+        };
+
+        xhr.onerror = () => reject(new Error('Network error during file upload'));
+        xhr.onabort = () => reject(new Error('Upload cancelled'));
+
+        if (signal) {
+          signal.addEventListener('abort', () => {
+            try { xhr.abort(); } catch {}
+          }, { once: true });
+        }
+
+        const url = `/api/upload?connId=${encodeURIComponent(connId)}&path=${encodeURIComponent(remotePath)}`;
+        xhr.open('POST', url, true);
+        xhr.setRequestHeader('X-Requested-With', 'SSHDesktop');
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+        xhr.withCredentials = true;
+        xhr.send(file);
+      });
+      return;
+    } catch (webStreamErr: any) {
+      if (signal?.aborted || String(webStreamErr?.message).includes('cancelled')) {
+        throw webStreamErr;
+      }
+      console.warn('[sftpUploadFile] Web stream upload failed, falling back to chunked upload:', webStreamErr);
+    }
+  }
+
+  // Chunked Upload Engine (for Tauri native app or fallback):
+  // Slices file into 2 MiB chunks so memory is constant, JSON is tiny, and progress is live
+  const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MiB
+  const totalChunks = Math.max(1, Math.ceil(totalSize / CHUNK_SIZE));
+  const uploadId = `up_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+
+  let bytesUploaded = 0;
+  let lastProgressTime = Date.now();
+  let lastLoadedBytes = 0;
+
+  try {
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+      if (signal?.aborted) {
+        throw new Error('Upload cancelled');
+      }
+
+      const start = chunkIndex * CHUNK_SIZE;
+      const end = Math.min(start + CHUNK_SIZE, totalSize);
+      const chunkBlob = file.slice(start, end);
+      const chunkBuf = await chunkBlob.arrayBuffer();
+      const chunkUint8 = new Uint8Array(chunkBuf);
+
+      // Fast binary to base64 conversion
+      let binaryStr = '';
+      const len = chunkUint8.byteLength;
+      const CHUNK_READ = 0x8000;
+      for (let i = 0; i < len; i += CHUNK_READ) {
+        binaryStr += String.fromCharCode.apply(null, chunkUint8.subarray(i, Math.min(i + CHUNK_READ, len)) as any);
+      }
+      const chunkBase64 = btoa(binaryStr);
+
+      await safeInvoke<void>(
+        'sftp_upload_chunk',
+        {
+          connId,
+          path: remotePath,
+          uploadId,
+          chunkIndex,
+          totalChunks,
+          totalSize,
+          data: chunkBase64,
+        },
+        undefined,
+        { timeoutMs: 120_000, signal }
+      );
+
+      bytesUploaded += chunkUint8.length;
+      const now = Date.now();
+      const elapsed = (now - lastProgressTime) / 1000;
+      let speed: number | undefined;
+      if (elapsed >= 0.25) {
+        speed = (bytesUploaded - lastLoadedBytes) / elapsed;
+        lastLoadedBytes = bytesUploaded;
+        lastProgressTime = now;
+      }
+
+      if (onProgress) {
+        onProgress(bytesUploaded, totalSize, speed);
+      }
+    }
+  } catch (err: any) {
+    safeInvoke('sftp_upload_cancel', { connId, path: remotePath, uploadId }, undefined).catch(() => {});
+    throw err;
+  }
+}
+
 export async function sftpWriteFile(
   connId: string,
   path: string,
   content: number[] | Uint8Array,
 ): Promise<void> {
+  const uint8 = content instanceof Uint8Array ? content : new Uint8Array(content);
+  // If payload exceeds 512 KiB, transfer as base64 string rather than millions of JSON integers!
+  if (uint8.length > 512 * 1024) {
+    let binaryStr = '';
+    const len = uint8.byteLength;
+    const CHUNK_READ = 0x8000;
+    for (let i = 0; i < len; i += CHUNK_READ) {
+      binaryStr += String.fromCharCode.apply(null, uint8.subarray(i, Math.min(i + CHUNK_READ, len)) as any);
+    }
+    const base64 = btoa(binaryStr);
+    return safeInvoke<void>('sftp_write_file', { connId, path, content: base64, base64: true }, undefined, { timeoutMs: 180_000 });
+  }
   const payload = Array.isArray(content) ? content : Array.from(content);
-  return safeInvoke<void>('sftp_write_file', { connId, path, content: payload }, undefined);
+  return safeInvoke<void>('sftp_write_file', { connId, path, content: payload }, undefined, { timeoutMs: 180_000 });
 }
 
 export async function sftpMkdir(connId: string, path: string): Promise<void> {

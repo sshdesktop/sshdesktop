@@ -186,6 +186,8 @@ fn main() {
             ssh::sftp::sftp_download,
             ssh::sftp::sftp_download_to_downloads,
             ssh::sftp::sftp_upload,
+            ssh::sftp::sftp_upload_chunk,
+            ssh::sftp::sftp_upload_cancel,
             ssh::sftp::sftp_read_file_base64,
             ssh::sftp::sftp_folder_size,
             ssh::exec::ssh_exec,

@@ -7,6 +7,7 @@ import { useWindowManager } from '../../lib/hooks/useWindowManager';
 import { useWindowedList } from '../../lib/hooks/useWindowedList';
 import { 
   sftpListDir, sftpReadFileBase64, sftpReadTextFile, sftpWriteFile, sftpWriteTextFile,
+  sftpUploadFile,
   sftpRename, sftpMkdir, sftpDownloadFile, sshExec, sendDesktopNotification, sftpFolderSize,
   userList, groupList
 } from '../../lib/tauri-bridge';
@@ -233,6 +234,7 @@ export const FileManager: React.FC = () => {
   // Live File Transfers (Move, Copy/Paste, Upload, Download)
   const [transferState, setTransferState] = useState<TransferState | null>(null);
   const transferCancelledRef = useRef<boolean>(false);
+  const transferAbortControllerRef = useRef<AbortController | null>(null);
 
   // External Stores
   const { openApp } = useWindowManager();
@@ -1846,6 +1848,7 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
     }));
 
     transferCancelledRef.current = false;
+    transferAbortControllerRef.current = new AbortController();
     const batchStartTime = Date.now();
     const rollingSpeedRef = { current: 1024 * 1024 * 2 };
 
@@ -1889,24 +1892,70 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
 
         const item = itemsToUpload[i];
         const itemSize = item.file.size;
-        const ticker = startTransferItemTicker(
-          i,
-          item.targetName,
-          itemSize,
-          itemsToUpload.length,
-          totalBytes,
-          uploadedBytesSoFar,
-          batchStartTime,
-          rollingSpeedRef
-        );
+        const dest = currentPath === '/' ? `/${item.targetName}` : `${currentPath}/${item.targetName}`;
 
-        try {
-          const dest = currentPath === '/' ? `/${item.targetName}` : `${currentPath}/${item.targetName}`;
-          const buf = await item.file.arrayBuffer();
-          await sftpWriteFile(activeConnId, dest, Array.from(new Uint8Array(buf)));
-        } finally {
-          ticker.finishItem();
-        }
+        setTransferState(prev => {
+          if (!prev) return null;
+          const updatedQueue = prev.queue ? [...prev.queue] : [];
+          if (updatedQueue[i]) {
+            updatedQueue[i] = {
+              ...updatedQueue[i],
+              status: 'transferring',
+              bytesTransferred: 0,
+              progressPercent: 0,
+            };
+          }
+          return {
+            ...prev,
+            currentItemName: item.targetName,
+            currentItemIndex: i,
+            currentFileBytes: 0,
+            currentFileTotalBytes: itemSize,
+            currentFilePercent: 0,
+            queue: updatedQueue,
+          };
+        });
+
+        await sftpUploadFile(
+          activeConnId,
+          dest,
+          item.file,
+          (loadedBytes, fileTotal, speed) => {
+            if (transferCancelledRef.current) return;
+            if (speed && speed > 0) {
+              rollingSpeedRef.current = speed;
+            }
+            const currentFilePct = fileTotal > 0 ? Math.min(100, Math.round((loadedBytes / fileTotal) * 100)) : 0;
+            const currentOverallBytes = uploadedBytesSoFar + loadedBytes;
+            const overallPct = totalBytes > 0 ? Math.min(100, Math.round((currentOverallBytes / totalBytes) * 100)) : currentFilePct;
+            const remainingBytes = Math.max(0, totalBytes - currentOverallBytes);
+            const etaSec = rollingSpeedRef.current > 0 ? Math.round(remainingBytes / rollingSpeedRef.current) : undefined;
+
+            setTransferState(prev => {
+              if (!prev || prev.status === 'cancelled') return prev;
+              const updatedQueue = prev.queue ? [...prev.queue] : [];
+              if (updatedQueue[i]) {
+                updatedQueue[i] = {
+                  ...updatedQueue[i],
+                  status: 'transferring',
+                  bytesTransferred: loadedBytes,
+                  progressPercent: currentFilePct,
+                };
+              }
+              return {
+                ...prev,
+                currentFileBytes: loadedBytes,
+                currentFilePercent: currentFilePct,
+                bytesTransferred: currentOverallBytes,
+                progressPercent: overallPct,
+                speedBytesPerSec: rollingSpeedRef.current,
+                etaSeconds: etaSec,
+                queue: updatedQueue,
+              };
+            });
+          },
+          transferAbortControllerRef.current?.signal
+        );
 
         if (transferCancelledRef.current) {
           setTransferState(prev => prev ? {
@@ -3065,6 +3114,7 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
         transfer={transferState}
         onCancel={() => {
           transferCancelledRef.current = true;
+          transferAbortControllerRef.current?.abort();
           setTransferState(prev => prev ? { ...prev, status: 'cancelled' } : null);
         }}
         onClose={() => setTransferState(null)}

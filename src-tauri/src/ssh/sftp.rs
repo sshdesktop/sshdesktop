@@ -669,6 +669,108 @@ pub async fn sftp_write_text_file(
 }
 
 #[tauri::command]
+pub async fn sftp_upload_chunk(
+    state: tauri::State<'_, AppState>,
+    conn_id: String,
+    path: String,
+    upload_id: String,
+    chunk_index: usize,
+    total_chunks: usize,
+    total_size: u64,
+    data: String,
+) -> Result<(), String> {
+    crate::store::audit::enforce_policy_permission("sftp_mutate")?;
+    use base64::Engine;
+    let chunk_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&data)
+        .map_err(|e| format!("Invalid base64 chunk: {}", e))?;
+
+    let clean_path = path.trim();
+    if !valid_remote_path(clean_path) {
+        return Err("Invalid remote upload path.".into());
+    }
+
+    let parent = clean_path.rsplit_once('/').map(|(p, _)| if p.is_empty() { "/" } else { p }).unwrap_or("/");
+    let sanitized_upload_id = upload_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect::<String>();
+    let tmp_file = format!("{}/.sshdesktop_chunk_{}.tmp", parent.trim_end_matches('/'), sanitized_upload_id);
+    let escaped_tmp = shell_escape(&tmp_file);
+    let escaped_path = shell_escape(clean_path);
+
+    let decode_base64 = "(if base64 -d </dev/null >/dev/null 2>&1; then base64 -d; else base64 -D; fi)";
+    let append_cmd = if chunk_index == 0 {
+        format!("umask 077 && {} > '{}'", decode_base64, escaped_tmp)
+    } else {
+        format!("{} >> '{}'", decode_base64, escaped_tmp)
+    };
+
+    let b64 = to_base64(&chunk_bytes);
+    let (stdout, code) = crate::ssh::exec::run_cmd_with_stdin(&state, &conn_id, &append_cmd, b64.as_bytes()).await;
+
+    // If writing directly beside destination fails with permission denied, fallback to /tmp staging
+    let (actual_tmp, actual_code) = if code != 0 {
+        let alt_tmp = format!("/tmp/.sshdesktop_chunk_{}.tmp", sanitized_upload_id);
+        let escaped_alt = shell_escape(&alt_tmp);
+        let alt_cmd = if chunk_index == 0 {
+            format!("umask 077 && {} > '{}'", decode_base64, escaped_alt)
+        } else {
+            format!("{} >> '{}'", decode_base64, escaped_alt)
+        };
+        let (alt_out, alt_code) = crate::ssh::exec::run_cmd_with_stdin(&state, &conn_id, &alt_cmd, b64.as_bytes()).await;
+        if alt_code != 0 {
+            return Err(format!("Failed to write upload chunk {}/{}: {}", chunk_index + 1, total_chunks, if alt_out.trim().is_empty() { stdout.trim() } else { alt_out.trim() }));
+        }
+        (alt_tmp, alt_code)
+    } else {
+        (tmp_file, code)
+    };
+
+    if actual_code == 0 && chunk_index == total_chunks - 1 {
+        let escaped_actual_tmp = shell_escape(&actual_tmp);
+        if total_size > 0 {
+            let (size_out, _) = crate::ssh::exec::run_cmd(&state, &conn_id, &format!("wc -c < '{}' 2>/dev/null || stat -c '%s' '{}' 2>/dev/null || echo 0", escaped_actual_tmp, escaped_actual_tmp)).await;
+            if let Ok(actual_size) = size_out.trim().parse::<u64>() {
+                if actual_size > 0 && actual_size != total_size {
+                    let _ = crate::ssh::exec::run_cmd(&state, &conn_id, &format!("rm -f -- '{}'", escaped_actual_tmp)).await;
+                    return Err(format!("Upload verification failed: expected {} bytes, got {} bytes on server.", total_size, actual_size));
+                }
+            }
+        }
+
+        let preserve_mode = format!(
+            "if [ -f '{0}' ] && [ ! -L '{0}' ]; then mode=$(stat -c '%a' '{0}' 2>/dev/null || stat -f '%Lp' '{0}' 2>/dev/null) || exit 1; case \"$mode\" in *[!0-7]*|'') exit 1;; esac; chmod \"$mode\" '{1}'; fi",
+            escaped_path, escaped_actual_tmp
+        );
+        let mv_cmd = format!("{} && mv -f -- '{}' '{}'", preserve_mode, escaped_actual_tmp, escaped_path);
+        let (mv_out, mv_code) = crate::ssh::exec::run_cmd(&state, &conn_id, &mv_cmd).await;
+        if mv_code != 0 {
+            let (priv_out, priv_code) = crate::ssh::exec::run_cmd_priv(&state, &conn_id, &mv_cmd).await;
+            if priv_code != 0 {
+                let _ = crate::ssh::exec::run_cmd(&state, &conn_id, &format!("rm -f -- '{}'", escaped_actual_tmp)).await;
+                return Err(format!("Failed to place uploaded file '{}': {}", clean_path, if priv_out.trim().is_empty() { mv_out.trim() } else { priv_out.trim() }));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sftp_upload_cancel(
+    state: tauri::State<'_, AppState>,
+    conn_id: String,
+    path: String,
+    upload_id: String,
+) -> Result<(), String> {
+    let clean_path = path.trim();
+    let parent = clean_path.rsplit_once('/').map(|(p, _)| if p.is_empty() { "/" } else { p }).unwrap_or("/");
+    let sanitized_upload_id = upload_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect::<String>();
+    let tmp1 = format!("{}/.sshdesktop_chunk_{}.tmp", parent.trim_end_matches('/'), sanitized_upload_id);
+    let tmp2 = format!("/tmp/.sshdesktop_chunk_{}.tmp", sanitized_upload_id);
+    let _ = crate::ssh::exec::run_cmd(&state, &conn_id, &format!("rm -f -- '{}' '{}'", shell_escape(&tmp1), shell_escape(&tmp2))).await;
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn sftp_mkdir(
     state: tauri::State<'_, AppState>,
     conn_id: String,
