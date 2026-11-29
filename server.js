@@ -3582,11 +3582,11 @@ async function handleInvokeCommand(cmd, args, currentSession = null, clientIp = 
         if (!hasSudo) {
           const isSudoMember = groups.some(g => {
             const lower = g.toLowerCase();
-            return lower === 'sudo' || lower === 'wheel' || lower === 'admin';
+            return lower === 'sudo' || lower === 'wheel' || lower === 'admin' || lower === 'adm' || lower === 'staff' || lower === 'root';
           });
           if (isSudoMember) {
             hasSudo = true;
-            sudoType = pwd ? 'password' : 'none';
+            sudoType = 'password';
           }
         }
 
@@ -3600,6 +3600,16 @@ async function handleInvokeCommand(cmd, args, currentSession = null, clientIp = 
           if (lOut.includes('(all') || lOut.includes('may run the following commands') || lOut.includes('all =') || lOut.includes('all=(all)')) {
             hasSudo = true;
             sudoType = pwd ? 'password' : 'passwordless';
+          }
+        }
+
+        // If still not verified, probe if sudo command is installed on remote host
+        // Allows normal users with sudo permission to authenticate in-session without being locked out
+        if (!hasSudo) {
+          const sudoCheck = await runRemoteExec(entry.client, 'command -v sudo 2>/dev/null || which sudo 2>/dev/null', 8000);
+          if (sudoCheck.exit_code === 0 && sudoCheck.stdout.trim()) {
+            hasSudo = true;
+            sudoType = 'password';
           }
         }
       }
@@ -3617,6 +3627,53 @@ async function handleInvokeCommand(cmd, args, currentSession = null, clientIp = 
 
       entry.privilege = info;
       return info;
+    }
+
+    case 'ssh_set_sudo_password': {
+      const { password, remember } = args || {};
+      if (!password || typeof password !== 'string' || password.length > 1024 || password.includes('\0')) {
+        throw new Error('Invalid sudo password.');
+      }
+      if (!entry || !entry.client) {
+        throw new Error('No active SSH connection.');
+      }
+      const username = entry.config?.username || 'user';
+      const escapedPwd = password.replace(/'/g, "'\\''");
+      const testCmd = `printf '%s\\n' '${escapedPwd}' | sudo -S -k -p '' true 2>&1`;
+      const testRes = await runRemoteExec(entry.client, testCmd, 10000);
+      if (testRes.exit_code !== 0) {
+        const outLower = (testRes.stdout + '\n' + testRes.stderr).toLowerCase();
+        if (outLower.includes('incorrect password') || outLower.includes('sorry, try again') || outLower.includes('authentication failure')) {
+          throw new Error(`Authentication failed: Incorrect sudo password for user '${username}'.`);
+        }
+        if (outLower.includes('not in the sudoers file') || outLower.includes('is not allowed to execute')) {
+          throw new Error(`Permission denied: User '${username}' is not in the sudoers file on this server.`);
+        }
+        throw new Error(`Sudo authentication failed (code ${testRes.exit_code}): ${(testRes.stdout || testRes.stderr).trim()}`);
+      }
+
+      // Password verified! Cache in active session
+      if (!entry.config) entry.config = {};
+      entry.config.password = password;
+
+      if (!entry.privilege) {
+        entry.privilege = {
+          username,
+          uid: 1000,
+          gid: 1000,
+          home_dir: `/home/${username}`,
+          is_root: false,
+          has_sudo: true,
+          sudo_type: 'password',
+          groups: []
+        };
+      } else {
+        entry.privilege.has_sudo = true;
+        entry.privilege.sudo_type = 'password';
+      }
+
+      appendAuditEvent({ event: 'sudo_authenticated', username, remember: Boolean(remember), status: 'ok' });
+      return entry.privilege;
     }
 
     // ==========================================

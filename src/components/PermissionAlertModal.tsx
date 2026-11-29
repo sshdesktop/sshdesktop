@@ -1,6 +1,7 @@
-import React from 'react';
-import { ShieldAlert, X, AlertTriangle, Key } from 'lucide-react';
+import React, { useState } from 'react';
+import { ShieldAlert, X, AlertTriangle, Key, Lock, Eye, EyeOff, Check, Loader2 } from 'lucide-react';
 import { PortalModal } from './PortalModal';
+import { useUserPrivilege } from '../lib/permissions';
 
 interface PermissionAlertModalProps {
   isOpen: boolean;
@@ -8,6 +9,7 @@ interface PermissionAlertModalProps {
   actionName: string;
   username: string;
   appName?: string;
+  onSuccess?: () => void;
 }
 
 export default function PermissionAlertModal({
@@ -16,29 +18,60 @@ export default function PermissionAlertModal({
   actionName,
   username,
   appName,
+  onSuccess,
 }: PermissionAlertModalProps) {
+  const { authenticateSudo, hasSudo, sudoType, isSudoAuthenticated } = useUserPrivilege();
+
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [rememberInProfile, setRememberInProfile] = useState(true);
+  const [isAuthenticating, setIsAuthenticating] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [shake, setShake] = useState(false);
+
   if (!isOpen) return null;
+
+  const handleAuthenticate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!password.trim()) return;
+
+    setIsAuthenticating(true);
+    setAuthError(null);
+    try {
+      await authenticateSudo(password.trim(), rememberInProfile);
+      setIsAuthenticating(false);
+      onClose();
+      if (onSuccess) {
+        onSuccess();
+      }
+    } catch (err: any) {
+      setIsAuthenticating(false);
+      setAuthError(err?.message || 'Incorrect sudo password. Authentication failed.');
+      setShake(true);
+      setTimeout(() => setShake(false), 500);
+    }
+  };
 
   return (
     <PortalModal isOpen={isOpen} onClose={onClose}>
       <div 
-        className="w-full max-w-md overflow-hidden rounded-2xl border border-amber-500/40 bg-zinc-900 text-zinc-100 shadow-2xl animate-in zoom-in-95 duration-150"
+        className={`w-full max-w-md overflow-hidden rounded-2xl border border-amber-500/40 bg-zinc-900 text-zinc-100 shadow-2xl animate-in zoom-in-95 duration-150 ${shake ? 'animate-shake' : ''}`}
         role="dialog"
         aria-modal="true"
       >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-zinc-800 bg-amber-500/10 px-5 py-4">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-amber-500/20 text-amber-400">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-500/20 text-amber-400 border border-amber-500/30 shadow-inner">
               <ShieldAlert className="h-5 w-5" />
             </div>
             <div>
-              <h3 className="text-sm font-semibold text-zinc-100">
-                Administrator Privileges Required
+              <h3 className="text-sm font-semibold text-zinc-100 flex items-center gap-1.5">
+                <span>Administrator Privileges Required</span>
               </h3>
-              {appName && (
-                <span className="text-[11px] text-zinc-400">{appName}</span>
-              )}
+              <span className="text-[11px] text-zinc-400 font-mono">
+                {appName ? `${appName} • ` : ''}User: {username}
+              </span>
             </div>
           </div>
           <button
@@ -50,7 +83,7 @@ export default function PermissionAlertModal({
         </div>
 
         {/* Content */}
-        <div className="p-5 space-y-3.5 text-xs text-zinc-300">
+        <div className="p-5 space-y-4 text-xs text-zinc-300">
           <div className="rounded-xl border border-amber-500/20 bg-amber-950/20 p-3.5 flex items-start gap-3">
             <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
             <div className="space-y-1">
@@ -58,36 +91,91 @@ export default function PermissionAlertModal({
                 Action Restricted: {actionName}
               </span>
               <p className="text-[11.5px] text-amber-300/80 leading-relaxed">
-                Logged-in user <span className="font-mono font-bold text-amber-100">{username}</span> does not have <span className="font-semibold text-white">sudo</span> rights on this server.
+                Elevated administrator rights are required to perform this operation on the remote Linux host.
               </p>
             </div>
           </div>
 
-          <p className="text-[11.5px] text-zinc-400 leading-relaxed">
-            Standard unprivileged users can view system data and monitor status, but cannot execute administrative operations such as altering firewall rules, stopping/starting services, installing packages, or managing system users.
-          </p>
+          {/* Interactive Sudo Password Form */}
+          <form onSubmit={handleAuthenticate} className="space-y-3.5">
+            <div className="space-y-1.5">
+              <label className="text-[11px] font-semibold text-zinc-300 flex items-center justify-between">
+                <span>Enter Sudo Password for {username}:</span>
+                <span className="text-[10px] text-zinc-500 font-mono">sudo -S authentication</span>
+              </label>
 
-          <div className="rounded-lg border border-zinc-800 bg-zinc-950/50 p-2.5 space-y-1 text-[11px] font-mono text-zinc-400">
-            <div className="text-zinc-300 font-sans font-medium flex items-center gap-1.5">
-              <Key className="h-3 w-3 text-amber-400" />
-              How to perform this action:
+              <div className="relative">
+                <div className="absolute left-3 top-2.5 text-zinc-500">
+                  <Lock className="w-3.5 h-3.5" />
+                </div>
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  autoFocus
+                  placeholder={`Password for '${username}'...`}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="w-full bg-zinc-950/80 border border-zinc-700/80 focus:border-amber-500 rounded-xl pl-9 pr-10 py-2 text-xs text-white placeholder-zinc-500 font-mono focus:outline-none transition-colors"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword(!showPassword)}
+                  className="absolute right-3 top-2.5 text-zinc-500 hover:text-zinc-200 transition-colors"
+                >
+                  {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                </button>
+              </div>
+
+              {authError && (
+                <div className="p-2.5 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-300 text-[11px] flex items-center space-x-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{authError}</span>
+                </div>
+              )}
             </div>
-            <ul className="list-disc list-inside space-y-0.5 text-zinc-400 pl-1 font-sans">
-              <li>Connect to SSH Desktop as <span className="font-mono text-amber-200">root</span> using your private key.</li>
-              <li>Ask the server administrator to add <span className="font-mono text-amber-200">{username}</span> to the <span className="font-mono text-zinc-300">sudo</span> or <span className="font-mono text-zinc-300">wheel</span> group.</li>
-            </ul>
-          </div>
-        </div>
 
-        {/* Footer */}
-        <div className="flex justify-end gap-2 border-t border-zinc-800 bg-zinc-900/80 px-5 py-3">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg bg-amber-500 hover:bg-amber-400 text-zinc-950 px-4 py-1.5 text-xs font-semibold shadow transition-colors"
-          >
-            Understood
-          </button>
+            <div className="flex items-center space-x-2 pt-0.5">
+              <input
+                type="checkbox"
+                id="remember-sudo-pwd"
+                checked={rememberInProfile}
+                onChange={(e) => setRememberInProfile(e.target.checked)}
+                className="w-3.5 h-3.5 rounded border-zinc-700 bg-zinc-950 text-amber-500 focus:ring-0 cursor-pointer"
+              />
+              <label htmlFor="remember-sudo-pwd" className="text-[11px] text-zinc-400 cursor-pointer select-none">
+                Remember password for this session & profile
+              </label>
+            </div>
+
+            {/* Actions */}
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-zinc-800">
+              <button
+                type="button"
+                onClick={onClose}
+                disabled={isAuthenticating}
+                className="rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-300 px-4 py-2 text-xs font-medium transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={isAuthenticating || !password.trim()}
+                className="rounded-xl bg-gradient-to-r from-amber-500 to-yellow-500 hover:from-amber-400 hover:to-yellow-400 text-zinc-950 px-4 py-2 text-xs font-semibold shadow-md flex items-center space-x-1.5 transition-all cursor-pointer disabled:opacity-50"
+              >
+                {isAuthenticating ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Verifying...</span>
+                  </>
+                ) : (
+                  <>
+                    <Key className="w-3.5 h-3.5" />
+                    <span>Authorize & Proceed</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </form>
         </div>
       </div>
     </PortalModal>

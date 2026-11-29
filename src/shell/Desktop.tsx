@@ -19,6 +19,7 @@ import DesktopIconGrid from './desktop/DesktopIconGrid';
 import DesktopActionModal, { DesktopActionType } from './desktop/DesktopActionModal';
 import AppSwitcher from './desktop/AppSwitcher';
 import MissionControl from './desktop/MissionControl';
+import SudoAuthModal from '../components/SudoAuthModal';
 import { ensureServerDirectories } from '../lib/server-init';
 import { loadSettingsFromServer, restoreSettingsToStore } from '../lib/server-settings';
 
@@ -1211,6 +1212,9 @@ export default function Desktop() {
           closeWindow(winId);
         }}
       />
+
+      {/* Global Sudo Administrator Authorization Dialog */}
+      <SudoAuthModal />
     </div>
   );
 }

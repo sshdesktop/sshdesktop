@@ -167,6 +167,7 @@ fn main() {
             ssh::connection::ssh_list_connections,
             ssh::connection::ssh_test_connection,
             ssh::connection::ssh_get_user_privilege,
+            ssh::connection::ssh_set_sudo_password,
             ssh::terminal::terminal_create,
             ssh::terminal::terminal_write,
             ssh::terminal::terminal_resize,

@@ -14,7 +14,17 @@ fn valid_image_ref(value: &str) -> bool {
 
 use serde::{Deserialize, Serialize};
 use crate::AppState;
-use crate::ssh::exec::run_cmd;
+use crate::ssh::exec::{run_cmd, run_cmd_priv};
+
+async fn run_docker_cmd(state: &AppState, conn_id: &str, cmd: &str) -> (String, i32) {
+    let (stdout, code) = run_cmd(state, conn_id, cmd).await;
+    let lower = stdout.to_lowercase();
+    if code != 0 && (lower.contains("permission denied") || lower.contains("docker.sock")) {
+        run_cmd_priv(state, conn_id, cmd).await
+    } else {
+        (stdout, code)
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ContainerInfo {
@@ -44,7 +54,7 @@ pub async fn docker_containers(
     conn_id: String,
 ) -> Result<Vec<ContainerInfo>, String> {
     // Use --format '{{json .}}' which emits one JSON object per line (NDJSON)
-    let (stdout, code) = run_cmd(
+    let (stdout, code) = run_docker_cmd(
         &state,
         &conn_id,
         "docker ps -a --format '{{json .}}' 2>&1",
@@ -59,10 +69,6 @@ pub async fn docker_containers(
 
     if stdout.contains("command not found") || stdout.contains("Cannot connect to the Docker") {
         return Err("Docker is not running or not installed on the remote server.".into());
-    }
-
-    if stdout.contains("permission denied") || stdout.contains("Permission denied") {
-        return Err("Permission Denied: User does not have access to the Docker daemon socket (/var/run/docker.sock). Sudo privileges or membership in the 'docker' group is required.".into());
     }
 
     let mut list = Vec::new();
@@ -106,7 +112,7 @@ pub async fn docker_containers(
 
     // Optionally enrich with docker stats (non-blocking, ignore failure)
     if !list.is_empty() {
-        let (stats_out, stats_code) = run_cmd(
+        let (stats_out, stats_code) = run_docker_cmd(
             &state,
             &conn_id,
             "docker stats --no-stream --format '{{.ID}}\t{{.CPUPerc}}\t{{.MemUsage}}' 2>/dev/null",
@@ -178,7 +184,7 @@ pub async fn docker_action(
     // A normal remove must not silently force-delete a running container.
     // Force removal is available only when the caller explicitly requests "rm -f".
     let force = if action_clean == "rm -f" { " -f" } else { "" };
-    let (stdout, code) = run_cmd(
+    let (stdout, code) = run_docker_cmd(
         &state,
         &conn_id,
         &format!("docker {}{} {} 2>&1", safe_action, force, container_arg),
@@ -207,7 +213,7 @@ pub async fn docker_logs(
     }
     let container_arg = shell_quote(&container_id);
 
-    let (stdout, code) = run_cmd(
+    let (stdout, code) = run_docker_cmd(
         &state,
         &conn_id,
         &format!("docker logs --tail {} {} 2>&1", lines.clamp(1, 2000), container_arg),
@@ -227,7 +233,7 @@ pub async fn docker_images(
     state: tauri::State<'_, AppState>,
     conn_id: String,
 ) -> Result<Vec<DockerImage>, String> {
-    let (stdout, code) = run_cmd(
+    let (stdout, code) = run_docker_cmd(
         &state,
         &conn_id,
         "docker images --format '{{json .}}' 2>&1",
@@ -279,7 +285,7 @@ pub async fn docker_exec(
         return Err("Container command must be between 1 byte and 64 KiB and contain no NUL characters.".into());
     }
     let container_arg = shell_quote(&container_id);
-    let (stdout, code) = run_cmd(
+    let (stdout, code) = run_docker_cmd(
         &state,
         &conn_id,
         &format!("docker exec {} sh -c {} 2>&1", container_arg, shell_quote(&command)),
@@ -314,7 +320,7 @@ pub async fn docker_image_remove(
     let image_arg = shell_quote(&image_id);
 
     // Safety check: verify no active or stopped containers use this image
-    let (chk_ids, chk_code) = run_cmd(
+    let (chk_ids, chk_code) = run_docker_cmd(
         &state,
         &conn_id,
         &format!("docker ps -a -q --filter ancestor={} 2>&1", image_arg),
@@ -323,7 +329,7 @@ pub async fn docker_image_remove(
         return Err(format!("Cannot safely check whether image is in use: {}", chk_ids.trim()));
     }
     if !chk_ids.trim().is_empty() {
-        let (chk_names, _) = run_cmd(
+        let (chk_names, _) = run_docker_cmd(
             &state,
             &conn_id,
             &format!("docker ps -a --filter ancestor={} --format '{{{{.Names}}}} ({{{{.Status}}}})' 2>&1", image_arg),
@@ -335,7 +341,7 @@ pub async fn docker_image_remove(
     }
 
     // Safe deletion without -f
-    let (stdout, code) = run_cmd(
+    let (stdout, code) = run_docker_cmd(
         &state,
         &conn_id,
         &format!("docker rmi {} 2>&1", image_arg),

@@ -1344,7 +1344,7 @@ pub async fn ssh_get_user_privilege(
     if !has_sudo {
         let is_in_sudo_group = groups.iter().any(|g| {
             let lower = g.to_lowercase();
-            lower == "sudo" || lower == "wheel" || lower == "admin"
+            lower == "sudo" || lower == "wheel" || lower == "admin" || lower == "adm" || lower == "staff" || lower == "root"
         });
         if is_in_sudo_group {
             has_sudo = true;
@@ -1368,6 +1368,16 @@ pub async fn ssh_get_user_privilege(
         }
     }
 
+    // 9. If still not verified, probe if sudo command is installed on remote host
+    // Allows normal users with sudo permission to authenticate in-session without being locked out
+    if !has_sudo {
+        let (sudo_bin, sudo_code) = crate::ssh::exec::run_cmd(&state, &conn_id, "command -v sudo 2>/dev/null || which sudo 2>/dev/null").await;
+        if sudo_code == 0 && !sudo_bin.trim().is_empty() {
+            has_sudo = true;
+            sudo_type = "password".to_string();
+        }
+    }
+
     let info = UserPrivilegeInfo {
         username,
         uid,
@@ -1380,6 +1390,88 @@ pub async fn ssh_get_user_privilege(
     };
     set_cached_user_privilege(&conn_id, info.clone());
     Ok(info)
+}
+
+#[tauri::command]
+pub async fn ssh_set_sudo_password(
+    state: tauri::State<'_, AppState>,
+    conn_id: String,
+    password: String,
+    remember: bool,
+) -> Result<UserPrivilegeInfo, String> {
+    if password.len() > 1024 || password.contains('\0') {
+        return Err("Password is too large or contains invalid characters.".into());
+    }
+
+    let conn = match resolve_connection(&state, &conn_id) {
+        Some(c) => c,
+        None => return Err(format!("No active SSH connection for ID '{}'.", conn_id)),
+    };
+
+    let username = conn.config.username.clone();
+
+    // Verify the password remotely via in-shell pipe to sudo -S -k true
+    let escaped_pwd = password.replace('\'', r"'\''");
+    let test_cmd = format!("printf '%s\\n' '{}' | sudo -S -k -p '' true 2>&1", escaped_pwd);
+    let (test_out, test_code) = crate::ssh::exec::run_cmd(&state, &conn_id, &test_cmd).await;
+
+    if test_code != 0 {
+        let out_lower = test_out.to_lowercase();
+        let err_msg = if out_lower.contains("incorrect password")
+            || out_lower.contains("sorry, try again")
+            || out_lower.contains("authentication failure")
+        {
+            format!("Authentication failed: Incorrect sudo password for user '{}'.", username)
+        } else if out_lower.contains("not in the sudoers file") || out_lower.contains("is not allowed to execute") {
+            format!("Permission denied: User '{}' is not in the sudoers file on this server.", username)
+        } else {
+            format!("Sudo authentication failed (code {}): {}", test_code, test_out.trim())
+        };
+        return Err(err_msg);
+    }
+
+    // Password verified! Update active in-memory connection
+    {
+        let mut map = state.connections.lock();
+        if let Some(c) = map.get_mut(&conn_id) {
+            c.config.password = Some(password.clone());
+        }
+        if conn_id != "default" {
+            if let Some(c) = map.get_mut("default") {
+                if c.id == conn_id {
+                    c.config.password = Some(password.clone());
+                }
+            }
+        }
+    }
+
+    // Update cached user privilege
+    let home_dir = if username == "root" { "/root".to_string() } else { format!("/home/{}", username) };
+    let mut priv_info = get_cached_user_privilege(&conn_id).unwrap_or_else(|| UserPrivilegeInfo {
+        username: username.clone(),
+        uid: if username == "root" { 0 } else { 1000 },
+        gid: if username == "root" { 0 } else { 1000 },
+        home_dir,
+        is_root: username == "root",
+        has_sudo: true,
+        sudo_type: "password".to_string(),
+        groups: vec![],
+    });
+    priv_info.has_sudo = true;
+    priv_info.sudo_type = "password".to_string();
+    set_cached_user_privilege(&conn_id, priv_info.clone());
+
+    // If remember is requested, persist securely to OS keyring and update stored profile
+    if remember {
+        let _ = crate::store::connections::store_connection_password(&conn_id, &password);
+        if let Some(mut saved) = crate::store::connections::get_saved_connection_by_id(&conn_id) {
+            saved.password = Some(password);
+            let _ = crate::store::connections::save_or_update_connection_on_disk(saved);
+        }
+    }
+
+    log::info!("SSH Desktop: Sudo password successfully authenticated and cached for user '{}'", username);
+    Ok(priv_info)
 }
 
 #[cfg(test)]

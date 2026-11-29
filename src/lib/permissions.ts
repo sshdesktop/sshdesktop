@@ -2,8 +2,25 @@ import { useCallback, useEffect } from 'react';
 import { useConnectionStore } from './store';
 import { UserPrivilegeInfo } from './types';
 
+export function triggerSudoAuthModal(detail: { 
+  actionName?: string; 
+  appName?: string; 
+  onSuccess?: () => void;
+}) {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('sshdesktop:open-sudo-auth', { detail }));
+  }
+}
+
 export function useUserPrivilege(connectionIdOverride?: string) {
-  const { userPrivilege, userPrivileges, activeConnectionId, fetchUserPrivilege, connections } = useConnectionStore();
+  const { 
+    userPrivilege, 
+    userPrivileges, 
+    activeConnectionId, 
+    fetchUserPrivilege, 
+    setSudoPassword,
+    connections 
+  } = useConnectionStore();
   const effectiveConnId = connectionIdOverride || activeConnectionId;
   const activeServer = connections.find(c => c.id === effectiveConnId);
 
@@ -31,6 +48,7 @@ export function useUserPrivilege(connectionIdOverride?: string) {
     ? effectivePriv.has_sudo
     : (isRoot || Boolean(activeServer?.password) || activeServer?.authMethod === 'password');
   const sudoType = effectivePriv?.sudo_type || (isRoot ? 'root' : (activeServer?.password ? 'password' : 'none'));
+  const isSudoAuthenticated = Boolean(isRoot || (hasSudo && (sudoType === 'passwordless' || Boolean(activeServer?.password))));
   const homeDir = effectivePriv?.home_dir || (username === 'root' ? '/root' : `/home/${username}`);
   const uid = effectivePriv?.uid ?? (username === 'root' ? 0 : 1000);
   const isLoading = !effectivePriv && Boolean(effectiveConnId);
@@ -42,15 +60,27 @@ export function useUserPrivilege(connectionIdOverride?: string) {
     return null;
   }, [effectiveConnId, fetchUserPrivilege]);
 
+  const authenticateSudo = useCallback(async (password: string, remember: boolean = false) => {
+    if (effectiveConnId) {
+      return await setSudoPassword(password, remember, effectiveConnId);
+    }
+    throw new Error('No active SSH server connection to authenticate sudo.');
+  }, [effectiveConnId, setSudoPassword]);
+
   return {
     userPrivilege: serverPriv,
     isRoot,
     hasSudo,
     sudoType,
+    isSudoAuthenticated,
     username,
     homeDir,
     uid,
     isLoading,
     refreshPrivilege,
+    authenticateSudo,
+    requestSudoElevation: (actionName: string, onSuccess?: () => void, appName?: string) => {
+      triggerSudoAuthModal({ actionName, appName, onSuccess });
+    }
   };
 }

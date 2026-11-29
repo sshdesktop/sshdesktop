@@ -338,6 +338,40 @@ export async function sshGetUserPrivilege(connId: string): Promise<UserPrivilege
   });
 }
 
+export async function sshSetSudoPassword(
+  connId: string, 
+  password: string, 
+  remember: boolean = false
+): Promise<UserPrivilegeInfo> {
+  if (isTauri()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<UserPrivilegeInfo>('ssh_set_sudo_password', { 
+      connId, 
+      password, 
+      remember 
+    });
+  }
+
+  // Web Mode: Call server API
+  const token = localStorage.getItem('token');
+  const res = await fetch(`/api/ssh_set_sudo_password?conn_id=${encodeURIComponent(connId)}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {})
+    },
+    body: JSON.stringify({ password, remember })
+  });
+
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || 'Failed to authenticate sudo password');
+  }
+
+  const result = await res.json();
+  return result.data || result;
+}
+
 export async function sshExec(connId: string, command: string): Promise<{ stdout: string; stderr: string; exit_code: number; duration_ms: number }> {
   try {
     return await safeInvoke('ssh_exec', { connId, command }, {

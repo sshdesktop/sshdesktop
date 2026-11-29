@@ -5,7 +5,7 @@ export type { WindowState } from './types';
 import { 
   sshConnect, sshDisconnect, settingsGet, settingsSave, 
   storeSaveConnection, storeDeleteConnection, storeListConnections,
-  sshGetUserPrivilege,
+  sshGetUserPrivilege, sshSetSudoPassword,
   markConnectionClosed, markConnectionOpened, isConnectionClosed
 } from './tauri-bridge';
 import { ensureServerDirectories } from './server-init';
@@ -40,6 +40,7 @@ interface ConnectionState {
   disconnectedServerId: string | null;
   setUserPrivilege: (priv: UserPrivilegeInfo | null, connId?: string) => void;
   fetchUserPrivilege: (connId?: string) => Promise<UserPrivilegeInfo>;
+  setSudoPassword: (password: string, remember?: boolean, connId?: string) => Promise<UserPrivilegeInfo>;
   addConnection: (conn: SavedConnection) => void;
   updateConnection: (id: string, updates: Partial<SavedConnection>) => void;
   removeConnection: (id: string) => void;
@@ -118,6 +119,16 @@ export const useConnectionStore = create<ConnectionState>()(
           }));
           return fallback;
         }
+      },
+      setSudoPassword: async (password: string, remember: boolean = false, connId?: string) => {
+        const id = connId || get().activeConnectionId || 'default';
+        const priv = await sshSetSudoPassword(id, password, remember);
+        set(state => ({
+          userPrivileges: { ...state.userPrivileges, [id]: priv },
+          userPrivilege: state.activeConnectionId === id ? priv : state.userPrivilege,
+          connections: state.connections.map(c => c.id === id ? { ...c, password } : c)
+        }));
+        return priv;
       },
       addConnection: (conn) => {
         const fullConn: SavedConnection = {

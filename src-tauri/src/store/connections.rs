@@ -107,7 +107,7 @@ fn credential_entry(id: &str) -> Result<keyring::Entry, String> {
         .map_err(|e| format!("Could not access the operating-system credential store: {}", e))
 }
 
-fn store_connection_password(id: &str, password: &str) -> Result<(), String> {
+pub fn store_connection_password(id: &str, password: &str) -> Result<(), String> {
     let entry = credential_entry(id)?;
     entry.set_password(password)
         .map_err(|e| format!("Could not save SSH password to the operating-system credential store: {}", e))

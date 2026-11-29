@@ -594,6 +594,34 @@ pub async fn run_cmd_priv(state: &AppState, conn_id: &str, command: &str) -> (St
     // 3C. User requires a password for sudo (sudo -S)
     if let Some(ref pwd) = conn.config.password {
         if !pwd.is_empty() {
+            // 1st Priority: Remote in-shell pipe directly to sudo -S
+            // Eliminates SSH channel EOF / timing race conditions by keeping the pipe in kernel memory.
+            let escaped_pwd = pwd.replace('\'', r"'\''");
+            let piped_cmd = format!(
+                "printf '%s\\n' '{}' | sudo -S -p '' -- sh -c '{}' 2>&1",
+                escaped_pwd,
+                escaped_raw
+            );
+            let (pipe_out, pipe_code) = run_cmd(state, conn_id, &piped_cmd).await;
+            if pipe_code == 0 {
+                return (pipe_out, pipe_code);
+            }
+
+            let p_lower = pipe_out.to_lowercase();
+            // If the command completed execution (not a sudo password rejection or SUID error), return its output
+            if !p_lower.contains("password is required")
+                && !p_lower.contains("a password is required")
+                && !p_lower.contains("no password was provided")
+                && !p_lower.contains("sorry, try again")
+                && !p_lower.contains("incorrect password")
+                && !p_lower.contains("authentication failure")
+                && !p_lower.contains("effective uid is not 0")
+                && !p_lower.contains("nosuid")
+            {
+                return (pipe_out, pipe_code);
+            }
+
+            // 2nd Priority: Fallback to SSH channel stdin streaming
             let sudo_s_cmd = format!(
                 "sudo -S -p '' -- sh -c '{}' 2>&1",
                 escaped_raw

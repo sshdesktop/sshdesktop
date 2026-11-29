@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { useConnectionStore, useSettingsStore, useWindowStore, useTelemetryStore, useNotificationStore } from '../lib/store';
 import { useWindowManager } from '../lib/hooks/useWindowManager';
+import { useUserPrivilege, triggerSudoAuthModal } from '../lib/permissions';
 import { pickKeyFile } from '../lib/tauri-bridge';
 import { SshDesktopLogo } from '../components/SshDesktopLogo';
 import { MainWindowControls } from '../components/MainWindowControls';
@@ -72,6 +73,7 @@ export default function Taskbar({
   const notifications = useNotificationStore(s => s.notifications);
   const unreadAlertsCount = notifications.filter(n => !n.read).length;
   const { openApp } = useWindowManager();
+  const { isRoot, hasSudo, isSudoAuthenticated, username: loggedInUsername } = useUserPrivilege();
 
   const [time, setTime] = useState('');
   const [showAppleMenu, setShowAppleMenu] = useState(false);
@@ -442,6 +444,51 @@ export default function Taskbar({
             <Plus className="w-3.5 h-3.5" />
           </button>
         </div>
+
+        {/* Administrator / Sudo Privilege Status Badge */}
+        {activeConnectionId && (
+          <button
+            onClick={() => {
+              if (!isSudoAuthenticated) {
+                triggerSudoAuthModal({
+                  actionName: 'Unlock Administrator Rights',
+                  appName: 'SSH Desktop Sudo Elevation'
+                });
+              }
+            }}
+            className={`flex items-center space-x-1 px-2 py-0.5 rounded-lg text-[10px] font-sans font-semibold transition-all cursor-pointer border shrink-0 ${
+              isRoot
+                ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                : isSudoAuthenticated
+                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                : 'bg-amber-500/10 text-amber-300/90 border-amber-500/20 hover:bg-amber-500/20 shadow-sm'
+            }`}
+            title={
+              isRoot
+                ? 'Logged in as Root Administrator'
+                : isSudoAuthenticated
+                ? 'Sudo: Authenticated (Administrator Privileges Active)'
+                : 'Sudo: Click to Authenticate Administrator Privileges'
+            }
+          >
+            {isRoot ? (
+              <>
+                <ShieldCheck className="w-3 h-3 text-amber-400" />
+                <span className="hidden sm:inline">Root</span>
+              </>
+            ) : isSudoAuthenticated ? (
+              <>
+                <ShieldCheck className="w-3 h-3 text-emerald-400" />
+                <span className="hidden sm:inline">Sudo: Active</span>
+              </>
+            ) : (
+              <>
+                <Key className="w-3 h-3 text-amber-400 animate-pulse" />
+                <span className="hidden sm:inline">Unlock Sudo</span>
+              </>
+            )}
+          </button>
+        )}
 
         {/* Live Gauges */}
         <div className="flex items-center space-x-1 text-blue-400" title="Live CPU Utilization">
