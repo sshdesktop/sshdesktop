@@ -8,15 +8,16 @@ import {
   Plus, X, Terminal as TerminalIcon, Trash2, ChevronDown, ChevronUp, Server, 
   ExternalLink, ShieldAlert, Activity, RefreshCw, Copy, CornerDownLeft,
   ZoomIn, ZoomOut, Clipboard, RotateCcw, Check, Sparkles, Palette,
-  PanelBottomClose, Search, Edit3
+  PanelBottomClose, Search, Edit3, Film
 } from 'lucide-react';
 import { useConnectionStore, useEditorStore } from '../../lib/store';
 import { useWindowManager } from '../../lib/hooks/useWindowManager';
 import { 
-  isTauri, terminalCreate, terminalWrite, terminalResize, terminalClose, sshLaunchPutty, recordingsSave 
+  isTauri, terminalCreate, terminalWrite, terminalResize, terminalClose, sshLaunchPutty, recordingsSave, recordingsList 
 } from '../../lib/tauri-bridge';
 import { listen } from '@tauri-apps/api/event';
 import { PortalContextMenu } from '../../components/PortalContextMenu';
+import { TerminalRecordingsModal } from './components/TerminalRecordingsModal';
 
 export interface TerminalThemeConfig {
   id: string;
@@ -1044,6 +1045,21 @@ export default function TerminalApp() {
 
   const [recordingActive, setRecordingActive] = useState(false);
   const recordingRef = useRef<{ active: boolean; tabId: string; startedAt: number; frames: Array<[number, 'o', string]> } | null>(null);
+  const [showRecordingsModal, setShowRecordingsModal] = useState(false);
+  const [recordingsCount, setRecordingsCount] = useState<number>(0);
+
+  const refreshRecordingsCount = useCallback(async () => {
+    try {
+      const list = await recordingsList();
+      setRecordingsCount(Array.isArray(list) ? list.length : 0);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshRecordingsCount();
+  }, [refreshRecordingsCount]);
 
   const handleToggleRecording = async () => {
     const inst = tabInstances.current.get(activeTab);
@@ -1075,7 +1091,10 @@ export default function TerminalApp() {
       const saved = await recordingsSave(`SSH Session (${hostLabel})`, hostLabel, castContent);
       const byteCount = saved?.bytes ?? castContent.length;
       const recId = saved?.id ? saved.id.slice(0, 8) : 'done';
-      inst?.term.writeln(`\r\n\x1b[32m[Session recording saved cleanly (${byteCount} bytes, id=${recId})]\x1b[0m\r\n`);
+      inst?.term.writeln(`\r\n\x1b[32m[Session recording saved cleanly (${byteCount} bytes, id=${recId})]\x1b[0m`);
+      inst?.term.writeln(`\x1b[36m[Tip: Click 'Recordings' in the toolbar to play or export session recordings]\x1b[0m\r\n`);
+      refreshRecordingsCount();
+      setShowRecordingsModal(true);
     } catch (err: any) {
       inst?.term.writeln(`\r\n\x1b[31m[Failed saving recording: ${err?.message || err}]\x1b[0m\r\n`);
     }
@@ -1217,6 +1236,20 @@ export default function TerminalApp() {
           >
             <Activity className="w-3.5 h-3.5" />
             <span>{recordingActive ? 'Stop Rec' : 'Record'}</span>
+          </button>
+
+          <button
+            onClick={() => setShowRecordingsModal(true)}
+            className="px-2.5 py-1 bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white border border-white/10 rounded-lg text-xs font-mono flex items-center space-x-1.5 transition-colors cursor-pointer"
+            title="View, play back, and export saved terminal session recordings"
+          >
+            <Film className="w-3.5 h-3.5 text-blue-400" />
+            <span>Recordings</span>
+            {recordingsCount > 0 && (
+              <span className="px-1.5 py-0.2 bg-blue-500/30 text-blue-300 border border-blue-400/30 rounded-full text-[10px] font-semibold leading-none">
+                {recordingsCount}
+              </span>
+            )}
           </button>
 
           <button
@@ -1757,6 +1790,15 @@ export default function TerminalApp() {
           <span>Copied to clipboard!</span>
         </div>
       )}
+
+      {/* Terminal Session Recordings Player & Audit Modal */}
+      <TerminalRecordingsModal
+        isOpen={showRecordingsModal}
+        onClose={() => {
+          setShowRecordingsModal(false);
+          refreshRecordingsCount();
+        }}
+      />
     </div>
   );
 }

@@ -7,7 +7,7 @@ import {
   Monitor, Volume2, Bell, Cpu, HardDrive, Wifi, Lock, Moon, 
   Sun, Search, Sparkles, SlidersHorizontal, RotateCcw, ChevronRight, 
   User, CheckCheck, X, Archive, Download, FolderArchive, Trash2, Eye, FileArchive, Folder,
-  ChevronDown, ChevronUp, FileText, Key, FileDown, ShieldAlert
+  ChevronDown, ChevronUp, FileText, Key, FileDown, ShieldAlert, Play, Film
 } from 'lucide-react';
 import { WALLPAPERS } from '../../shell/Desktop';
 import {
@@ -58,6 +58,7 @@ import {
 } from '../../lib/tauri-bridge';
 import { useWindowManager } from '../../lib/hooks/useWindowManager';
 import { SshDesktopLogo } from '../../components/SshDesktopLogo';
+import { TerminalRecordingsModal } from '../terminal/components/TerminalRecordingsModal';
 import { useUserPrivilege } from '../../lib/permissions';
 import { 
   saveSettingsToServer, 
@@ -149,6 +150,8 @@ export default function AppSettings() {
   const [approvalTargetInput, setApprovalTargetInput] = useState('');
   const [approvalReasonInput, setApprovalReasonInput] = useState('');
   const [recordings, setRecordings] = useState<SessionRecordingMeta[]>([]);
+  const [showRecordingsModal, setShowRecordingsModal] = useState(false);
+  const [selectedPlayRecordingId, setSelectedPlayRecordingId] = useState<string | null>(null);
   const [navSearch, setNavSearch] = useState('');
   const [customUrl, setCustomUrl] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -2721,26 +2724,58 @@ export default function AppSettings() {
 
               {/* Terminal Audit Recordings (.cast) */}
               <div className="bg-[#1e1e2e]/90 border border-white/10 rounded-2xl p-5 space-y-3 shadow-xl">
-                <div>
-                  <span className="text-xs font-bold text-white block">Terminal Session Audit Recordings (asciicast v2)</span>
-                  <span className="text-[11px] text-gray-400">Download captured terminal session recordings saved from the SSH Terminal Record button.</span>
+                <div className="flex items-center justify-between">
+                  <div>
+                    <span className="text-xs font-bold text-white block">Terminal Session Audit Recordings (asciicast v2)</span>
+                    <span className="text-[11px] text-gray-400">Play back or download captured terminal session recordings saved from the SSH Terminal Record button.</span>
+                  </div>
+                  {recordings.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedPlayRecordingId(recordings[0].id);
+                        setShowRecordingsModal(true);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/30 text-xs font-semibold cursor-pointer flex items-center space-x-1.5 transition-colors"
+                      title="Open full interactive terminal session player"
+                    >
+                      <Film className="w-3.5 h-3.5" />
+                      <span>Open Player</span>
+                    </button>
+                  )}
                 </div>
                 {recordings.length === 0 ? (
                   <div className="text-[11px] text-gray-500">No session recordings stored yet.</div>
                 ) : (
                   <div className="divide-y divide-white/10 border border-white/10 rounded-xl overflow-hidden text-xs max-h-48 overflow-y-auto">
                     {recordings.map((r) => (
-                      <div key={r.id} className="px-3.5 py-2 flex items-center justify-between gap-2 bg-black/20">
+                      <div key={r.id} className="px-3.5 py-2 flex items-center justify-between gap-2 bg-black/20 hover:bg-white/[0.02] transition-colors">
                         <div>
                           <div className="text-white font-semibold">{r.title}</div>
                           <div className="text-[10px] text-gray-400 font-mono">{r.host} · {(r.bytes / 1024).toFixed(1)} KB · {r.created_at}</div>
                         </div>
-                        <button
-                          onClick={() => void handleDownloadRecording(r)}
-                          className="px-3 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-sky-300 text-[11px] font-semibold cursor-pointer shrink-0"
-                        >
-                          Download .cast
-                        </button>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedPlayRecordingId(r.id);
+                              setShowRecordingsModal(true);
+                            }}
+                            className="px-3 py-1 rounded-lg bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/30 text-[11px] font-semibold cursor-pointer flex items-center space-x-1 transition-colors"
+                            title="Play back this recording in the terminal player"
+                          >
+                            <Play className="w-3 h-3 fill-current" />
+                            <span>Play</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDownloadRecording(r)}
+                            className="px-3 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-sky-300 text-[11px] font-semibold cursor-pointer shrink-0 transition-colors"
+                            title="Download raw asciicast v2 file"
+                          >
+                            Download .cast
+                          </button>
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -3211,6 +3246,16 @@ export default function AppSettings() {
           </div>
         </div>
       )}
+      {/* Terminal Recordings Player Modal */}
+      <TerminalRecordingsModal
+        isOpen={showRecordingsModal}
+        initialSelectedId={selectedPlayRecordingId}
+        onClose={() => {
+          setShowRecordingsModal(false);
+          setSelectedPlayRecordingId(null);
+          recordingsList().then((list) => setRecordings(Array.isArray(list) ? list : [])).catch(() => {});
+        }}
+      />
     </div>
   );
 }

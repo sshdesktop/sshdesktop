@@ -2523,6 +2523,10 @@ export async function recordingsGet(id: string): Promise<string> {
   return safeInvoke<string>('recordings_get', { id }, '');
 }
 
+export async function recordingsDelete(id: string): Promise<boolean> {
+  return safeInvoke<boolean>('recordings_delete', { id }, true);
+}
+
 export async function sshRotateServerKey(
   connId: string,
   oldPublicKey?: string,

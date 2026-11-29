@@ -2995,6 +2995,21 @@ async function handleInvokeCommand(cmd, args, currentSession = null, clientIp = 
       return fs.readFileSync(castPath, 'utf8');
     }
 
+    case 'recordings_delete': {
+      const id = validateSafeToken(String(args?.id || '').trim(), /^[a-zA-Z0-9-]{8,64}$/, 'recording id');
+      const castPath = path.join(RECORDINGS_DIR, `${id}.cast`);
+      if (fs.existsSync(castPath)) {
+        try { fs.unlinkSync(castPath); } catch {}
+      }
+      const idxPath = path.join(RECORDINGS_DIR, 'index.json');
+      const list = readJsonSafe(idxPath, []);
+      if (Array.isArray(list)) {
+        const filtered = list.filter(r => r.id !== id);
+        writeJsonSafe(idxPath, filtered);
+      }
+      return { success: true };
+    }
+
     case 'ssh_rotate_server_key': {
       if (!entry) throw new Error('No active SSH connection.');
       const rawName = String(args?.filename || `id_ed25519_rot_${Date.now()}`).trim();

@@ -379,6 +379,7 @@ fn main() {
             store::audit::recordings_list,
             store::audit::recordings_save,
             store::audit::recordings_get,
+            store::audit::recordings_delete,
 
             // Browser Reverse Proxy command
             store::proxy::browser_proxy_fetch,

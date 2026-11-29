@@ -907,6 +907,24 @@ pub async fn recordings_get(id: String) -> Result<String, String> {
     fs::read_to_string(&path).map_err(|e| format!("Recording not found: {}", e))
 }
 
+#[tauri::command]
+pub async fn recordings_delete(id: String) -> Result<bool, String> {
+    let clean_id = id.trim();
+    if clean_id.is_empty() || !clean_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err("Invalid recording ID.".into());
+    }
+    let cast_path = recordings_dir().join(format!("{}.cast", clean_id));
+    let _ = fs::remove_file(cast_path);
+
+    let mut index: Vec<SessionRecordingMeta> = fs::read_to_string(recordings_index_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    index.retain(|r| r.id != clean_id);
+    let _ = fs::write(recordings_index_path(), serde_json::to_string_pretty(&index).unwrap_or_default());
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
