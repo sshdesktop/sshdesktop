@@ -100,9 +100,9 @@ async function computeContentSha256Hex(text: string): Promise<string | undefined
   }
 }
 
-import { TreeItem, getOpenFolderPaths } from './editor-tree-utils';
+import { TreeItem, getOpenFolderPaths, getAncestorFolderPaths } from './editor-tree-utils';
 export type { TreeItem };
-export { getOpenFolderPaths };
+export { getOpenFolderPaths, getAncestorFolderPaths };
 
 interface TreeContextMenuState {
   visible: boolean;
@@ -269,6 +269,15 @@ export default function CodeEditor() {
   const [projectRoot, setProjectRoot] = useState<string>(defaultUserHome);
   const [workspaceInput, setWorkspaceInput] = useState<string>(defaultUserHome);
   const [treeItems, setTreeItems] = useState<TreeItem[]>([]);
+  const treeItemsRef = useRef<TreeItem[]>([]);
+  const openFolderPathsRef = useRef<Set<string>>(new Set());
+
+  // Keep treeItemsRef and openFolderPathsRef in sync
+  useEffect(() => {
+    treeItemsRef.current = treeItems;
+    const currentOpen = getOpenFolderPaths(treeItems);
+    currentOpen.forEach(p => openFolderPathsRef.current.add(p));
+  }, [treeItems]);
   const [loadingTree, setLoadingTree] = useState(false);
   const [selectedFolder, setSelectedFolder] = useState<string>(defaultUserHome);
   const [selectedTreePath, setSelectedTreePath] = useState<string>('');
@@ -997,15 +1006,18 @@ export default function CodeEditor() {
     return [];
   }, [activeConnId]);
 
-  // Recursively loads directories, keeping previously opened subfolders expanded!
+  // Recursively loads directories, keeping previously opened subfolders expanded in parallel!
   const loadDirectoryPreservingOpen = useCallback(async (dirPath: string, openPaths: Set<string>): Promise<TreeItem[]> => {
     const items = await loadDirectory(dirPath);
-    for (const item of items) {
-      if (item.isDir && openPaths.has(item.path)) {
-        item.isOpen = true;
-        item.children = await loadDirectoryPreservingOpen(item.path, openPaths);
-      }
-    }
+    await Promise.all(
+      items.map(async (item) => {
+        const norm = item.path.length > 1 ? item.path.replace(/\/+$/, '') : item.path;
+        if (item.isDir && (openPaths.has(norm) || openPaths.has(item.path))) {
+          item.isOpen = true;
+          item.children = await loadDirectoryPreservingOpen(item.path, openPaths);
+        }
+      })
+    );
     return items;
   }, [loadDirectory]);
 
@@ -1031,30 +1043,99 @@ export default function CodeEditor() {
         return;
       }
 
-      // 2. Preserve open folders from existing tree
-      let openPaths = new Set<string>();
-      setTreeItems(prev => {
-        openPaths = getOpenFolderPaths(prev);
-        return prev;
-      });
-
-      if (additionalOpenPath) {
-        openPaths.add(additionalOpenPath);
+      // 2. Synchronously retrieve all open folder paths from persistent ref and treeItemsRef
+      const openPaths = new Set<string>();
+      if (openFolderPathsRef.current) {
+        openFolderPathsRef.current.forEach(p => {
+          openPaths.add(p);
+          if (p.length > 1) openPaths.add(p.replace(/\/+$/, ''));
+        });
+      }
+      if (treeItemsRef.current) {
+        getOpenFolderPaths(treeItemsRef.current).forEach(p => {
+          openPaths.add(p);
+          if (p.length > 1) openPaths.add(p.replace(/\/+$/, ''));
+        });
       }
 
-      // 3. Directory exists: load contents preserving open subfolders
+      // If additionalOpenPath provided, add it and all its ancestors up to workspace root
+      if (additionalOpenPath) {
+        const ancestors = getAncestorFolderPaths(additionalOpenPath, rawPath);
+        ancestors.forEach(a => {
+          openPaths.add(a);
+          if (a.length > 1) openPaths.add(a.replace(/\/+$/, ''));
+          openFolderPathsRef.current.add(a);
+        });
+      }
+
+      // 3. Directory exists: load contents preserving open subfolders in parallel
       const roots = await loadDirectoryPreservingOpen(rawPath, openPaths);
+      treeItemsRef.current = roots;
+      const refreshedOpen = getOpenFolderPaths(roots);
+      refreshedOpen.forEach(p => openFolderPathsRef.current.add(p));
+
       setTreeItems(roots);
       setProjectRoot(rawPath);
       setWorkspaceInput(rawPath);
-      setSelectedFolder(rawPath);
+      if (additionalOpenPath) {
+        setSelectedFolder(additionalOpenPath);
+      }
     } catch (err: any) {
       setError(parsePermissionError(err));
     } finally {
       setLoadingTree(false);
       setLoadingAction(null);
     }
-  }, [activeConnId, loadDirectory, loadDirectoryPreservingOpen, projectRoot]);
+  }, [activeConnId, loadDirectoryPreservingOpen, projectRoot]);
+
+  // Targeted in-place folder reload: updates only the specific folder's contents in the tree without closing any opened folders
+  const reloadSubtree = useCallback(async (targetFolderPath: string) => {
+    const rawTarget = targetFolderPath.trim();
+    if (!rawTarget) {
+      await refreshProjectTree();
+      return;
+    }
+    const normTarget = rawTarget.length > 1 ? rawTarget.replace(/\/+$/, '') : rawTarget;
+    const normRoot = projectRoot.length > 1 ? projectRoot.replace(/\/+$/, '') : projectRoot;
+
+    if (normTarget === normRoot) {
+      await refreshProjectTree();
+      return;
+    }
+
+    try {
+      const openPaths = new Set<string>();
+      openFolderPathsRef.current.forEach(p => openPaths.add(p));
+      getOpenFolderPaths(treeItemsRef.current).forEach(p => openPaths.add(p));
+      openPaths.add(normTarget);
+      openFolderPathsRef.current.add(normTarget);
+
+      // Load updated children for this specific folder
+      const newChildren = await loadDirectoryPreservingOpen(normTarget, openPaths);
+
+      setTreeItems(prev => {
+        const update = (nodes: TreeItem[]): TreeItem[] => {
+          return nodes.map(node => {
+            const nodeNorm = node.path.length > 1 ? node.path.replace(/\/+$/, '') : node.path;
+            if (nodeNorm === normTarget || node.path === normTarget) {
+              return { ...node, children: newChildren, isOpen: true, loading: false };
+            }
+            if (node.children) {
+              return { ...node, children: update(node.children) };
+            }
+            return node;
+          });
+        };
+        const updated = update(prev);
+        treeItemsRef.current = updated;
+        return updated;
+      });
+      setSelectedFolder(normTarget);
+    } catch {
+      // Fallback to refreshProjectTree if in-place subtree reload encounters any issue
+      await refreshProjectTree(undefined, targetFolderPath);
+    }
+  }, [projectRoot, refreshProjectTree, loadDirectoryPreservingOpen]);
 
   useEffect(() => {
     refreshProjectTree();
@@ -1754,7 +1835,7 @@ export default function CodeEditor() {
       }
       setShowCreateModal(null);
       setNewItemName('');
-      await refreshProjectTree(undefined, targetDir);
+      await reloadSubtree(targetDir);
     } catch (err: any) {
       setCreateModalError(parsePermissionError(err));
     } finally {
@@ -1777,8 +1858,23 @@ export default function CodeEditor() {
     try {
       await sftpRename(activeConnId, oldPath, newPath);
       setFiles(prev => prev.map(f => f.remotePath === oldPath ? { ...f, name: renameNewName.trim(), remotePath: newPath } : f));
+
+      // Update openFolderPathsRef if renamed item was an open folder
+      const oldNorm = oldPath.replace(/\/+$/, '');
+      const newNorm = newPath.replace(/\/+$/, '');
+      if (openFolderPathsRef.current.has(oldNorm)) {
+        openFolderPathsRef.current.delete(oldNorm);
+        openFolderPathsRef.current.add(newNorm);
+      }
+      for (const p of Array.from(openFolderPathsRef.current)) {
+        if (p.startsWith(`${oldNorm}/`)) {
+          openFolderPathsRef.current.delete(p);
+          openFolderPathsRef.current.add(p.replace(oldNorm, newNorm));
+        }
+      }
+
       setShowRenameModal(null);
-      await refreshProjectTree();
+      await reloadSubtree(parentDir || projectRoot);
     } catch (err: any) {
       setRenameModalError(parsePermissionError(err));
     } finally {
@@ -1803,6 +1899,14 @@ export default function CodeEditor() {
     try {
       for (const targetPath of showDeleteModal.items) {
         await sftpDelete(activeConnId, targetPath);
+        // Clean up open folders ref
+        const delNorm = targetPath.replace(/\/+$/, '');
+        openFolderPathsRef.current.delete(delNorm);
+        for (const p of Array.from(openFolderPathsRef.current)) {
+          if (p.startsWith(`${delNorm}/`)) {
+            openFolderPathsRef.current.delete(p);
+          }
+        }
       }
       // Remove deleted tabs
       const remainingTabs = files.filter(f => !showDeleteModal.items.includes(f.remotePath));
@@ -1812,8 +1916,12 @@ export default function CodeEditor() {
       }
       setSelectedTreePaths(new Set());
       setSelectedTreePath('');
+
+      const firstDel = showDeleteModal.items[0];
+      const parentDir = firstDel ? (firstDel.substring(0, firstDel.lastIndexOf('/')) || projectRoot) : projectRoot;
+
       setShowDeleteModal(null);
-      await refreshProjectTree();
+      await reloadSubtree(parentDir);
       showEditorToast(`Deleted ${showDeleteModal.items.length === 1 ? 'item' : `${showDeleteModal.items.length} items`} successfully`);
     } catch (err: any) {
       setDeleteModalError(parsePermissionError(err));
@@ -1954,7 +2062,12 @@ export default function CodeEditor() {
           : `Moved ${count} item(s) successfully`
       );
 
-      await refreshProjectTree();
+      // If cut/moved, refresh full workspace to update source & destination; if copied, reload destination subtree
+      if (clipboardItems.mode === 'cut') {
+        await refreshProjectTree(undefined, targetDir);
+      } else {
+        await reloadSubtree(targetDir);
+      }
     } catch (err: any) {
       setError(parsePermissionError(err));
     } finally {
@@ -1962,7 +2075,7 @@ export default function CodeEditor() {
       setLoadingAction(null);
       setTreeContextMenu(prev => ({ ...prev, visible: false }));
     }
-  }, [activeConnId, clipboardItems, refreshProjectTree, showEditorToast]);
+  }, [activeConnId, clipboardItems, refreshProjectTree, reloadSubtree, showEditorToast]);
 
   // ─── Git Operations (Complete VS Code Git Engine) ─────────────────
   const fetchGitData = async () => {
@@ -2248,11 +2361,27 @@ export default function CodeEditor() {
 
     if (item.isDir) {
       setSelectedFolder(item.path);
+      const willBeOpen = !item.isOpen;
+      const normPath = item.path.length > 1 ? item.path.replace(/\/+$/, '') : item.path;
+
+      if (willBeOpen) {
+        openFolderPathsRef.current.add(normPath);
+        openFolderPathsRef.current.add(item.path);
+      } else {
+        openFolderPathsRef.current.delete(normPath);
+        openFolderPathsRef.current.delete(item.path);
+        for (const p of Array.from(openFolderPathsRef.current)) {
+          if (p.startsWith(`${normPath}/`) || p.startsWith(`${item.path}/`)) {
+            openFolderPathsRef.current.delete(p);
+          }
+        }
+      }
+
       setTreeItems(prev => {
         const updateChildren = (list: TreeItem[]): TreeItem[] => {
           return list.map(node => {
             if (node.path === item.path) {
-              return { ...node, isOpen: !node.isOpen };
+              return { ...node, isOpen: willBeOpen };
             }
             if (node.children) {
               return { ...node, children: updateChildren(node.children) };
@@ -2260,10 +2389,12 @@ export default function CodeEditor() {
             return node;
           });
         };
-        return updateChildren(prev);
+        const updated = updateChildren(prev);
+        treeItemsRef.current = updated;
+        return updated;
       });
 
-      if (!item.isOpen && (!item.children || item.children.length === 0)) {
+      if (willBeOpen && (!item.children || item.children.length === 0)) {
         item.loading = true;
         setLoadingAction(`Opening folder ${item.name}...`);
         const children = await loadDirectory(item.path);
@@ -2279,7 +2410,9 @@ export default function CodeEditor() {
               return node;
             });
           };
-          return updateChildren(prev);
+          const updated = updateChildren(prev);
+          treeItemsRef.current = updated;
+          return updated;
         });
         setLoadingAction(null);
       }
