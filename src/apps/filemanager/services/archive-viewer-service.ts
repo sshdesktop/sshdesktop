@@ -289,10 +289,15 @@ export async function previewArchiveFile(
   }
 
   if (isImage) {
-    // Extract image as base64 data
+    // Extract image as base64 data (handles nested paths and leading './')
+    const pyReadImage = isZip
+      ? `python3 -c "import zipfile, sys; z=zipfile.ZipFile(sys.argv[1]); e=sys.argv[2].replace(chr(92),'/').lstrip('./').rstrip('/'); target=next((n for n in z.namelist() if n.replace(chr(92),'/').lstrip('./').rstrip('/')==e), sys.argv[2]); sys.stdout.buffer.write(z.read(target))" ${escapedArch} ${escapedEntry}`
+      : `python3 -c "import tarfile, sys; t=tarfile.open(sys.argv[1]); e=sys.argv[2].replace(chr(92),'/').lstrip('./').rstrip('/'); m=next((x for x in t.getmembers() if x.name.replace(chr(92),'/').lstrip('./').rstrip('/')==e), None); sys.stdout.buffer.write(t.extractfile(m).read() if m else b'')" ${escapedArch} ${escapedEntry}`;
+
+    const cleanEntryRel = entryPath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
     const cmd = isZip
-      ? `(unzip -p ${escapedArch} ${escapedEntry} 2>/dev/null || python3 -c "import zipfile, sys; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))" ${escapedArch} ${escapedEntry}) | head -c 5242880 | base64 -w 0`
-      : `(tar -xOf ${escapedArch} ${escapedEntry} 2>/dev/null || python3 -c "import tarfile, sys; sys.stdout.buffer.write(tarfile.open(sys.argv[1]).extractfile(sys.argv[2]).read())" ${escapedArch} ${escapedEntry}) | head -c 5242880 | base64 -w 0`;
+      ? `(unzip -p ${escapedArch} ${escapedEntry} 2>/dev/null || unzip -p ${escapedArch} './${cleanEntryRel}' 2>/dev/null || ${pyReadImage}) | head -c 5242880 | base64 -w 0`
+      : `(tar -xOf ${escapedArch} ${escapedEntry} 2>/dev/null || tar -xOf ${escapedArch} './${cleanEntryRel}' 2>/dev/null || ${pyReadImage}) | head -c 5242880 | base64 -w 0`;
 
     const res = await sshExec(connId, cmd);
     if (res.exit_code === 0 && res.stdout.trim()) {
@@ -314,10 +319,15 @@ export async function previewArchiveFile(
     }
   }
 
-  // Text/Code Preview: read up to 500 KB
+  // Text/Code Preview: read up to 500 KB (handles nested paths and leading './')
+  const cleanEntryRel = entryPath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+  const pyReadText = isZip
+    ? `python3 -c "import zipfile, sys; z=zipfile.ZipFile(sys.argv[1]); e=sys.argv[2].replace(chr(92),'/').lstrip('./').rstrip('/'); target=next((n for n in z.namelist() if n.replace(chr(92),'/').lstrip('./').rstrip('/')==e), sys.argv[2]); sys.stdout.buffer.write(z.read(target)[:500000])" ${escapedArch} ${escapedEntry}`
+    : `python3 -c "import tarfile, sys; t=tarfile.open(sys.argv[1]); e=sys.argv[2].replace(chr(92),'/').lstrip('./').rstrip('/'); m=next((x for x in t.getmembers() if x.name.replace(chr(92),'/').lstrip('./').rstrip('/')==e), None); sys.stdout.buffer.write(t.extractfile(m).read(500000) if m else b'')" ${escapedArch} ${escapedEntry}`;
+
   const textCmd = isZip
-    ? `(unzip -p ${escapedArch} ${escapedEntry} 2>/dev/null || python3 -c "import zipfile, sys; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2])[:500000])" ${escapedArch} ${escapedEntry}) | head -c 500000`
-    : `(tar -xOf ${escapedArch} ${escapedEntry} 2>/dev/null || python3 -c "import tarfile, sys; sys.stdout.buffer.write(tarfile.open(sys.argv[1]).extractfile(sys.argv[2]).read(500000))" ${escapedArch} ${escapedEntry}) | head -c 500000`;
+    ? `(unzip -p ${escapedArch} ${escapedEntry} 2>/dev/null || unzip -p ${escapedArch} './${cleanEntryRel}' 2>/dev/null || ${pyReadText}) | head -c 500000`
+    : `(tar -xOf ${escapedArch} ${escapedEntry} 2>/dev/null || tar -xOf ${escapedArch} './${cleanEntryRel}' 2>/dev/null || ${pyReadText}) | head -c 500000`;
 
   const res = await sshExec(connId, textCmd);
   if (res.exit_code === 0) {
@@ -348,7 +358,7 @@ export async function previewArchiveFile(
 }
 
 /**
- * Extract either a single entry or the entire archive into a destination directory.
+ * Extract either a single entry (file or folder and all its contents) or the entire archive into a destination directory.
  */
 export async function extractArchiveItem(
   connId: string,
@@ -363,11 +373,72 @@ export async function extractArchiveItem(
 
   let cmd = `mkdir -p ${escapedDest} && cd ${escapedDest} && `;
   if (entryPath) {
-    const escapedEntry = sq(entryPath);
+    const cleanEntry = entryPath.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+    const escapedEntry = sq(cleanEntry);
+
+    // Bulletproof Python extractor that extracts individual files as well as folders and all nested children
+    const pyExtractScript = `python3 -c "
+import sys, os
+archive = sys.argv[1]
+raw_entry = sys.argv[2]
+dest = os.path.abspath(sys.argv[3])
+os.makedirs(dest, exist_ok=True)
+
+entry = raw_entry.replace(chr(92), '/').lstrip('./').rstrip('/')
+entry_prefix = entry + '/'
+lower_arch = archive.lower()
+
+if lower_arch.endswith('.zip'):
+    import zipfile
+    with zipfile.ZipFile(archive, 'r') as z:
+        names = z.namelist()
+        matched = []
+        for n in names:
+            norm = n.replace(chr(92), '/').lstrip('./').rstrip('/')
+            norm_full = n.replace(chr(92), '/').lstrip('./')
+            if norm == entry or norm_full.startswith(entry_prefix):
+                matched.append(n)
+        if not matched:
+            for n in names:
+                norm = n.replace(chr(92), '/').rstrip('/')
+                if norm.lower() == entry.lower() or norm.lower().startswith(entry_prefix.lower()):
+                    matched.append(n)
+        if not matched:
+            sys.stderr.write(f'Item \"{entry}\" not found in archive')
+            sys.exit(1)
+        for m in matched:
+            z.extract(m, dest)
+else:
+    import tarfile
+    with tarfile.open(archive, 'r:*') as t:
+        members = t.getmembers()
+        matched = []
+        for m in members:
+            norm = m.name.replace(chr(92), '/').lstrip('./').rstrip('/')
+            norm_full = m.name.replace(chr(92), '/').lstrip('./')
+            if norm == entry or norm_full.startswith(entry_prefix):
+                matched.append(m)
+        if not matched:
+            for m in members:
+                norm = m.name.replace(chr(92), '/').rstrip('/')
+                if norm.lower() == entry.lower() or norm.lower().startswith(entry_prefix.lower()):
+                    matched.append(n)
+        if not matched:
+            sys.stderr.write(f'Item \"{entry}\" not found in archive')
+            sys.exit(1)
+        try:
+            t.extractall(dest, members=matched, filter='fully_trusted')
+        except (TypeError, AttributeError):
+            try:
+                t.extractall(dest, members=matched, filter='data')
+            except (TypeError, AttributeError):
+                t.extractall(dest, members=matched)
+" ${escapedArch} ${escapedEntry} ${escapedDest}`;
+
     if (isZip) {
-      cmd += `(unzip -o ${escapedArch} ${escapedEntry} -d ${escapedDest} || python3 -c "import zipfile, sys; zipfile.ZipFile(sys.argv[1]).extract(sys.argv[2], sys.argv[3])" ${escapedArch} ${escapedEntry} ${escapedDest})`;
+      cmd += `(unzip -o ${escapedArch} ${escapedEntry} '${cleanEntry}/*' './${cleanEntry}' './${cleanEntry}/*' -d ${escapedDest} 2>/dev/null || ${pyExtractScript})`;
     } else {
-      cmd += `(tar -xf ${escapedArch} -C ${escapedDest} ${escapedEntry} || python3 -c "import tarfile, sys; t=tarfile.open(sys.argv[1]); t.extract(t.getmember(sys.argv[2]), sys.argv[3])" ${escapedArch} ${escapedEntry} ${escapedDest})`;
+      cmd += `(tar -xf ${escapedArch} -C ${escapedDest} ${escapedEntry} './${cleanEntry}' '${cleanEntry}/*' './${cleanEntry}/*' 2>/dev/null || ${pyExtractScript})`;
     }
   } else {
     // Extract all
@@ -388,6 +459,15 @@ export async function extractArchiveItem(
   if (res.exit_code === 0) {
     return { success: true };
   } else {
+    // If standard execution failed with permission denied, retry with sudo privileges
+    const isPermErr = String(res.stderr || res.stdout).toLowerCase().includes('permission denied');
+    if (isPermErr) {
+      const sudoCmd = `sudo -n sh -c ${sq(cmd)}`;
+      const sudoRes = await sshExec(connId, sudoCmd);
+      if (sudoRes.exit_code === 0) {
+        return { success: true };
+      }
+    }
     return {
       success: false,
       error: res.stderr || res.stdout || `Extraction exited with code ${res.exit_code}`

@@ -272,24 +272,31 @@ export const ArchiveViewerModal: React.FC<ArchiveViewerModalProps> = ({
     }
   };
 
-  const handleExtractSelected = async () => {
-    if (isExtracting || !selectedEntry || !archiveFile) return;
+  const handleExtractPath = async (targetPath: string, displayName: string) => {
+    if (isExtracting || !archiveFile) return;
     setIsExtracting(true);
-    setExtractMsg(`Extracting "${selectedEntry.name}"...`);
+    setExtractMsg(`Extracting "${displayName}" to destination...`);
     try {
-      const res = await extractArchiveItem(activeConnId, archiveFullPath, selectedEntry.path, currentPath);
+      const res = await extractArchiveItem(activeConnId, archiveFullPath, targetPath, currentPath);
       if (res.success) {
-        showToast(`Extracted ${selectedEntry.name} to ${currentPath}`);
-        setExtractMsg(`Extracted "${selectedEntry.name}" successfully.`);
-        onExtractSuccess?.(selectedEntry.name);
+        showToast(`Extracted ${displayName} to ${currentPath}`);
+        setExtractMsg(`Extracted "${displayName}" successfully.`);
+        onExtractSuccess?.(displayName);
       } else {
         setExtractMsg(`Extraction failed: ${res.error}`);
+        showToast(`Extraction failed: ${res.error}`);
       }
     } catch (err: any) {
       setExtractMsg(`Error: ${err?.message || err}`);
+      showToast(`Error: ${err?.message || err}`);
     } finally {
       setIsExtracting(false);
     }
+  };
+
+  const handleExtractSelected = async () => {
+    if (!selectedEntry) return;
+    await handleExtractPath(selectedEntry.path, selectedEntry.name);
   };
 
   const handleCopyPreviewText = () => {
@@ -434,14 +441,26 @@ export const ArchiveViewerModal: React.FC<ArchiveViewerModalProps> = ({
             ))}
 
             {currentSubDir && (
-              <button
-                onClick={handleNavigateUp}
-                className="ml-2 px-2 py-0.5 rounded-md bg-white/5 hover:bg-white/15 text-gray-400 hover:text-white text-[10px] flex items-center space-x-1 cursor-pointer"
-                title="Go up one folder"
-              >
-                <ArrowUp className="w-3 h-3" />
-                <span>Up</span>
-              </button>
+              <>
+                <button
+                  onClick={handleNavigateUp}
+                  className="ml-2 px-2 py-0.5 rounded-md bg-white/5 hover:bg-white/15 text-gray-400 hover:text-white text-[10px] flex items-center space-x-1 cursor-pointer"
+                  title="Go up one folder"
+                >
+                  <ArrowUp className="w-3 h-3" />
+                  <span>Up</span>
+                </button>
+
+                <button
+                  onClick={() => handleExtractPath(currentSubDir, currentSubDir.split('/').pop() || currentSubDir)}
+                  disabled={isExtracting}
+                  className="ml-2 px-2 py-0.5 rounded-md bg-emerald-600/70 hover:bg-emerald-500 text-white text-[10px] font-semibold flex items-center space-x-1 cursor-pointer disabled:opacity-50 shrink-0 transition-colors shadow-sm"
+                  title={`Extract folder "${currentSubDir}" and all its contents`}
+                >
+                  <Download className="w-3 h-3" />
+                  <span>Extract This Folder</span>
+                </button>
+              </>
             )}
           </div>
 
@@ -551,8 +570,21 @@ export const ArchiveViewerModal: React.FC<ArchiveViewerModalProps> = ({
                         )}
                       </div>
 
-                      <div className="flex items-center space-x-3 shrink-0 text-[11px] text-gray-400">
+                      <div className="flex items-center space-x-2 shrink-0 text-[11px] text-gray-400">
                         <span>{entry.isDir ? 'Folder' : formatBytes(entry.size)}</span>
+                        {entry.isDir && (
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleExtractPath(entry.path, entry.name);
+                            }}
+                            disabled={isExtracting}
+                            className="p-1 rounded-md bg-white/5 hover:bg-emerald-600/30 hover:text-emerald-300 text-gray-400 transition-all opacity-0 group-hover:opacity-100 cursor-pointer disabled:opacity-50"
+                            title={`Extract folder "${entry.name}" and contents`}
+                          >
+                            <Download className="w-3 h-3" />
+                          </button>
+                        )}
                         {entry.isDir && viewMode === 'folder' && !searchQuery && (
                           <ChevronRight className="w-3.5 h-3.5 text-gray-500 group-hover:text-white" />
                         )}
@@ -637,13 +669,21 @@ export const ArchiveViewerModal: React.FC<ArchiveViewerModalProps> = ({
                       <span className="text-xs font-mono">Loading file preview from archive...</span>
                     </div>
                   ) : selectedEntry.isDir ? (
-                    <div className="flex-1 flex flex-col items-center justify-center p-6 text-gray-400 space-y-2 text-center">
+                    <div className="flex-1 flex flex-col items-center justify-center p-6 text-gray-400 space-y-3 text-center">
                       <FolderOpen className="w-12 h-12 text-amber-400/80" />
                       <div className="text-sm font-semibold text-white">{selectedEntry.name}</div>
                       <div className="text-xs text-gray-400 font-mono">Directory inside archive: {selectedEntry.path}</div>
-                      <div className="text-[11px] text-gray-500 pt-2">
-                        Double-click in the list or click &apos;Extract This Item&apos; to unpack this folder.
+                      <div className="text-[11px] text-gray-500">
+                        Extract this folder and all contained files and subfolders directly to the current directory.
                       </div>
+                      <button
+                        onClick={handleExtractSelected}
+                        disabled={isExtracting}
+                        className="mt-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold flex items-center space-x-1.5 shadow-md cursor-pointer transition-colors"
+                      >
+                        <Download className="w-4 h-4" />
+                        <span>Extract Folder &ldquo;{selectedEntry.name}&rdquo;</span>
+                      </button>
                     </div>
                   ) : previewData?.type === 'image' ? (
                     <div className="flex-1 flex flex-col items-center justify-center p-4 overflow-auto">
