@@ -202,7 +202,7 @@ export const LiveDeleteModal: React.FC<LiveDeleteModalProps> = ({
       const cleanDir = currentPath === '/' ? '/' : currentPath.replace(/\/+$/, '');
       const escapedItems = items.map((it) => `'${it.replace(/'/g, "'\\''")}'`).join(' ');
       // Line-buffered streaming output with fallback to elevated sudo privilege if normal user lacks write permission
-      const cmd = `cd '${cleanDir.replace(/'/g, "'\\''")}' && (stdbuf -oL -eL rm -rfv -- ${escapedItems} 2>&1 || rm -rfv -- ${escapedItems} 2>&1 || sudo -n rm -rfv -- ${escapedItems} 2>&1)`;
+      const cmd = `cd '${cleanDir.replace(/'/g, "'\\''")}' && (stdbuf -oL -eL rm -rfv -- ${escapedItems} 2>&1 || rm -rfv -- ${escapedItems} 2>&1 || sudo rm -rfv -- ${escapedItems} 2>&1)`;
 
       await sshExecStream(activeConnId, cmd, streamId);
     } catch (err: any) {

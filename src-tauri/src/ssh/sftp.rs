@@ -218,6 +218,13 @@ pub async fn sftp_list_dir(
     }
 
     if stdout.contains("Permission denied") || stdout.contains("permission denied") {
+        let (priv_out, priv_code) = crate::ssh::exec::run_cmd_priv(&state, &conn_id, &find_cmd).await;
+        if priv_code == 0 && !priv_out.is_empty() {
+            if let Some(rest) = priv_out.strip_prefix("__SSHDESKTOP_FIND__\n") {
+                return Ok(parse_structured_find_output(clean_path, rest));
+            }
+            return Ok(parse_ls_output(clean_path, &priv_out));
+        }
         return Err(format!("Permission denied: You do not have permission to access '{}'.", clean_path));
     }
 
@@ -451,6 +458,15 @@ pub async fn sftp_read_text_file(
             return Err("Text file exceeds the 8 MiB read limit.".into());
         }
         return Ok(stdout);
+    }
+    if code != 0 {
+        let (priv_out, priv_code) = crate::ssh::exec::run_cmd_priv(&state, &conn_id, &cmd).await;
+        if priv_code == 0 {
+            if priv_out.len() > 8 * 1024 * 1024 {
+                return Err("Text file exceeds the 8 MiB read limit.".into());
+            }
+            return Ok(priv_out);
+        }
     }
     Err(format!("Failed to read file '{}': {}", path, stdout.trim()))
 }

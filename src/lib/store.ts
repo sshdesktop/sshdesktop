@@ -323,6 +323,13 @@ export const useConnectionStore = create<ConnectionState>()(
         const newMap = new Map(get().connectedServers);
         newMap.set(id, { id, name: target.name || target.host, host: target.host, status: 'connected' });
 
+        // Ensure active connection in state preserves active session credentials for sudo elevation
+        set(state => ({
+          connections: state.connections.some(c => c.id === id)
+            ? state.connections.map(c => c.id === id ? { ...c, ...target } : c)
+            : [...state.connections, target]
+        }));
+
         // Invalidate stale user privilege cache for this server id
         set(state => ({
           userPrivileges: { ...state.userPrivileges, [id]: undefined as any },

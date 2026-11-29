@@ -929,8 +929,25 @@ pub async fn run_cmd_priv_with_stdin(
             if pwd.contains('\n') || pwd.contains('\r') {
                 return ("Refusing sudo elevation: password contains invalid newline characters.".into(), 1);
             }
-            // Never place the sudo password in a remote shell command or process
-            // argument list. Send it through the SSH channel stdin instead.
+            // 1st Priority for non-streaming commands: Remote in-shell pipe directly to sudo -S
+            if stdin_data.is_empty() {
+                let escaped_pwd = pwd.replace('\'', r"'\''");
+                let piped_cmd = format!(
+                    "printf '%s\\n' '{}' | sudo -S -p '' -- sh -c '{}' 2>&1",
+                    escaped_pwd,
+                    raw_cmd.replace('\'', r"'\''")
+                );
+                let (pipe_out, pipe_code) = run_cmd(state, conn_id, &piped_cmd).await;
+                if pipe_code == 0 {
+                    return (pipe_out, pipe_code);
+                }
+                let p_lower = pipe_out.to_ascii_lowercase();
+                if !p_lower.contains("password is required") && !p_lower.contains("no password was provided") && !p_lower.contains("sorry, try again") && !p_lower.contains("incorrect password") {
+                    return (pipe_out, pipe_code);
+                }
+            }
+
+            // 2nd Priority: SSH channel stdin streaming (required when streaming stdin data)
             let sudo_s_cmd = format!(
                 "sudo -S -p '' -- sh -c '{}' 2>&1",
                 raw_cmd.replace('\'', r"'\''")

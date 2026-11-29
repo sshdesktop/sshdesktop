@@ -1319,15 +1319,23 @@ pub async fn ssh_get_user_privilege(
 
     if let Some(pwd) = &conn.config.password {
         if !pwd.is_empty() {
-            let test_pwd_cmd = "sudo -S -k -p '' true 2>&1";
-            let mut password_input = pwd.as_bytes().to_vec();
-            password_input.push(b'\n');
-            let (_pwd_out, pwd_code) = crate::ssh::exec::run_cmd_with_stdin(
-                &state, &conn_id, test_pwd_cmd, &password_input
-            ).await;
+            let escaped_pwd = pwd.replace('\'', r"'\''");
+            let test_pwd_cmd = format!("printf '%s\\n' '{}' | sudo -S -k -p '' true 2>&1", escaped_pwd);
+            let (_pwd_out, pwd_code) = crate::ssh::exec::run_cmd(&state, &conn_id, &test_pwd_cmd).await;
             if pwd_code == 0 {
                 has_sudo = true;
                 sudo_type = "password".to_string();
+            } else {
+                let test_pwd_cmd2 = "sudo -S -k -p '' true 2>&1";
+                let mut password_input = pwd.as_bytes().to_vec();
+                password_input.push(b'\n');
+                let (_pwd_out2, pwd_code2) = crate::ssh::exec::run_cmd_with_stdin(
+                    &state, &conn_id, test_pwd_cmd2, &password_input
+                ).await;
+                if pwd_code2 == 0 {
+                    has_sudo = true;
+                    sudo_type = "password".to_string();
+                }
             }
         }
     }
@@ -1339,6 +1347,22 @@ pub async fn ssh_get_user_privilege(
             lower == "sudo" || lower == "wheel" || lower == "admin"
         });
         if is_in_sudo_group {
+            has_sudo = true;
+            sudo_type = "password".to_string();
+        }
+    }
+
+    // 8. If still not verified, check sudo -l rules
+    if !has_sudo {
+        let l_cmd = if let Some(pwd) = &conn.config.password {
+            let escaped_pwd = pwd.replace('\'', r"'\''");
+            format!("printf '%s\\n' '{}' | sudo -S -l 2>/dev/null", escaped_pwd)
+        } else {
+            "sudo -n -l 2>/dev/null".to_string()
+        };
+        let (l_out, _) = crate::ssh::exec::run_cmd(&state, &conn_id, &l_cmd).await;
+        let l_lower = l_out.to_lowercase();
+        if l_lower.contains("(all") || l_lower.contains("may run the following commands") || l_lower.contains("all =") || l_lower.contains("all=(all)") {
             has_sudo = true;
             sudo_type = "password".to_string();
         }

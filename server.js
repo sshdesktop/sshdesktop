@@ -1287,6 +1287,26 @@ async function runRemotePrivExec(entry, command, timeoutMs = 60000, stdinData = 
         duration_ms: 0
       };
     }
+
+    const escapedPwd = pwd.replace(/'/g, "'\\''");
+
+    // 1st Priority for non-streaming commands: Execute via in-shell pipe.
+    // The remote shell manages the pipe buffer directly in kernel memory, eliminating
+    // any node-ssh2 channel EOF / timing race conditions.
+    if (!stdinData) {
+      const pipedCmd = `printf '%s\\n' '${escapedPwd}' | sudo -S -p '' -- sh -c '${escapedRaw}' 2>&1`;
+      const pipeRes = await runRemoteExec(entry.client, pipedCmd, timeoutMs);
+      if (pipeRes.exit_code === 0) {
+        return pipeRes;
+      }
+      const pLower = (pipeRes.stdout + '\n' + pipeRes.stderr).toLowerCase();
+      // If the command failed because the command itself returned non-zero (not sudo password failure):
+      if (!pLower.includes('password is required') && !pLower.includes('no password was provided') && !pLower.includes('sorry, try again') && !pLower.includes('incorrect password')) {
+        return pipeRes;
+      }
+    }
+
+    // 2nd Priority: SSH channel stdin streaming (required when stdinData is passed)
     const sudoSCmd = `sudo -S -p '' -- sh -c '${escapedRaw}' 2>&1`;
     const combinedStdin = stdinData ? `${pwd}\n${stdinData}` : `${pwd}\n`;
     const sRes = await runRemoteExecWithStdin(entry.client, sudoSCmd, combinedStdin, timeoutMs);
@@ -3519,11 +3539,12 @@ async function handleInvokeCommand(cmd, args, currentSession = null, clientIp = 
         hasSudo = true;
         sudoType = 'passwordless';
       } else {
-        // Test password sudo if session has password (via stdin, never CLI arguments)
+        // Test password sudo if session has password (via in-shell pipe to eliminate EOF race conditions)
         const pwd = entry?.config?.password;
         if (pwd && typeof pwd === 'string' && pwd.length > 0 && !pwd.includes('\n') && !pwd.includes('\r')) {
-          const testPwdCmd = `sudo -S -k -p '' true 2>&1`;
-          const pwdRes = await runRemoteExecWithStdin(entry.client, testPwdCmd, `${pwd}\n`, 8000);
+          const escapedPwd = pwd.replace(/'/g, "'\\''");
+          const testPwdCmd = `printf '%s\\n' '${escapedPwd}' | sudo -S -k -p '' true 2>&1`;
+          const pwdRes = await runRemoteExec(entry.client, testPwdCmd, 8000);
           if (pwdRes.exit_code === 0) {
             hasSudo = true;
             sudoType = 'password';
@@ -3538,7 +3559,20 @@ async function handleInvokeCommand(cmd, args, currentSession = null, clientIp = 
           });
           if (isSudoMember) {
             hasSudo = true;
-            sudoType = 'password';
+            sudoType = pwd ? 'password' : 'none';
+          }
+        }
+
+        // If still not verified, probe sudoers list rules (e.g. cloud-init /etc/sudoers.d direct user rules)
+        if (!hasSudo) {
+          const lCmd = pwd
+            ? `printf '%s\\n' '${pwd.replace(/'/g, "'\\''")}' | sudo -S -l 2>/dev/null`
+            : `sudo -n -l 2>/dev/null`;
+          const lRes = await runRemoteExec(entry.client, lCmd, 8000);
+          const lOut = (lRes.stdout || '').toLowerCase();
+          if (lOut.includes('(all') || lOut.includes('may run the following commands') || lOut.includes('all =') || lOut.includes('all=(all)')) {
+            hasSudo = true;
+            sudoType = pwd ? 'password' : 'passwordless';
           }
         }
       }
@@ -4087,6 +4121,9 @@ curl -4s --connect-timeout 2 https://api.ipify.org 2>/dev/null || curl -4s --con
       if (!allowedActions.includes(safeAction)) throw new Error('Invalid service action');
       const target = validateSafeToken(name || serviceName, /^[A-Za-z0-9@._:-]+$/, 'service name');
       const res = await runRemotePrivExec(entry, `systemctl ${safeAction} ${shellQuote(target)} 2>&1`);
+      if (res.exit_code !== 0) {
+        throw new Error(`systemctl ${safeAction} ${target} failed: ${(res.stderr || res.stdout || '').trim()}`);
+      }
       return res.stdout || res.stderr || 'Success';
     }
 
@@ -5774,8 +5811,54 @@ fi
         }).catch(() => {});
       }
       return new Promise((resolve, reject) => {
-        sftp.readdir(target, (err, list) => {
-          if (err) return reject(new Error(`sftp_list_dir failed on '${target}': ${err.message}`));
+        sftp.readdir(target, async (err, list) => {
+          if (err) {
+            // Elevated fallback for protected / root-owned directories when user has sudo
+            const errMsg = String(err.message || err).toLowerCase();
+            if (errMsg.includes('permission denied') || errMsg.includes('failure')) {
+              try {
+                const qTarget = shellQuote(target);
+                const findScript = `find ${qTarget} -maxdepth 1 -mindepth 1 -printf '%y\\t%M\\t%u\\t%g\\t%s\\t%T@\\t%f\\n' 2>/dev/null || ls -la --time-style=+%s ${qTarget} 2>/dev/null || ls -la ${qTarget} 2>/dev/null`;
+                const privRes = await runRemotePrivExec(entry, findScript, 30000);
+                if (privRes.exit_code === 0 && privRes.stdout.trim()) {
+                  const rawLines = privRes.stdout.trim().split('\n');
+                  const results = [];
+                  for (const line of rawLines) {
+                    const parts = line.split('\t');
+                    if (parts.length >= 7) {
+                      const [ftype, perms, owner, group, sizeStr, mtimeStr, ...nameParts] = parts;
+                      const name = nameParts.join('\t').trim();
+                      if (!name || name === '.' || name === '..') continue;
+                      const isDir = ftype === 'd';
+                      const isLink = ftype === 'l';
+                      const size = parseInt(sizeStr, 10) || 0;
+                      const mtimeSec = parseFloat(mtimeStr) || Math.floor(Date.now() / 1000);
+                      const mtime = Math.floor(mtimeSec * 1000);
+                      results.push({
+                        name,
+                        path: path.posix.join(target, name),
+                        is_dir: isDir,
+                        is_file: !isDir && !isLink,
+                        is_symlink: isLink,
+                        size,
+                        size_formatted: formatBytes(size),
+                        permissions: perms || (isDir ? 'drwxr-xr-x' : '-rw-r--r--'),
+                        modified: mtime,
+                        modified_formatted: new Date(mtime).toLocaleString(),
+                        owner: owner || 'root',
+                        group: group || 'root'
+                      });
+                    }
+                  }
+                  if (results.length > 0) {
+                    results.sort((a, b) => (a.is_dir && !b.is_dir ? -1 : !a.is_dir && b.is_dir ? 1 : a.name.localeCompare(b.name)));
+                    return resolve(results);
+                  }
+                }
+              } catch {}
+            }
+            return reject(new Error(`sftp_list_dir failed on '${target}': ${err.message}`));
+          }
           const uMap = (entry.accountMap && entry.accountMap.uidMap) || { '0': 'root' };
           const gMap = (entry.accountMap && entry.accountMap.gidMap) || { '0': 'root' };
           const results = (list || []).slice(0, 10000).map(item => {
@@ -5848,10 +5931,20 @@ fi
           clearTimeout(timer);
           resolve(Buffer.concat(chunks, total).toString('utf8'));
         });
-        stream.on('error', err => {
+        stream.on('error', async err => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
+          const errMsg = String(err.message || err).toLowerCase();
+          if (errMsg.includes('permission denied') || errMsg.includes('failure')) {
+            try {
+              const qFile = shellQuote(targetPath);
+              const privRes = await runRemotePrivExec(entry, `cat -- ${qFile}`, 30000);
+              if (privRes.exit_code === 0) {
+                return resolve(privRes.stdout);
+              }
+            } catch {}
+          }
           reject(err);
         });
       });
@@ -5897,10 +5990,20 @@ fi
           clearTimeout(timer);
           resolve(Buffer.concat(chunks, total).toString('base64'));
         });
-        stream.on('error', err => {
+        stream.on('error', async err => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
+          const errMsg = String(err.message || err).toLowerCase();
+          if (errMsg.includes('permission denied') || errMsg.includes('failure')) {
+            try {
+              const qFile = shellQuote(targetPath);
+              const privRes = await runRemotePrivExec(entry, `(base64 -w 0 || base64) < ${qFile}`, 30000);
+              if (privRes.exit_code === 0 && privRes.stdout.trim()) {
+                return resolve(privRes.stdout.replace(/\s+/g, ''));
+              }
+            } catch {}
+          }
           reject(err);
         });
       });

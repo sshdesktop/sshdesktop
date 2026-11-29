@@ -13,11 +13,11 @@ export default function PermissionAlertBanner({
   customMessage,
   className = '',
 }: PermissionAlertBannerProps) {
-  const { hasSudo, isRoot, username, uid } = useUserPrivilege();
+  const { hasSudo, isRoot, username, uid, userPrivilege, isLoading } = useUserPrivilege();
   const [showHelp, setShowHelp] = useState(false);
 
-  // If user is root or has sudo, do not show this banner
-  if (hasSudo || isRoot) {
+  // If user is root, has sudo, or privilege is currently being resolved from remote server, do not show banner
+  if (hasSudo || isRoot || !userPrivilege || isLoading) {
     return null;
   }
 
