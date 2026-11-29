@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Folder, Archive, FileText, HardDrive, FileCode, Download, Terminal, X, Copy, RefreshCw } from 'lucide-react';
 import { RemoteFile, getFileKind } from '../types';
 import { sftpChmod, sftpFolderSize, sftpListDir } from '../../../lib/tauri-bridge';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface GetInfoModalProps {
   isOpen?: boolean;
@@ -74,16 +75,12 @@ export const GetInfoModal: React.FC<GetInfoModalProps> = ({
     }
   }, [getInfoTarget, targetPath, activeConnId]);
 
-  if (isOpen === false || !getInfoTarget) return null;
+  if (!isOpen || !getInfoTarget) return null;
 
   return (
-    <div 
-      className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-in fade-in duration-150"
-      onClick={onClose}
-    >
+    <PortalModal isOpen={Boolean(getInfoTarget)} onClose={onClose}>
       <div 
         className="bg-[#1e1e2e]/98 border border-white/20 rounded-3xl w-full max-w-md shadow-2xl overflow-hidden flex flex-col text-xs font-sans max-h-[88vh]"
-        onClick={e => e.stopPropagation()}
       >
         {/* macOS Window Chrome Header */}
         <div className="flex items-center justify-between px-4 py-2.5 bg-[#14141e]/90 border-b border-white/10 shrink-0">
@@ -312,6 +309,6 @@ export const GetInfoModal: React.FC<GetInfoModalProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </PortalModal>
   );
 };

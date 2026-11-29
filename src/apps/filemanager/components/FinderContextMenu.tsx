@@ -29,6 +29,7 @@ interface FinderContextMenuProps {
   onChmod?: (file: RemoteFile) => void;
   onChown?: (file: RemoteFile) => void;
   onCalculateFolderSize?: (folderName: string) => void;
+  onBrowseArchive?: (file: RemoteFile) => void;
   onExtract: (file: RemoteFile) => void;
   onCompress: (type: 'zip' | 'tar.gz') => void;
   onDelete: () => void;
@@ -61,6 +62,7 @@ export const FinderContextMenu: React.FC<FinderContextMenuProps> = ({
   onChmod,
   onChown,
   onCalculateFolderSize,
+  onBrowseArchive,
   onExtract,
   onCompress,
   onDelete,
@@ -232,20 +234,35 @@ export const FinderContextMenu: React.FC<FinderContextMenuProps> = ({
             </div>
           )}
 
-          {/* Extract archive option */}
+          {/* Archive options */}
           {(contextMenu.file.name.endsWith('.tar.gz') || 
             contextMenu.file.name.endsWith('.tgz') || 
             contextMenu.file.name.endsWith('.tar.bz2') || 
+            contextMenu.file.name.endsWith('.tbz2') || 
+            contextMenu.file.name.endsWith('.tar.xz') || 
+            contextMenu.file.name.endsWith('.txz') || 
             contextMenu.file.name.endsWith('.tar') || 
             contextMenu.file.name.endsWith('.zip') || 
+            contextMenu.file.name.endsWith('.7z') || 
             contextMenu.file.name.endsWith('.gz')) && (
-            <div 
-              onClick={() => { onExtract(contextMenu.file!); onClose(); }}
-              className="px-3.5 py-1.5 hover:bg-emerald-600 hover:text-white flex items-center space-x-2 cursor-pointer font-medium text-emerald-300"
-            >
-              <PackageOpen className="w-3.5 h-3.5" />
-              <span>Extract Archive Here</span>
-            </div>
+            <>
+              {onBrowseArchive && (
+                <div 
+                  onClick={() => { onBrowseArchive(contextMenu.file!); onClose(); }}
+                  className="px-3.5 py-1.5 hover:bg-blue-600 hover:text-white flex items-center space-x-2 cursor-pointer font-medium text-blue-300"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>Browse Archive Contents</span>
+                </div>
+              )}
+              <div 
+                onClick={() => { onExtract(contextMenu.file!); onClose(); }}
+                className="px-3.5 py-1.5 hover:bg-emerald-600 hover:text-white flex items-center space-x-2 cursor-pointer font-medium text-emerald-300"
+              >
+                <PackageOpen className="w-3.5 h-3.5" />
+                <span>Extract Archive Here</span>
+              </div>
+            </>
           )}
 
           {/* Compress options */}

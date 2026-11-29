@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import { Play, X, AlertCircle, RefreshCw, Sparkles } from 'lucide-react';
 import { DockerCommandSnippet } from './DockerCodeViewer';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface DockerRunModalProps {
   isOpen: boolean;
@@ -87,7 +88,7 @@ export const DockerRunModal: React.FC<DockerRunModalProps> = ({
   }, [image, name, ports, restart, volumes, env, memoryLimit, cpuLimit, pidsLimit]);
 
   return (
-    <div className="fixed inset-0 bg-black/70 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-200">
+    <PortalModal isOpen={isOpen} onClose={onClose}>
       <div className="bg-[#1c1d2e] border border-white/20 rounded-3xl w-full max-w-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
         {/* Modal Header */}
         <div className="px-6 py-4 bg-[#141422] border-b border-white/10 flex items-center justify-between shrink-0">
@@ -270,6 +271,6 @@ export const DockerRunModal: React.FC<DockerRunModalProps> = ({
           </div>
         </form>
       </div>
-    </div>
+    </PortalModal>
   );
 };

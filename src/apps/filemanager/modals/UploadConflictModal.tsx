@@ -1,5 +1,6 @@
 import React, { useEffect } from 'react';
 import { AlertTriangle, Copy, ArrowRight, X, FileCheck, CheckCircle2 } from 'lucide-react';
+import { PortalModal } from '../../../components/PortalModal';
 
 export interface UploadConflictModalProps {
   isOpen: boolean;
@@ -32,13 +33,9 @@ export const UploadConflictModal: React.FC<UploadConflictModalProps> = ({
   if (!isOpen || conflictingNames.length === 0) return null;
 
   return (
-    <div 
-      className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-in fade-in duration-150"
-      onClick={onCancel}
-    >
+    <PortalModal isOpen={isOpen && conflictingNames.length > 0} onClose={onCancel}>
       <div 
         className="bg-[#1e1e2e]/98 border border-white/20 rounded-3xl w-full max-w-md p-6 shadow-2xl flex flex-col space-y-4 text-xs font-sans"
-        onClick={e => e.stopPropagation()}
       >
         <div className="flex items-center justify-between pb-2 border-b border-white/10">
           <div className="flex items-center space-x-2 text-amber-400 font-bold text-sm">
@@ -133,6 +130,6 @@ export const UploadConflictModal: React.FC<UploadConflictModalProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </PortalModal>
   );
 };

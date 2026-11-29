@@ -28,6 +28,8 @@ import { LiveTransferModal } from './modals/LiveTransferModal';
 import { LiveArchiveModal } from './modals/LiveArchiveModal';
 import { LiveDeleteModal } from './modals/LiveDeleteModal';
 import { PackageInstallModal } from './modals/PackageInstallModal';
+import { ArchiveViewerModal } from './modals/ArchiveViewerModal';
+import { isArchiveFilename } from './services/archive-viewer-service';
 import { QuickLookModal } from './modals/QuickLookModal';
 import { GetInfoModal } from './modals/GetInfoModal';
 import { UploadConflictModal } from './modals/UploadConflictModal';
@@ -214,6 +216,8 @@ export const FileManager: React.FC = () => {
     isOpen: false,
     mode: 'compress',
   });
+
+  const [archiveViewerFile, setArchiveViewerFile] = useState<RemoteFile | null>(null);
 
   const [uploadConflictState, setUploadConflictState] = useState<{
     isOpen: boolean;
@@ -704,6 +708,8 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
       setSearch('');
       setOpeningFolder(f.name);
       navigateTo(targetPath);
+    } else if (isArchiveFilename(f.name)) {
+      setArchiveViewerFile(f);
     } else if (
       f.name.toLowerCase().endsWith('.deb') ||
       f.name.toLowerCase().endsWith('.rpm') ||
@@ -2411,6 +2417,7 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
         onChmod={handleChmod}
         onChown={handleChown}
         onCalculateFolderSize={calculateFolderSize}
+        onBrowseArchive={(file) => setArchiveViewerFile(file)}
         onExtract={handleExtractArchive}
         onCompress={handleCreateTar}
         onDelete={handleDeleteSelected}
@@ -2639,6 +2646,20 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
           setUploadConflictState({ isOpen: false, files: [], conflicts: [] });
           if (localFileInputRef.current) localFileInputRef.current.value = '';
         }}
+      />
+
+      {/* Archive Explorer & File Preview Modal */}
+      <ArchiveViewerModal
+        isOpen={Boolean(archiveViewerFile)}
+        onClose={() => setArchiveViewerFile(null)}
+        archiveFile={archiveViewerFile}
+        activeConnId={activeConnId}
+        currentPath={currentPath}
+        onExtractSuccess={async () => {
+          dirCache.current.delete(currentPath);
+          await loadDirectory(currentPath, true);
+        }}
+        showToast={showToast}
       />
     </div>
   );

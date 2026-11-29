@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { FileCode, Download, Copy, Check, Music, Video, FileText, X } from 'lucide-react';
 import { RemoteFile } from '../types';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface QuickLookModalProps {
   quickLookFile: RemoteFile | null;
@@ -28,13 +29,9 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
   if (!quickLookFile) return null;
 
   return (
-    <div 
-      className="fixed inset-0 bg-black/60 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-150"
-      onClick={onClose}
-    >
+    <PortalModal isOpen={!!quickLookFile} onClose={onClose}>
       <div 
-        className="bg-[#1e1e2e]/95 border border-white/20 rounded-3xl w-full max-w-3xl h-[560px] flex flex-col shadow-2xl overflow-hidden"
-        onClick={e => e.stopPropagation()}
+        className="bg-[#1e1e2e]/95 border border-white/20 rounded-3xl w-full max-w-3xl h-[560px] max-h-[90vh] flex flex-col shadow-2xl overflow-hidden"
       >
         {/* Quick Look Header */}
         <div className="flex items-center justify-between px-4 py-3 bg-[#14141e]/90 border-b border-white/10 shrink-0">
@@ -153,6 +150,6 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
           </div>
         </div>
       </div>
-    </div>
+    </PortalModal>
   );
 };

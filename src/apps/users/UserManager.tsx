@@ -18,6 +18,7 @@ import { useUserPrivilege } from '../../lib/permissions';
 import PermissionAlertBanner from '../../components/PermissionAlertBanner';
 import PermissionAlertModal from '../../components/PermissionAlertModal';
 import { PortalContextMenu } from '../../components/PortalContextMenu';
+import { PortalModal } from '../../components/PortalModal';
 import { notifySuccess, notifyError } from '../../components/alert-utils';
 
 interface UserEntry {
@@ -1380,7 +1381,7 @@ export default function UserManager() {
 
       {/* Add User Modal */}
       {showAddModal && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-150">
+        <PortalModal isOpen={showAddModal} onClose={() => setShowAddModal(false)}>
           <form onSubmit={handleAddUser} className="bg-[#181a2c] border border-white/15 rounded-3xl w-full max-w-md p-6 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between pb-2 border-b border-white/10">
               <h3 className="font-bold text-base text-white">Create New Remote User</h3>
@@ -1464,12 +1465,12 @@ export default function UserManager() {
               </button>
             </div>
           </form>
-        </div>
+        </PortalModal>
       )}
 
       {/* Add Group Modal */}
       {showAddGroupModal && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-150">
+        <PortalModal isOpen={showAddGroupModal} onClose={() => { setShowAddGroupModal(false); setAddGroupError(null); }}>
           <form onSubmit={handleCreateGroup} className="bg-[#181a2c] border border-white/15 rounded-3xl w-full max-w-sm p-6 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between pb-2 border-b border-white/10">
               <h3 className="font-bold text-base text-white">Create New Group</h3>
@@ -1516,12 +1517,12 @@ export default function UserManager() {
               </button>
             </div>
           </form>
-        </div>
+        </PortalModal>
       )}
 
       {/* Set Password Modal */}
       {passwordModalUser && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-150">
+        <PortalModal isOpen={!!passwordModalUser} onClose={() => setPasswordModalUser(null)}>
           <form onSubmit={handleSetPassword} className="bg-[#181a2c] border border-white/15 rounded-3xl w-full max-w-sm p-6 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between pb-2 border-b border-white/10">
               <div className="flex items-center space-x-2 text-white font-bold text-sm">
@@ -1579,12 +1580,12 @@ export default function UserManager() {
               </button>
             </div>
           </form>
-        </div>
+        </PortalModal>
       )}
 
       {/* Manage Groups Modal */}
       {groupModalUser && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-150">
+        <PortalModal isOpen={!!groupModalUser} onClose={() => setGroupModalUser(null)}>
           <div className="bg-[#181a2c] border border-white/15 rounded-3xl w-full max-w-md p-6 space-y-4 shadow-2xl flex flex-col max-h-[85vh]">
             <div className="flex items-center justify-between pb-2 border-b border-white/10">
               <div className="flex items-center space-x-2 text-white font-bold text-sm">
@@ -1678,12 +1679,16 @@ export default function UserManager() {
               </button>
             </div>
           </div>
-        </div>
+        </PortalModal>
       )}
 
       {/* Edit Group Modal (Add / Remove Users) */}
       {editGroupModal && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-150">
+        <PortalModal isOpen={!!editGroupModal} onClose={() => {
+          setEditGroupModal(null);
+          setEditGroupError(null);
+          setSelectedUserToAdd('');
+        }}>
           <div className="bg-[#181a2c] border border-white/15 rounded-3xl w-full max-w-lg p-6 space-y-4 shadow-2xl flex flex-col max-h-[85vh]">
             <div className="flex items-center justify-between pb-3 border-b border-white/10">
               <div className="flex items-center space-x-2.5">
@@ -1809,7 +1814,7 @@ export default function UserManager() {
               </button>
             </div>
           </div>
-        </div>
+        </PortalModal>
       )}
 
       {/* Clamped Portal Context Menu */}
@@ -2022,7 +2027,7 @@ export default function UserManager() {
 
       {/* Confirmation Alert Modal (Delete User, Delete Group, and Kick Session) */}
       {confirmModal && confirmModal.isOpen && (
-        <div className="fixed inset-0 bg-black/65 backdrop-blur-md z-50 flex items-center justify-center p-4 animate-in fade-in duration-150">
+        <PortalModal isOpen={confirmModal.isOpen} onClose={() => setConfirmModal(null)}>
           <div className="bg-[#181a2c] border border-white/15 rounded-3xl w-full max-w-md p-6 space-y-4 shadow-2xl animate-in zoom-in-95 duration-150">
             {/* Header */}
             <div className="flex items-center justify-between pb-3 border-b border-white/10">
@@ -2079,7 +2084,7 @@ export default function UserManager() {
               </button>
             </div>
           </div>
-        </div>
+        </PortalModal>
       )}
 
       {/* Permission Denied Alert Modal */}

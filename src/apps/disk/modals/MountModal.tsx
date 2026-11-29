@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { X, ArrowUpRight, Sliders, CheckCircle2, AlertCircle, HardDrive, Bookmark } from 'lucide-react';
 import { BlockDeviceInfo, diskMount, diskRemount } from '../../../lib/tauri-bridge';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface MountModalProps {
   partition: BlockDeviceInfo;
@@ -73,7 +74,7 @@ export default function MountModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-150">
+    <PortalModal isOpen={Boolean(partition)} onClose={onClose}>
       <div className="bg-[#181825]/95 border border-white/20 rounded-3xl max-w-md w-full shadow-2xl p-6 space-y-5">
         {/* Header */}
         <div className="flex items-center justify-between pb-3 border-b border-white/10">
@@ -215,6 +216,6 @@ export default function MountModal({
           </div>
         </form>
       </div>
-    </div>
+    </PortalModal>
   );
 }

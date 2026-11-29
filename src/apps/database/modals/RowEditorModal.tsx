@@ -12,6 +12,7 @@ import Editor from '@monaco-editor/react';
 import { DbEngine, ColumnDefinition } from '../types';
 import { escapeSqlIdentifier, escapeSqlLiteral } from '../database-utils';
 import { dbExecuteQuery, mongodbInsertDocument } from '../../../lib/tauri-bridge';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface RowEditorModalProps {
   isOpen: boolean;
@@ -243,7 +244,7 @@ export const RowEditorModal: React.FC<RowEditorModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-md flex items-center justify-center p-4">
+    <PortalModal isOpen={isOpen} onClose={onClose}>
       <div className="bg-[#1e1e2e]/95 border border-white/10 rounded-2xl shadow-2xl w-full max-w-2xl overflow-hidden flex flex-col max-h-[90vh] animate-in fade-in zoom-in duration-150">
         
         {/* Header */}
@@ -411,6 +412,6 @@ export const RowEditorModal: React.FC<RowEditorModalProps> = ({
         </div>
 
       </div>
-    </div>
+    </PortalModal>
   );
 };

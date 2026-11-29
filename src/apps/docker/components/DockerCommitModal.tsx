@@ -2,6 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { GitCommit, X, Loader2, Sparkles } from 'lucide-react';
 import { ContainerItem } from '../types';
 import { DockerCommandSnippet } from './DockerCodeViewer';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface DockerCommitModalProps {
   container: ContainerItem | null;
@@ -38,7 +39,7 @@ export const DockerCommitModal: React.FC<DockerCommitModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-md flex items-center justify-center p-4">
+    <PortalModal isOpen={!!container} onClose={onClose}>
       <div className="bg-[#1e1e2e] border border-white/15 rounded-3xl w-full max-w-md overflow-hidden shadow-2xl animate-in zoom-in-95 duration-200">
         <div className="px-6 py-4 bg-[#14141e] border-b border-white/10 flex items-center justify-between">
           <div className="flex items-center space-x-2.5">
@@ -161,6 +162,6 @@ export const DockerCommitModal: React.FC<DockerCommitModalProps> = ({
           </div>
         </form>
       </div>
-    </div>
+    </PortalModal>
   );
 };

@@ -1,6 +1,7 @@
 import React from 'react';
 import { Download, X, RefreshCw, ArrowDownToLine, Sparkles } from 'lucide-react';
 import { DockerCommandSnippet } from './DockerCodeViewer';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface DockerPullModalProps {
   isOpen: boolean;
@@ -28,7 +29,7 @@ export const DockerPullModal: React.FC<DockerPullModalProps> = ({
   const pullCommand = `docker pull ${pullImageInput.trim() || 'nginx:latest'}`;
 
   return (
-    <div className="fixed inset-0 bg-black/70 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-200">
+    <PortalModal isOpen={isOpen} onClose={onClose}>
       <div className="bg-[#1c1d2e] border border-white/20 rounded-3xl w-full max-w-xl shadow-2xl overflow-hidden flex flex-col">
         {/* Modal Header */}
         <div className="px-6 py-4 bg-[#141422] border-b border-white/10 flex items-center justify-between">
@@ -138,6 +139,6 @@ export const DockerPullModal: React.FC<DockerPullModalProps> = ({
           )}
         </div>
       </div>
-    </div>
+    </PortalModal>
   );
 };

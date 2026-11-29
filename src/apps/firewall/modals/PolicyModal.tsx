@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { X, Sliders, Shield, AlertCircle, AlertTriangle } from 'lucide-react';
 import { firewallSetDefaultPolicy } from '../../../lib/tauri-bridge';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface PolicyModalProps {
   connId: string;
@@ -39,7 +40,7 @@ export default function PolicyModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-150">
+    <PortalModal isOpen={true} onClose={onClose}>
       <div className="bg-[#181825]/95 border border-white/20 rounded-3xl max-w-md w-full shadow-2xl p-6 space-y-4">
         <div className="flex items-center justify-between pb-3 border-b border-white/10">
           <div className="flex items-center space-x-3">
@@ -108,6 +109,6 @@ export default function PolicyModal({
           </div>
         </form>
       </div>
-    </div>
+    </PortalModal>
   );
 }

@@ -36,6 +36,7 @@ import {
   testSslDiagnostics,
 } from './certbot-service';
 import { notifySuccess, notifyError } from '../../components/alert-utils';
+import { PortalModal } from '../../components/PortalModal';
 
 export default function SslManager() {
   const activeConnectionId = useConnectionStore(s => s.activeConnectionId);
@@ -1950,11 +1951,11 @@ export default function SslManager() {
       </div>
 
       {/* MODAL 1: Inspect Certificate (X.509) */}
-      {selectedCertForInspect && (
-        <div 
-          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-md flex items-center justify-center p-6 animate-in fade-in"
-          onClick={() => setSelectedCertForInspect(null)}
-        >
+      <PortalModal
+        isOpen={Boolean(selectedCertForInspect)}
+        onClose={() => setSelectedCertForInspect(null)}
+      >
+        {selectedCertForInspect && (
           <div 
             className="bg-[#181825] border border-white/20 rounded-3xl w-full max-w-2xl p-6 shadow-2xl space-y-4 max-h-[85vh] flex flex-col"
             onClick={e => e.stopPropagation()}
@@ -1987,15 +1988,15 @@ export default function SslManager() {
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </PortalModal>
 
       {/* MODAL 2: View Public PEM Content */}
-      {selectedCertForPem && (
-        <div 
-          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-md flex items-center justify-center p-6 animate-in fade-in"
-          onClick={() => setSelectedCertForPem(null)}
-        >
+      <PortalModal
+        isOpen={Boolean(selectedCertForPem)}
+        onClose={() => setSelectedCertForPem(null)}
+      >
+        {selectedCertForPem && (
           <div 
             className="bg-[#181825] border border-white/20 rounded-3xl w-full max-w-xl p-6 shadow-2xl space-y-4 max-h-[85vh] flex flex-col"
             onClick={e => e.stopPropagation()}
@@ -2038,15 +2039,15 @@ export default function SslManager() {
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </PortalModal>
 
       {/* MODAL 3: Delete / Revoke Confirmation */}
-      {certToDelete && (
-        <div 
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-6 animate-in fade-in"
-          onClick={() => setCertToDelete(null)}
-        >
+      <PortalModal
+        isOpen={Boolean(certToDelete)}
+        onClose={() => setCertToDelete(null)}
+      >
+        {certToDelete && (
           <div 
             className="bg-[#181825] border border-white/20 rounded-3xl w-full max-w-md p-6 shadow-2xl space-y-4"
             onClick={e => e.stopPropagation()}
@@ -2103,15 +2104,15 @@ export default function SslManager() {
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </PortalModal>
 
       {/* MODAL 4: Target Web Server / Plugin Missing Modal (Only asked when user selects that webserver) */}
-      {missingDepModal && (
-        <div 
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-200"
-          onClick={() => !installingComponent && setMissingDepModal(null)}
-        >
+      <PortalModal
+        isOpen={Boolean(missingDepModal)}
+        onClose={() => !installingComponent && setMissingDepModal(null)}
+      >
+        {missingDepModal && (
           <div 
             className="bg-[#181825] border border-amber-500/30 rounded-3xl w-full max-w-lg p-6 shadow-2xl space-y-4 animate-in zoom-in-95 duration-200"
             onClick={e => e.stopPropagation()}
@@ -2190,15 +2191,15 @@ export default function SslManager() {
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </PortalModal>
 
       {/* MODAL 5: Certbot Core Installer Modal */}
-      {showInstallAlertModal && (
-        <div 
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-200"
-          onClick={() => !isInstallingCertbot && setShowInstallAlertModal(false)}
-        >
+      <PortalModal
+        isOpen={showInstallAlertModal}
+        onClose={() => !isInstallingCertbot && setShowInstallAlertModal(false)}
+      >
+        {showInstallAlertModal && (
           <div 
             className="bg-[#181825] border border-amber-500/30 rounded-3xl w-full max-w-xl p-6 shadow-2xl space-y-4 max-h-[90vh] flex flex-col animate-in zoom-in-95 duration-200"
             onClick={e => e.stopPropagation()}
@@ -2322,8 +2323,8 @@ export default function SslManager() {
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </PortalModal>
 
     </div>
   );

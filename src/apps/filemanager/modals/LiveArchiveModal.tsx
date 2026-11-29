@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Archive, PackageOpen, X, CheckCircle2, AlertCircle, Loader2, Terminal, FileText, ArrowRight } from 'lucide-react';
 import { listen } from '@tauri-apps/api/event';
 import { sshExecStream, sftpCreateZipPure, sftpExtractArchivePure } from '../../../lib/tauri-bridge';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface LiveArchiveModalProps {
   isOpen: boolean;
@@ -215,7 +216,7 @@ export const LiveArchiveModal: React.FC<LiveArchiveModalProps> = ({
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-in fade-in duration-150">
+    <PortalModal isOpen={isOpen} onClose={status === 'running' ? undefined : onClose}>
       <div className="bg-[#181825] border border-white/10 rounded-2xl w-full max-w-xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
         {/* Modal Header */}
         <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between bg-white/[0.02]">
@@ -413,6 +414,6 @@ export const LiveArchiveModal: React.FC<LiveArchiveModalProps> = ({
           )}
         </div>
       </div>
-    </div>
+    </PortalModal>
   );
 };

@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Key, Users, X, RefreshCw, AlertTriangle, ShieldCheck } from 'lucide-react';
 import { RemoteFile } from '../types';
 import { sftpChmod, sftpChown, userList, groupList } from '../../../lib/tauri-bridge';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface ChmodModalProps {
   isOpen: boolean;
@@ -49,7 +50,7 @@ export const ChmodModal: React.FC<ChmodModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-6 animate-in fade-in duration-150">
+    <PortalModal isOpen={isOpen && !!target} onClose={onClose}>
       <form onSubmit={handleSubmit} className="bg-[#1e1e2e] border border-white/10 rounded-3xl w-full max-w-sm p-6 space-y-4 shadow-2xl">
         <h3 className="font-bold text-base text-white flex items-center space-x-2">
           <Key className="w-5 h-5 text-amber-400" />
@@ -97,7 +98,7 @@ export const ChmodModal: React.FC<ChmodModalProps> = ({
           </button>
         </div>
       </form>
-    </div>
+    </PortalModal>
   );
 };
 
@@ -198,7 +199,7 @@ export const ChownModal: React.FC<ChownModalProps> = ({
   const commonGroups = Array.from(new Set(['root', group, 'sudo', 'www-data', 'docker', ...availableGroups.slice(0, 3)].filter(Boolean)));
 
   return (
-    <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-6 animate-in fade-in duration-150">
+    <PortalModal isOpen={isOpen && (!!target || selectedFiles.length > 0)} onClose={onClose}>
       <form onSubmit={handleSubmit} className="bg-[#1e1e2e] border border-white/10 rounded-3xl w-full max-w-sm p-6 space-y-4 shadow-2xl">
         <h3 className="font-bold text-base text-white flex items-center space-x-2">
           <Users className="w-5 h-5 text-purple-400" />
@@ -319,6 +320,6 @@ export const ChownModal: React.FC<ChownModalProps> = ({
           </button>
         </div>
       </form>
-    </div>
+    </PortalModal>
   );
 };

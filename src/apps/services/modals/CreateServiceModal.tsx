@@ -13,6 +13,7 @@ import {
   normalizeServiceName,
   buildCreateServiceCommand 
 } from '../service-utils';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface CreateServiceModalProps {
   activeConnId: string;
@@ -114,13 +115,9 @@ export default function CreateServiceModal({
   };
 
   return (
-    <div 
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-3 sm:p-5 font-sans animate-in fade-in duration-150"
-      onClick={onClose}
-    >
+    <PortalModal isOpen={isOpen} onClose={onClose}>
       <div 
         className="bg-[#181a28] border border-white/20 rounded-3xl w-full max-w-4xl max-h-[92vh] flex flex-col shadow-2xl overflow-hidden text-[#cdd6f4]"
-        onClick={e => e.stopPropagation()}
       >
         {/* Title Bar */}
         <div className="bg-[#121420] border-b border-white/[0.08] px-5 py-3.5 flex items-center justify-between shrink-0">
@@ -368,6 +365,6 @@ export default function CreateServiceModal({
           </div>
         </div>
       </div>
-    </div>
+    </PortalModal>
   );
 }

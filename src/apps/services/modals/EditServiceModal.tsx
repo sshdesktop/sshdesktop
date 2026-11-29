@@ -9,6 +9,7 @@ import { sshExec, serviceAction } from '../../../lib/tauri-bridge';
 import { useWindowManager } from '../../../lib/hooks/useWindowManager';
 import { useEditorStore } from '../../../lib/store';
 import { sq, buildSaveUnitCommand } from '../service-utils';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface EditServiceModalProps {
   serviceName: string;
@@ -195,17 +196,13 @@ export default function EditServiceModal({
   const lines = code.split('\n');
 
   return (
-    <div 
-      className="fixed inset-0 bg-black/75 backdrop-blur-md z-50 flex items-center justify-center p-2 sm:p-3 md:p-4 font-sans select-none overflow-hidden animate-in fade-in duration-150"
-      onClick={onClose}
-    >
+    <PortalModal isOpen={Boolean(serviceName)} onClose={onClose}>
       <div 
         className={`bg-[#181a28] border border-white/20 rounded-2xl w-full flex flex-col shadow-2xl overflow-hidden text-[#cdd6f4] relative transition-all duration-150 ${
           isMaximized 
             ? 'h-full max-h-full max-w-full rounded-none' 
             : 'max-w-4xl h-full max-h-[calc(100%-0.5rem)] sm:max-h-[calc(100%-1rem)]'
         }`}
-        onClick={e => e.stopPropagation()}
       >
         {/* Title Bar */}
         <div className="bg-[#121420] border-b border-white/[0.08] px-4 py-2.5 flex items-center justify-between shrink-0">
@@ -472,6 +469,6 @@ export default function EditServiceModal({
           </div>
         )}
       </div>
-    </div>
+    </PortalModal>
   );
 }

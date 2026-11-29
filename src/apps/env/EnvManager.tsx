@@ -8,6 +8,7 @@ import {
 import { useConnectionStore } from '../../lib/store';
 import { sshExec, sftpReadTextFile, sftpWriteTextFile, sendDesktopNotification } from '../../lib/tauri-bridge';
 import { notifySuccess, notifyError, notifyWarning } from '../../components/alert-utils';
+import { PortalModal } from '../../components/PortalModal';
 import {
   EnvItem,
   EnvScope,
@@ -1137,8 +1138,8 @@ export default function EnvManager() {
       </div>
 
       {/* Quick Presets Modal Drawer */}
-      {showPresets && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-6 animate-in fade-in duration-150">
+      <PortalModal isOpen={showPresets} onClose={() => setShowPresets(false)}>
+        {showPresets && (
           <div className="bg-[#1e1e2e] border border-white/20 rounded-3xl w-full max-w-lg p-6 shadow-2xl space-y-4">
             <div className="flex items-center justify-between border-b border-white/10 pb-3">
               <div className="flex items-center space-x-2">
@@ -1192,12 +1193,12 @@ export default function EnvManager() {
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </PortalModal>
 
       {/* Batch Import .env Modal */}
-      {showBatchModal && (
-        <div className="fixed inset-0 bg-black/70 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-150">
+      <PortalModal isOpen={showBatchModal} onClose={() => setShowBatchModal(false)}>
+        {showBatchModal && (
           <div className="bg-[#1e1e2e] border border-white/20 rounded-3xl w-full max-w-xl p-6 shadow-2xl space-y-4">
             <div className="flex items-center justify-between border-b border-white/10 pb-3">
               <div className="flex items-center space-x-2">
@@ -1253,12 +1254,12 @@ export default function EnvManager() {
               </div>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </PortalModal>
 
       {/* Delete Confirmation Modal (Non-blocking, replaces window.confirm) */}
-      {deleteTarget && (
-        <div className="fixed inset-0 bg-black/75 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-150">
+      <PortalModal isOpen={Boolean(deleteTarget)} onClose={() => setDeleteTarget(null)}>
+        {deleteTarget && (
           <div className="bg-[#1e1e2e] border border-rose-500/30 rounded-3xl w-full max-w-md p-6 shadow-2xl space-y-4">
             <div className="flex items-center space-x-3">
               <div className="w-10 h-10 rounded-2xl bg-rose-500/20 text-rose-400 flex items-center justify-center border border-rose-500/30 shrink-0">
@@ -1304,12 +1305,12 @@ export default function EnvManager() {
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </PortalModal>
 
       {/* Edit / Create Variable Modal */}
-      {editingVar && (
-        <div className="fixed inset-0 bg-black/70 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-150">
+      <PortalModal isOpen={Boolean(editingVar)} onClose={() => setEditingVar(null)}>
+        {editingVar && (
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -1597,8 +1598,8 @@ export default function EnvManager() {
               </div>
             </div>
           </form>
-        </div>
-      )}
+        )}
+      </PortalModal>
     </div>
   );
 }

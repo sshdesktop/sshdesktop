@@ -63,6 +63,7 @@ import { useConnectionStore, useEditorStore, useSettingsStore, useWindowStore } 
 import { LanguagePickerModal } from './LanguagePickerModal';
 import { detectLanguage, getLanguageDisplayName } from './languages';
 import { PortalContextMenu } from '../../components/PortalContextMenu';
+import { PortalModal } from '../../components/PortalModal';
 
 // ─── Types & Interfaces ─────────────────────────────────────────────
 interface FileTab {
@@ -3693,7 +3694,7 @@ export default function CodeEditor() {
 
       {/* ─── 8. Unsaved File Close Confirmation Modal ───────────────── */}
       {closeConfirmTab && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+        <PortalModal isOpen={!!closeConfirmTab} onClose={() => setCloseConfirmTab(null)}>
           <div className="w-full max-w-sm bg-[#181825] border border-white/15 rounded-2xl shadow-2xl p-5 text-center animate-in zoom-in-95 duration-150">
             <div className="w-12 h-12 rounded-full bg-amber-500/20 text-amber-400 flex items-center justify-center mx-auto mb-3">
               <AlertTriangle className="w-6 h-6" />
@@ -3725,12 +3726,12 @@ export default function CodeEditor() {
               </button>
             </div>
           </div>
-        </div>
+        </PortalModal>
       )}
 
       {/* ─── 9. Unsaved Application Window Close Alert Modal ─────────── */}
       {showAppCloseAlert && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-md flex items-center justify-center p-4">
+        <PortalModal isOpen={showAppCloseAlert} onClose={() => setShowAppCloseAlert(false)}>
           <div className="w-full max-w-md bg-[#181825] border border-amber-500/30 rounded-2xl shadow-2xl p-6 text-center animate-in zoom-in-95 duration-150">
             <div className="w-14 h-14 rounded-full bg-amber-500/20 text-amber-400 flex items-center justify-center mx-auto mb-4">
               <AlertTriangle className="w-7 h-7" />
@@ -3784,12 +3785,12 @@ export default function CodeEditor() {
               </button>
             </div>
           </div>
-        </div>
+        </PortalModal>
       )}
 
       {/* ─── 10. New File / Folder Modal (Errors Shown Inside Modal) ─── */}
       {showCreateModal && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+        <PortalModal isOpen={!!showCreateModal} onClose={() => setShowCreateModal(null)}>
           <div className="w-full max-w-sm bg-[#181825] border border-white/15 rounded-2xl shadow-2xl p-5 animate-in zoom-in-95 duration-150">
             <div className="flex items-center space-x-2 mb-3">
               {showCreateModal === 'folder' ? (
@@ -3837,12 +3838,12 @@ export default function CodeEditor() {
               </button>
             </div>
           </div>
-        </div>
+        </PortalModal>
       )}
 
       {/* ─── 11. Rename Modal (Errors Shown Inside Modal) ───────────── */}
       {showRenameModal && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+        <PortalModal isOpen={!!showRenameModal} onClose={() => setShowRenameModal(null)}>
           <div className="w-full max-w-sm bg-[#181825] border border-white/15 rounded-2xl shadow-2xl p-5 animate-in zoom-in-95 duration-150">
             <h3 className="text-sm font-bold text-white mb-2">Rename Item</h3>
             <p className="text-xs text-gray-400 mb-2 truncate font-mono">{showRenameModal.path}</p>
@@ -3878,12 +3879,12 @@ export default function CodeEditor() {
               </button>
             </div>
           </div>
-        </div>
+        </PortalModal>
       )}
 
       {/* ─── 12. Delete Modal (Errors Shown Inside Modal) ───────────── */}
       {showDeleteModal && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+        <PortalModal isOpen={!!showDeleteModal} onClose={() => setShowDeleteModal(null)}>
           <div className="w-full max-w-sm bg-[#181825] border border-rose-500/20 rounded-2xl shadow-2xl p-5 text-center animate-in zoom-in-95 duration-150">
             <div className="w-12 h-12 rounded-full bg-rose-500/20 text-rose-400 flex items-center justify-center mx-auto mb-3">
               <Trash2 className="w-6 h-6" />
@@ -3921,13 +3922,13 @@ export default function CodeEditor() {
               </button>
             </div>
           </div>
-        </div>
+        </PortalModal>
       )}
 
       {/* ─── 13. Git Diff Viewer Modal ──────────────────────────────── */}
       {gitDiffModal.visible && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-md flex items-center justify-center p-6" onClick={() => setGitDiffModal(prev => ({ ...prev, visible: false }))}>
-          <div className="w-full max-w-3xl h-[75vh] bg-[#181825] border border-white/15 rounded-2xl shadow-2xl flex flex-col overflow-hidden" onClick={e => e.stopPropagation()}>
+        <PortalModal isOpen={gitDiffModal.visible} onClose={() => setGitDiffModal(prev => ({ ...prev, visible: false }))}>
+          <div className="w-full max-w-3xl h-[75vh] max-h-[85vh] bg-[#181825] border border-white/15 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
             <div className="h-10 bg-[#14141e] px-4 flex items-center justify-between border-b border-white/10">
               <span className="font-mono text-xs font-bold text-blue-400">git diff: {gitDiffModal.filePath}</span>
               <button onClick={() => setGitDiffModal(prev => ({ ...prev, visible: false }))} className="text-gray-400 hover:text-white">✕</button>
@@ -3946,13 +3947,13 @@ export default function CodeEditor() {
               })}
             </div>
           </div>
-        </div>
+        </PortalModal>
       )}
 
       {/* ─── 14. Quick Open File Modal (Ctrl+P) ─────────────────────── */}
       {showQuickOpen && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-start justify-center pt-20 p-4" onClick={() => setShowQuickOpen(false)}>
-          <div className="w-full max-w-md bg-[#181825] border border-white/15 rounded-xl shadow-2xl p-3 animate-in zoom-in-95 duration-100" onClick={e => e.stopPropagation()}>
+        <PortalModal isOpen={showQuickOpen} onClose={() => setShowQuickOpen(false)} className="!items-start pt-20">
+          <div className="w-full max-w-md bg-[#181825] border border-white/15 rounded-xl shadow-2xl p-3 animate-in zoom-in-95 duration-100">
             <div className="flex items-center space-x-2 pb-2 border-b border-white/10">
               <FileSearch className="w-4 h-4 text-gray-400 shrink-0" />
               <input
@@ -4015,13 +4016,13 @@ export default function CodeEditor() {
               })()}
             </div>
           </div>
-        </div>
+        </PortalModal>
       )}
 
       {/* ─── 15. VS Code Command Palette Modal (F1 / Ctrl+Shift+P) ──── */}
       {showCommandPalette && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-start justify-center pt-20 p-4" onClick={() => setShowCommandPalette(false)}>
-          <div className="w-full max-w-lg bg-[#181825] border border-white/15 rounded-xl shadow-2xl p-3 animate-in zoom-in-95 duration-100" onClick={e => e.stopPropagation()}>
+        <PortalModal isOpen={showCommandPalette} onClose={() => setShowCommandPalette(false)} className="!items-start pt-20">
+          <div className="w-full max-w-lg bg-[#181825] border border-white/15 rounded-xl shadow-2xl p-3 animate-in zoom-in-95 duration-100">
             <div className="flex items-center space-x-2 pb-2 border-b border-white/10">
               <Command className="w-4 h-4 text-blue-400 shrink-0" />
               <input
@@ -4051,18 +4052,14 @@ export default function CodeEditor() {
                 ))}
             </div>
           </div>
-        </div>
+        </PortalModal>
       )}
 
       {/* ─── 16. Permission Denied Alert Dialog ─────────────────────── */}
       {permissionAlert && (
-        <div 
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-150 select-none"
-          onClick={() => setPermissionAlert(null)}
-        >
+        <PortalModal isOpen={!!permissionAlert} onClose={() => setPermissionAlert(null)}>
           <div 
             className="bg-[#181a28] border border-rose-500/30 rounded-2xl max-w-md w-full shadow-2xl p-5 text-gray-200 flex flex-col space-y-4"
-            onClick={e => e.stopPropagation()}
           >
             <div className="flex items-start space-x-3">
               <div className="w-10 h-10 rounded-xl bg-rose-500/20 border border-rose-500/40 flex items-center justify-center text-rose-400 shrink-0">
@@ -4091,7 +4088,7 @@ export default function CodeEditor() {
               </button>
             </div>
           </div>
-        </div>
+        </PortalModal>
       )}
       {/* ─── 17. VS Code Select Language Mode Modal (Ctrl+K M) ───────── */}
       <LanguagePickerModal

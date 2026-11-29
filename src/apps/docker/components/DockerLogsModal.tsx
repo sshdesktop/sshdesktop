@@ -5,6 +5,7 @@ import {
 } from 'lucide-react';
 import { ContainerItem } from '../types';
 import { DockerCommandSnippet, DockerLogLine } from './DockerCodeViewer';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface DockerLogsModalProps {
   container: ContainerItem | null;
@@ -77,8 +78,8 @@ export const DockerLogsModal: React.FC<DockerLogsModalProps> = ({
   const filteredLines = lines.filter(l => !logsFilter || l.toLowerCase().includes(logsFilter.toLowerCase()));
 
   return (
-    <div className="fixed inset-0 bg-black/75 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-200">
-      <div className="bg-[#181825] border border-white/20 rounded-3xl w-full max-w-5xl shadow-2xl overflow-hidden flex flex-col h-[640px]">
+    <PortalModal isOpen={!!container} onClose={onClose}>
+      <div className="bg-[#181825] border border-white/20 rounded-3xl w-full max-w-5xl shadow-2xl overflow-hidden flex flex-col h-[640px] max-h-[90vh]">
         {/* Terminal Window Header */}
         <div className="px-5 py-3.5 bg-[#12121a] border-b border-white/10 flex items-center justify-between shrink-0">
           <div className="flex items-center space-x-3">
@@ -246,6 +247,6 @@ export const DockerLogsModal: React.FC<DockerLogsModalProps> = ({
           <div ref={logsEndRef} />
         </div>
       </div>
-    </div>
+    </PortalModal>
   );
 };

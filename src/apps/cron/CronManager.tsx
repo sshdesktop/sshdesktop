@@ -17,6 +17,7 @@ import {
   buildSafeCrontabUpdateScript
 } from './cron-utils';
 import { notifySuccess, notifyError } from '../../components/alert-utils';
+import { PortalModal } from '../../components/PortalModal';
 
 interface CronEntry {
   id: string;
@@ -1315,7 +1316,7 @@ export default function CronManager() {
 
       {/* ================= MODAL: NEW / EDIT CRON TASK ================= */}
       {showAddModal && (
-        <div className="fixed inset-0 bg-black/75 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-200">
+        <PortalModal isOpen={showAddModal} onClose={() => { setShowAddModal(false); setEditingJob(null); }}>
           <div className="bg-[#1c1d2e] border border-white/20 rounded-3xl w-full max-w-lg shadow-2xl overflow-hidden flex flex-col">
             {/* Modal Header */}
             <div className="px-6 py-4 bg-[#141422] border-b border-white/10 flex items-center justify-between">
@@ -1429,12 +1430,12 @@ export default function CronManager() {
               </div>
             </form>
           </div>
-        </div>
+        </PortalModal>
       )}
 
       {/* ================= MODAL: IMPORT CRONTAB ================= */}
       {showImportModal && (
-        <div className="fixed inset-0 bg-black/75 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-200">
+        <PortalModal isOpen={showImportModal} onClose={() => setShowImportModal(false)}>
           <div className="bg-[#1c1d2e] border border-white/20 rounded-3xl w-full max-w-xl shadow-2xl overflow-hidden flex flex-col">
             <div className="px-6 py-4 bg-[#141422] border-b border-white/10 flex items-center justify-between">
               <div className="flex items-center space-x-3">
@@ -1482,13 +1483,13 @@ export default function CronManager() {
               </div>
             </div>
           </div>
-        </div>
+        </PortalModal>
       )}
 
       {/* ================= MODAL: TEST RUN OUTPUT ================= */}
       {testOutput && (
-        <div className="fixed inset-0 bg-black/75 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-200">
-          <div className="bg-[#181825] border border-white/20 rounded-3xl w-full max-w-2xl shadow-2xl overflow-hidden flex flex-col h-[480px]">
+        <PortalModal isOpen={Boolean(testOutput)} onClose={() => setTestOutput(null)}>
+          <div className="bg-[#181825] border border-white/20 rounded-3xl w-full max-w-2xl shadow-2xl overflow-hidden flex flex-col h-[480px] max-h-[85vh]">
             {/* Header */}
             <div className="px-5 py-3.5 bg-[#12121a] border-b border-white/10 flex items-center justify-between">
               <div className="flex items-center space-x-2">
@@ -1543,12 +1544,12 @@ export default function CronManager() {
               </button>
             </div>
           </div>
-        </div>
+        </PortalModal>
       )}
 
       {/* ================= MODAL: NON-BLOCKING CONFIRMATION ================= */}
       {confirmModal && confirmModal.open && (
-        <div className="fixed inset-0 bg-black/75 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-200">
+        <PortalModal isOpen={Boolean(confirmModal && confirmModal.open)} onClose={() => setConfirmModal(null)}>
           <div className="bg-[#1c1d2e] border border-white/20 rounded-3xl w-full max-w-md shadow-2xl overflow-hidden p-6 space-y-4">
             <div className="flex items-start space-x-3.5">
               <div className={`w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 ${
@@ -1590,7 +1591,7 @@ export default function CronManager() {
               </button>
             </div>
           </div>
-        </div>
+        </PortalModal>
       )}
 
     </div>

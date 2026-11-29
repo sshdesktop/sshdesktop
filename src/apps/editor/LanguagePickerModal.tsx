@@ -16,6 +16,7 @@ import {
   searchLanguages,
   getLanguageDisplayName
 } from './languages';
+import { PortalModal } from '../../components/PortalModal';
 
 interface LanguagePickerModalProps {
   isOpen: boolean;
@@ -113,10 +114,7 @@ export const LanguagePickerModal: React.FC<LanguagePickerModalProps> = ({
   if (!isOpen) return null;
 
   return (
-    <div
-      className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-start justify-center pt-16 p-4 animate-in fade-in duration-100 select-none"
-      onClick={onClose}
-    >
+    <PortalModal isOpen={isOpen} onClose={onClose} className="!items-start pt-16">
       <div
         className="w-full max-w-xl bg-[#181825] border border-white/15 rounded-xl shadow-2xl flex flex-col overflow-hidden animate-in zoom-in-95 duration-100 max-h-[80vh]"
         onClick={e => e.stopPropagation()}
@@ -289,6 +287,6 @@ export const LanguagePickerModal: React.FC<LanguagePickerModalProps> = ({
           <span>Tip: Press Ctrl+K M anytime to switch language mode</span>
         </div>
       </div>
-    </div>
+    </PortalModal>
   );
 };

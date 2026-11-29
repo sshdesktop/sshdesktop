@@ -1,6 +1,7 @@
 import React from 'react';
 import { Copy, Move, Upload, Download, X, AlertCircle, CheckCircle2, Loader2, ArrowRight } from 'lucide-react';
 import { TransferState, formatRawBytes } from '../types';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface LiveTransferModalProps {
   transfer: TransferState | null;
@@ -45,7 +46,7 @@ export const LiveTransferModal: React.FC<LiveTransferModalProps> = ({
   const percent = Math.min(100, Math.max(0, Math.round(transfer.progressPercent || 0)));
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-in fade-in duration-150">
+    <PortalModal isOpen={Boolean(transfer && transfer.isOpen)} onClose={isRunning ? onCancel : onClose}>
       <div className="bg-[#181825] border border-white/10 rounded-2xl w-full max-w-md shadow-2xl overflow-hidden flex flex-col">
         {/* Header */}
         <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between bg-white/[0.02]">
@@ -176,6 +177,6 @@ export const LiveTransferModal: React.FC<LiveTransferModalProps> = ({
           )}
         </div>
       </div>
-    </div>
+    </PortalModal>
   );
 };

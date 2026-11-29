@@ -3,6 +3,7 @@ import { Package, Terminal, X, CheckCircle2, AlertCircle, Loader2, Play, ShieldA
 import { listen } from '@tauri-apps/api/event';
 import { sshExec, sshExecStream } from '../../../lib/tauri-bridge';
 import { useConnectionStore } from '../../../lib/store';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface PackageInstallModalProps {
   isOpen: boolean;
@@ -196,7 +197,7 @@ export const PackageInstallModal: React.FC<PackageInstallModalProps> = ({
   if (!isOpen || !file) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-in fade-in duration-150">
+    <PortalModal isOpen={isOpen && !!file} onClose={installStatus === 'installing' ? undefined : onClose}>
       <div className="bg-[#181825] border border-white/10 rounded-2xl w-full max-w-xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
         {/* Header */}
         <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between bg-white/[0.02]">
@@ -398,6 +399,6 @@ export const PackageInstallModal: React.FC<PackageInstallModalProps> = ({
           )}
         </div>
       </div>
-    </div>
+    </PortalModal>
   );
 };

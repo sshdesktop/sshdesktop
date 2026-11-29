@@ -23,6 +23,7 @@ import { useUserPrivilege } from '../../lib/permissions';
 import PermissionAlertBanner from '../../components/PermissionAlertBanner';
 import PermissionAlertModal from '../../components/PermissionAlertModal';
 import { PortalContextMenu } from '../../components/PortalContextMenu';
+import { PortalModal } from '../../components/PortalModal';
 import { notifySuccess, notifyError, notifyWarning, notifyInfo } from '../../components/alert-utils';
 
 export * from './types';
@@ -3569,7 +3570,7 @@ export default function DockerManager() {
 
       {/* ================= GLOBAL ACTIONS CONFIRMATION MODAL ================= */}
       {globalConfirmModal && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in">
+        <PortalModal isOpen={!!globalConfirmModal} onClose={() => setGlobalConfirmModal(null)}>
           <div className="bg-[#181825] border border-amber-500/30 rounded-3xl w-full max-w-md p-6 shadow-2xl space-y-4">
             <div className="flex items-center space-x-3">
               <div className="p-2.5 rounded-2xl bg-amber-500/10 border border-amber-500/20">
@@ -3607,12 +3608,12 @@ export default function DockerManager() {
               </button>
             </div>
           </div>
-        </div>
+        </PortalModal>
       )}
 
       {/* ================= MODAL: EXEC QUICK COMMAND ================= */}
       {execTarget && (
-        <div className="fixed inset-0 bg-black/75 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-200">
+        <PortalModal isOpen={!!execTarget} onClose={() => setExecTarget(null)}>
           <div className="bg-[#1c1d2e] border border-white/20 rounded-3xl w-full max-w-2xl shadow-2xl overflow-hidden flex flex-col">
             <div className="px-6 py-4 bg-[#141422] border-b border-white/10 flex items-center justify-between">
               <div className="flex items-center space-x-3">
@@ -3707,7 +3708,7 @@ export default function DockerManager() {
               )}
             </form>
           </div>
-        </div>
+        </PortalModal>
       )}
 
       {/* ================= MODAL: SYSTEM PRUNE ASSISTANT ================= */}
@@ -3898,7 +3899,7 @@ export default function DockerManager() {
 
       {/* ================= DOWNLOAD IMAGE LOCAL MODAL ================= */}
       {isDownloadingImage && downloadTargetImage && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-md flex items-center justify-center p-4">
+        <PortalModal isOpen={Boolean(isDownloadingImage && downloadTargetImage)} onClose={() => { if (downloadError) { setIsDownloadingImage(false); setDownloadTargetImage(null); } }}>
           <div className="bg-[#1e1e2e] border border-white/15 rounded-3xl w-full max-w-md overflow-hidden shadow-2xl p-6 space-y-4 animate-in zoom-in-95 duration-200">
             <div className="flex items-center space-x-3">
               <div className="w-10 h-10 rounded-2xl bg-emerald-500/20 border border-emerald-500/30 flex items-center justify-center">
@@ -3941,7 +3942,7 @@ export default function DockerManager() {
               </div>
             )}
           </div>
-        </div>
+        </PortalModal>
       )}
 
       {/* ================= CONTEXT MENU ================= */}

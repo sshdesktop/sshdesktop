@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { DbEngine, ColumnDefinition } from '../types';
 import { dbExecuteOperation, dbExecuteQuery } from '../../../lib/tauri-bridge';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface CreateTableModalProps {
   isOpen: boolean;
@@ -270,7 +271,7 @@ export const CreateTableModal: React.FC<CreateTableModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-md flex items-center justify-center p-4">
+    <PortalModal isOpen={isOpen} onClose={onClose}>
       <div className="bg-[#1e1e2e]/95 border border-white/10 rounded-2xl shadow-2xl w-full max-w-3xl overflow-hidden flex flex-col max-h-[90vh] animate-in fade-in zoom-in duration-150">
         
         {/* Header */}
@@ -510,6 +511,6 @@ export const CreateTableModal: React.FC<CreateTableModalProps> = ({
         </div>
 
       </div>
-    </div>
+    </PortalModal>
   );
 };

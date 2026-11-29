@@ -20,6 +20,7 @@ import { DbEngine, DbConnectionProfile } from '../types';
 import { parseDatabaseConnectionString } from '../database-utils';
 import { dbConnect, dbTestConnection } from '../../../lib/tauri-bridge';
 import { useConnectionStore } from '../../../lib/store';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface ConnectModalProps {
   isOpen: boolean;
@@ -277,8 +278,8 @@ export const ConnectModal: React.FC<ConnectModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-md flex items-center justify-center p-4">
-      <div className="bg-[#1e1e2e]/95 border border-white/10 rounded-2xl shadow-2xl w-full max-w-2xl overflow-hidden flex flex-col max-h-[92vh] animate-in fade-in zoom-in duration-150">
+    <PortalModal isOpen={isOpen} onClose={onClose}>
+      <div className="bg-[#1e1e2e]/95 border border-white/10 rounded-2xl shadow-2xl w-full max-w-2xl overflow-hidden flex flex-col max-h-[92vh] animate-in fade-in zoom-in-95 duration-150">
         
         {/* Header */}
         <div className="px-6 py-4 border-b border-white/10 flex items-center justify-between bg-black/20">
@@ -747,6 +748,6 @@ export const ConnectModal: React.FC<ConnectModalProps> = ({
         </div>
 
       </div>
-    </div>
+    </PortalModal>
   );
 };

@@ -1,5 +1,6 @@
 import React from 'react';
 import { ShieldAlert, X, AlertTriangle, Key } from 'lucide-react';
+import { PortalModal } from './PortalModal';
 
 interface PermissionAlertModalProps {
   isOpen: boolean;
@@ -19,7 +20,7 @@ export default function PermissionAlertModal({
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-in fade-in duration-150">
+    <PortalModal isOpen={isOpen} onClose={onClose}>
       <div 
         className="w-full max-w-md overflow-hidden rounded-2xl border border-amber-500/40 bg-zinc-900 text-zinc-100 shadow-2xl animate-in zoom-in-95 duration-150"
         role="dialog"
@@ -89,6 +90,6 @@ export default function PermissionAlertModal({
           </button>
         </div>
       </div>
-    </div>
+    </PortalModal>
   );
 }

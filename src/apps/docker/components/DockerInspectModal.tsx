@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import { ContainerItem, ContainerInspectData } from '../types';
 import { DockerCommandSnippet } from './DockerCodeViewer';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface DockerInspectModalProps {
   container: ContainerItem | null;
@@ -90,8 +91,8 @@ export const DockerInspectModal: React.FC<DockerInspectModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 bg-black/75 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-200">
-      <div className="bg-[#181825] border border-white/20 rounded-3xl w-full max-w-4xl shadow-2xl overflow-hidden flex flex-col h-[620px]">
+    <PortalModal isOpen={!!container} onClose={onClose}>
+      <div className="bg-[#181825] border border-white/20 rounded-3xl w-full max-w-4xl shadow-2xl overflow-hidden flex flex-col h-[620px] max-h-[90vh]">
         {/* Header */}
         <div className="px-6 py-4 bg-[#141422] border-b border-white/10 flex items-center justify-between shrink-0">
           <div className="flex items-center space-x-3">
@@ -380,6 +381,6 @@ export const DockerInspectModal: React.FC<DockerInspectModalProps> = ({
           ) : null}
         </div>
       </div>
-    </div>
+    </PortalModal>
   );
 };

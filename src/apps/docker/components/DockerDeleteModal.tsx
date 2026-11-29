@@ -5,6 +5,7 @@ import {
 } from 'lucide-react';
 import { ResourceDeleteTarget } from '../types';
 import { DockerCommandSnippet } from './DockerCodeViewer';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface DockerDeleteModalProps {
   target: ResourceDeleteTarget | null;
@@ -78,15 +79,9 @@ export const DockerDeleteModal: React.FC<DockerDeleteModalProps> = ({
   };
 
   return (
-    <div 
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in"
-      onClick={() => {
-        if (!isDeleting) onClose();
-      }}
-    >
+    <PortalModal isOpen={!!target} onClose={() => { if (!isDeleting) onClose(); }}>
       <div 
         className="bg-[#181825] border border-rose-500/30 rounded-3xl w-full max-w-lg p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto"
-        onClick={e => e.stopPropagation()}
       >
         {/* Header */}
         <div className="flex items-start justify-between pb-3 border-b border-white/10">
@@ -271,6 +266,6 @@ export const DockerDeleteModal: React.FC<DockerDeleteModalProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </PortalModal>
   );
 };
