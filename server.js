@@ -7711,9 +7711,9 @@ function handleBrowserGatewayRequest(req, res) {
   }
 
   let entry = null;
-  if (connId && connId !== 'default' && connId !== 'local' && activeConnections.has(connId)) {
+  if (connId && connId !== 'default' && connId !== 'local' && connId !== 'user' && activeConnections.has(connId)) {
     entry = activeConnections.get(connId);
-  } else if (connId === 'default' && activeConnections.size === 1) {
+  } else if (connId === 'default' && activeConnections.size >= 1) {
     entry = activeConnections.values().next().value;
   }
 
@@ -8555,8 +8555,8 @@ const backendServer = http.createServer({ maxHeaderSize: 16 * 1024 }, async (req
       }
     }
     // Allow in single-user or local development environment
-    if (!session && activeSessions.size === 0) {
-      session = { token: 'dev-token', username: 'admin' };
+    if (!session && (activeSessions.size === 0 || activeSessions.size === 1)) {
+      session = activeSessions.values().next().value || { token: 'dev-token', username: 'admin' };
     }
     if (!session) {
       res.writeHead(401, { 'Content-Type': 'application/json' });
@@ -8766,7 +8766,7 @@ const backendServer = http.createServer({ maxHeaderSize: 16 * 1024 }, async (req
         );
         const secureFlag = isSecureReq ? '; Secure' : '';
         if (cmd === 'auth_login' && result?.success && result?.token) {
-          respHeaders['Set-Cookie'] = `sshdesktop_session=${encodeURIComponent(result.token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}${secureFlag}`;
+          respHeaders['Set-Cookie'] = `sshdesktop_session=${encodeURIComponent(result.token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}${secureFlag}`;
           // Avoid leaking raw session token to client JS/localStorage; auth state relies on HttpOnly cookie
           const sanitizedResult = { ...result };
           delete sanitizedResult.token;

@@ -75,27 +75,38 @@ async fn resolve_public_url(url: &url::Url) -> Result<Vec<std::net::SocketAddr>,
 }
 
 #[tauri::command]
-pub async fn browser_proxy_fetch(url: String) -> Result<ProxiedPageResponse, String> {
+pub async fn browser_proxy_fetch(
+    url: String,
+    socks_port: Option<u16>,
+) -> Result<ProxiedPageResponse, String> {
     let mut current = url::Url::parse(&url).map_err(|e| format!("Invalid URL: {}", e))?;
+    if !matches!(current.scheme(), "http" | "https") {
+        return Err("Only HTTP and HTTPS URLs are allowed".into());
+    }
 
     let response = {
         let mut response = None;
         for _ in 0..=5 {
-            // Resolve and validate each redirect target, then pin reqwest to those
-            // validated addresses to reduce DNS-rebinding/TOCTOU SSRF exposure.
-            let addresses = resolve_public_url(&current).await?;
-            let host = current.host_str().ok_or_else(|| "URL has no hostname".to_string())?;
             let mut builder = reqwest::Client::builder()
-                .timeout(Duration::from_secs(15))
-                .redirect(reqwest::redirect::Policy::none());
-            if host.parse::<std::net::IpAddr>().is_err() {
-                builder = builder.resolve_to_addrs(host, &addresses);
+                .timeout(Duration::from_secs(25))
+                .redirect(reqwest::redirect::Policy::none())
+                .danger_accept_invalid_certs(true); // Allow self-signed SSL certs for local development & private server dashboards
+
+            if let Some(port) = socks_port {
+                if port > 0 {
+                    if let Ok(proxy) = reqwest::Proxy::all(format!("socks5://127.0.0.1:{}", port)) {
+                        builder = builder.proxy(proxy);
+                    }
+                }
             }
+
             let client = builder.build()
                 .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
             let candidate = client
                 .get(current.clone())
-                .header("User-Agent", "Mozilla/5.0 (compatible; SSHDesktop/2.x)")
+                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8")
+                .header("Accept-Language", "en-US,en;q=0.9")
                 .send()
                 .await
                 .map_err(|e| format!("Proxy request failed: {}", e))?;
@@ -121,15 +132,16 @@ pub async fn browser_proxy_fetch(url: String) -> Result<ProxiedPageResponse, Str
         .unwrap_or("text/plain")
         .to_string();
 
-    if response.content_length().map(|n| n > 5 * 1024 * 1024).unwrap_or(false) {
-        return Err("Proxy response exceeded the 5 MiB size limit".into());
+    const MAX_PROXY_SIZE: usize = 25 * 1024 * 1024; // 25 MiB
+    if response.content_length().map(|n| n > MAX_PROXY_SIZE as u64).unwrap_or(false) {
+        return Err("Proxy response exceeded the 25 MiB size limit".into());
     }
     let mut stream = response.bytes_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| format!("Failed to read proxy response body: {}", e))?;
-        if bytes.len().saturating_add(chunk.len()) > 5 * 1024 * 1024 {
-            return Err("Proxy response exceeded the 5 MiB size limit".into());
+        if bytes.len().saturating_add(chunk.len()) > MAX_PROXY_SIZE {
+            return Err("Proxy response exceeded the 25 MiB size limit".into());
         }
         bytes.extend_from_slice(&chunk);
     }

@@ -1939,7 +1939,9 @@ export function getProxiedBrowserUrl(url: string, connId?: string | null): strin
     if (!trimmed || trimmed === 'about:blank' || trimmed === 'about:newtab') return trimmed;
     const fullUrl = trimmed.startsWith('http://') || trimmed.startsWith('https://') ? trimmed : `http://${trimmed}`;
     const targetConn = connId || 'default';
-    return `/api/browser/proxy?url=${encodeURIComponent(fullUrl)}&connId=${encodeURIComponent(targetConn)}`;
+    const session = getStoredSession();
+    const tokenPart = session?.token ? `&token=${encodeURIComponent(session.token)}` : '';
+    return `/api/browser/proxy?url=${encodeURIComponent(fullUrl)}&connId=${encodeURIComponent(targetConn)}${tokenPart}`;
   } catch {
     return url;
   }
@@ -2158,8 +2160,8 @@ export interface ProxiedPageResponse {
   final_url: string;
 }
 
-export async function browserProxyFetch(url: string): Promise<ProxiedPageResponse> {
-  return safeInvoke<ProxiedPageResponse>('browser_proxy_fetch', { url }, {
+export async function browserProxyFetch(url: string, socksPort?: number): Promise<ProxiedPageResponse> {
+  return safeInvoke<ProxiedPageResponse>('browser_proxy_fetch', { url, socksPort: socksPort || null }, {
     status: 500,
     content_type: 'text/html',
     body: '<html><body><h3>Proxy unavailable</h3></body></html>',

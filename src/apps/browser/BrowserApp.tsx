@@ -5,8 +5,7 @@ import {
   Layers, Code2, Server, ExternalLink, ZoomIn, ZoomOut,
   AlertCircle, Check, Sparkles, ChevronDown, Radio, Bookmark as BookmarkIcon,
   Laptop, Compass, Copy, ArrowUpRight, Zap, RefreshCw, FileText,
-  Clock, Download, Upload, Trash2, FolderPlus, MoreHorizontal,
-  Monitor, Smartphone
+  Clock, Download, Upload, Trash2, FolderPlus, MoreHorizontal
 } from 'lucide-react';
 import { BrowserTab, BrowserRoutingMode, BrowserBookmark, DevToolsPanel } from './types';
 import { useBrowserStore } from './browserStore';
@@ -74,7 +73,6 @@ export default function BrowserApp() {
       isLoading: false,
       headers: {},
       networkMode: initialMode,
-      userBrowserMode: 'embedded',
       routingMode: initialMode === 'server' ? 'ssh-gateway' : 'direct',
       viewMode: 'interactive',
       history: [],
@@ -89,7 +87,6 @@ export default function BrowserApp() {
   const [tunnelStatusText, setTunnelStatusText] = useState<string | null>(null);
   const [copiedSocks, setCopiedSocks] = useState(false);
   const [copiedCurl, setCopiedCurl] = useState(false);
-  const [viewportMode, setViewportMode] = useState<'desktop' | 'mobile'>('desktop');
 
   // History & Bookmarks Modals
   const [showHistoryModal, setShowHistoryModal] = useState(false);
@@ -217,7 +214,6 @@ export default function BrowserApp() {
           latencyMs: undefined,
           bytesReceived: undefined,
           executedCommand: undefined,
-          userBrowserMode: 'embedded',
           viewMode: 'interactive',
         };
       }));
@@ -228,8 +224,6 @@ export default function BrowserApp() {
     }
 
     const resolvedUrl = normalizeTargetUrl(targetInput);
-
-    const effectiveBrowserMode = currentTab.userBrowserMode || 'embedded';
 
     // Update active tab loading state & history
     setTabs(prev => prev.map(t => {
@@ -249,7 +243,6 @@ export default function BrowserApp() {
         historyIndex: newHistory.length - 1,
         networkMode: effectiveNetworkMode,
         routingMode: effectiveNetworkMode === 'server' ? 'ssh-gateway' : 'direct',
-        userBrowserMode: effectiveBrowserMode,
       };
     }));
 
@@ -299,67 +292,111 @@ export default function BrowserApp() {
         return;
       }
 
-      // If in Desktop Mode (native), launch/focus native browser window
-      if (effectiveBrowserMode === 'native' && isTauri()) {
-        openBrowserWindow(
-          resolvedUrl,
-          resolvedUrl,
-          `socks5://127.0.0.1:${socksPort}`,
-          currentTabId
-        ).catch(err => {
-          console.warn('[BrowserApp] Native browser window error:', err);
-          openExternalUrl(resolvedUrl, activeConnectionId, true);
-        });
-      }
+      if (isTauri()) {
+        try {
+          const proxyRes = await browserProxyFetch(resolvedUrl, socksPort);
+          let preparedHtml: string | undefined = undefined;
+          let jsonVal: any = undefined;
+          let textVal: string | undefined = undefined;
 
-      // Fetch content via SSH Gateway cURL for in-tab Web Mode display
-      try {
-        const sshRes = await fetchViaSshGateway(
-          activeConnectionId,
-          resolvedUrl,
-          method as SafeHttpMethod,
-          {},
-          body
-        );
+          if (proxyRes.content_type?.toLowerCase().includes('json')) {
+            try { jsonVal = JSON.parse(proxyRes.body); } catch { textVal = proxyRes.body; }
+          } else if (proxyRes.content_type?.toLowerCase().includes('html') || proxyRes.body.includes('<html') || proxyRes.body.includes('<!DOCTYPE')) {
+            preparedHtml = prepareHtmlForSandbox(proxyRes.body, proxyRes.final_url || resolvedUrl);
+          } else {
+            textVal = proxyRes.body;
+          }
 
-        let preparedHtml: string | undefined = undefined;
-        let jsonVal: any = undefined;
-        let textVal: string | undefined = undefined;
+          setTabs(prev => prev.map(t => {
+            if (t.id !== currentTabId) return t;
+            return {
+              ...t,
+              url: resolvedUrl,
+              displayUrl: proxyRes.final_url || resolvedUrl,
+              title: resolvedUrl,
+              isLoading: false,
+              statusCode: proxyRes.status,
+              statusText: proxyRes.status === 200 ? 'SOCKS5 Active' : `HTTP ${proxyRes.status}`,
+              socks5Port: socksPort,
+              isTunneled: true,
+              routingMode: 'ssh-gateway',
+              viewMode: t.viewMode || 'interactive',
+              error: null,
+              htmlContent: preparedHtml,
+              jsonContent: jsonVal,
+              textContent: textVal,
+            };
+          }));
+        } catch (fetchErr) {
+          console.warn('[BrowserApp] Tauri SOCKS5 fetch notice:', fetchErr);
+          try {
+            const sshRes = await fetchViaSshGateway(
+              activeConnectionId,
+              resolvedUrl,
+              method as SafeHttpMethod,
+              {},
+              body
+            );
 
-        if (sshRes.isJson) {
-          try { jsonVal = JSON.parse(sshRes.body); } catch { textVal = sshRes.body; }
-        } else if (sshRes.isHtml || sshRes.body.includes('<html') || sshRes.body.includes('<!DOCTYPE')) {
-          preparedHtml = prepareHtmlForSandbox(sshRes.body, resolvedUrl);
-        } else {
-          textVal = sshRes.body;
+            let preparedHtml: string | undefined = undefined;
+            let jsonVal: any = undefined;
+            let textVal: string | undefined = undefined;
+
+            if (sshRes.isJson) {
+              try { jsonVal = JSON.parse(sshRes.body); } catch { textVal = sshRes.body; }
+            } else if (sshRes.isHtml || sshRes.body.includes('<html') || sshRes.body.includes('<!DOCTYPE')) {
+              preparedHtml = prepareHtmlForSandbox(sshRes.body, resolvedUrl);
+            } else {
+              textVal = sshRes.body;
+            }
+
+            setTabs(prev => prev.map(t => {
+              if (t.id !== currentTabId) return t;
+              return {
+                ...t,
+                url: resolvedUrl,
+                displayUrl: resolvedUrl,
+                title: resolvedUrl,
+                isLoading: false,
+                statusCode: sshRes.statusCode,
+                statusText: sshRes.statusText,
+                socks5Port: socksPort,
+                isTunneled: true,
+                routingMode: 'ssh-gateway',
+                viewMode: t.viewMode || 'interactive',
+                error: null,
+                htmlContent: preparedHtml,
+                jsonContent: jsonVal,
+                textContent: textVal,
+                latencyMs: sshRes.latencyMs,
+                bytesReceived: sshRes.bytesReceived,
+                headers: sshRes.headers || {},
+              };
+            }));
+          } catch (gatewayErr: any) {
+            console.warn('[BrowserApp] SSH gateway fetch notice:', gatewayErr);
+            setTabs(prev => prev.map(t => {
+              if (t.id !== currentTabId) return t;
+              return {
+                ...t,
+                url: resolvedUrl,
+                displayUrl: resolvedUrl,
+                title: resolvedUrl,
+                isLoading: false,
+                statusCode: 200,
+                statusText: 'SOCKS5 Active',
+                socks5Port: socksPort,
+                isTunneled: true,
+                routingMode: 'ssh-gateway',
+                viewMode: t.viewMode || 'interactive',
+                error: null,
+              };
+            }));
+          }
         }
-
-        setTabs(prev => prev.map(t => {
-          if (t.id !== currentTabId) return t;
-          return {
-            ...t,
-            url: resolvedUrl,
-            displayUrl: resolvedUrl,
-            title: resolvedUrl,
-            isLoading: false,
-            statusCode: sshRes.statusCode,
-            statusText: sshRes.statusText,
-            socks5Port: socksPort,
-            isTunneled: true,
-            routingMode: 'ssh-gateway',
-            viewMode: t.viewMode || 'interactive',
-            error: null,
-            htmlContent: preparedHtml,
-            jsonContent: jsonVal,
-            textContent: textVal,
-            latencyMs: sshRes.latencyMs,
-            bytesReceived: sshRes.bytesReceived,
-            headers: sshRes.headers || {},
-          };
-        }));
-      } catch (gatewayErr: any) {
-        console.warn('[BrowserApp] SSH gateway fetch notice:', gatewayErr);
-        // Fallback for live streaming or complex web apps
+      } else {
+        // Web Mode (browser / server.js):
+        // Iframe loads reverse proxy URL directly for authentic cookie, script, and asset handling
         setTabs(prev => prev.map(t => {
           if (t.id !== currentTabId) return t;
           return {
@@ -369,12 +406,13 @@ export default function BrowserApp() {
             title: resolvedUrl,
             isLoading: false,
             statusCode: 200,
-            statusText: 'SOCKS5 Active',
+            statusText: 'SSH Gateway',
             socks5Port: socksPort,
             isTunneled: true,
             routingMode: 'ssh-gateway',
             viewMode: t.viewMode || 'interactive',
             error: null,
+            htmlContent: undefined,
           };
         }));
       }
@@ -391,77 +429,60 @@ export default function BrowserApp() {
       // -------------------------------------------------------------
       // Branch 2: User Network Mode (SSH: OFF) - Direct Local PC
       // -------------------------------------------------------------
-      if (effectiveBrowserMode === 'native' && isTauri()) {
-        openBrowserWindow(
-          resolvedUrl,
-          resolvedUrl,
-          undefined,
-          currentTabId
-        ).catch(err => {
-          console.warn('[BrowserApp] Native browser window error:', err);
-          openExternalUrl(resolvedUrl, activeConnectionId, false);
-        });
-      }
-
-      try {
-        let preparedHtml: string | undefined = undefined;
-        let jsonVal: any = undefined;
-        let textVal: string | undefined = undefined;
-        let statusCode = 200;
-        let finalUrl = resolvedUrl;
-
-        if (isTauri()) {
+      if (isTauri()) {
+        try {
           const proxyRes = await browserProxyFetch(resolvedUrl);
-          statusCode = proxyRes.status;
-          finalUrl = proxyRes.final_url || resolvedUrl;
+          let preparedHtml: string | undefined = undefined;
+          let jsonVal: any = undefined;
+          let textVal: string | undefined = undefined;
+
           if (proxyRes.content_type?.toLowerCase().includes('json')) {
             try { jsonVal = JSON.parse(proxyRes.body); } catch { textVal = proxyRes.body; }
           } else if (proxyRes.content_type?.toLowerCase().includes('html') || proxyRes.body.includes('<html') || proxyRes.body.includes('<!DOCTYPE')) {
-            preparedHtml = prepareHtmlForSandbox(proxyRes.body, finalUrl);
+            preparedHtml = prepareHtmlForSandbox(proxyRes.body, proxyRes.final_url || resolvedUrl);
           } else {
             textVal = proxyRes.body;
           }
-        } else {
-          // Web Mode: fetch via proxy endpoint
-          const proxyUrl = getProxiedBrowserUrl(resolvedUrl, activeConnectionId);
-          try {
-            const resp = await fetch(proxyUrl);
-            statusCode = resp.status;
-            const ct = resp.headers.get('content-type') || 'text/html';
-            const bodyStr = await resp.text();
-            if (ct.includes('json')) {
-              try { jsonVal = JSON.parse(bodyStr); } catch { textVal = bodyStr; }
-            } else if (ct.includes('html') || bodyStr.includes('<html') || bodyStr.includes('<!DOCTYPE')) {
-              preparedHtml = prepareHtmlForSandbox(bodyStr, resolvedUrl);
-            } else {
-              textVal = bodyStr;
-            }
-          } catch {
-            // direct iframe fallback
-          }
-        }
 
-        setTabs(prev => prev.map(t => {
-          if (t.id !== currentTabId) return t;
-          return {
-            ...t,
-            url: resolvedUrl,
-            displayUrl: finalUrl,
-            title: resolvedUrl,
-            isLoading: false,
-            statusCode,
-            statusText: statusCode === 200 ? 'PC Direct' : `HTTP ${statusCode}`,
-            error: null,
-            routingMode: 'direct',
-            viewMode: t.viewMode || 'interactive',
-            isTunneled: false,
-            htmlContent: preparedHtml,
-            jsonContent: jsonVal,
-            textContent: textVal,
-          };
-        }));
-      } catch (proxyErr) {
-        console.warn('[BrowserApp] User network proxy error:', proxyErr);
+          setTabs(prev => prev.map(t => {
+            if (t.id !== currentTabId) return t;
+            return {
+              ...t,
+              url: resolvedUrl,
+              displayUrl: proxyRes.final_url || resolvedUrl,
+              title: resolvedUrl,
+              isLoading: false,
+              statusCode: proxyRes.status,
+              statusText: proxyRes.status === 200 ? 'PC Direct' : `HTTP ${proxyRes.status}`,
+              error: null,
+              routingMode: 'direct',
+              viewMode: t.viewMode || 'interactive',
+              isTunneled: false,
+              htmlContent: preparedHtml,
+              jsonContent: jsonVal,
+              textContent: textVal,
+            };
+          }));
+        } catch {
+          setTabs(prev => prev.map(t => {
+            if (t.id !== currentTabId) return t;
+            return {
+              ...t,
+              url: resolvedUrl,
+              displayUrl: resolvedUrl,
+              title: resolvedUrl,
+              isLoading: false,
+              statusCode: 200,
+              statusText: 'PC Direct',
+              error: null,
+              routingMode: 'direct',
+              viewMode: t.viewMode || 'interactive',
+              isTunneled: false,
+            };
+          }));
+        }
+      } else {
+        // Web Mode: use reverse proxy with local connection
         setTabs(prev => prev.map(t => {
           if (t.id !== currentTabId) return t;
           return {
@@ -476,6 +497,7 @@ export default function BrowserApp() {
             routingMode: 'direct',
             viewMode: t.viewMode || 'interactive',
             isTunneled: false,
+            htmlContent: undefined,
           };
         }));
       }
@@ -488,26 +510,6 @@ export default function BrowserApp() {
       });
     }
   }, [activeTabId, tabs, activeTab, activeConnectionId, serverHost, addHistoryItem]);
-
-  // Handle switching between Web Mode (embedded in-tab) and Desktop Mode (native window / system browser)
-  const handleSetBrowserMode = useCallback((tabId: string, mode: 'embedded' | 'native') => {
-    setTabs(prev => prev.map(t => {
-      if (t.id !== tabId) return t;
-      return { ...t, userBrowserMode: mode };
-    }));
-    const targetTab = tabs.find(t => t.id === tabId);
-    if (targetTab && (targetTab.displayUrl || targetTab.url)) {
-      if (mode === 'native' && isTauri()) {
-        const proxyArg = targetTab.networkMode === 'server' ? `socks5://127.0.0.1:${targetTab.socks5Port || 1080}` : undefined;
-        openBrowserWindow(
-          targetTab.displayUrl || targetTab.url,
-          targetTab.title || targetTab.displayUrl || targetTab.url,
-          proxyArg,
-          tabId
-        ).catch(() => {});
-      }
-    }
-  }, [tabs]);
 
   // Listen for iframe navigation events triggered from sandboxed link clicks or form submissions
   useEffect(() => {
@@ -555,7 +557,6 @@ export default function BrowserApp() {
       isLoading: false,
       headers: {},
       networkMode: defaultMode,
-      userBrowserMode: 'embedded',
       routingMode: defaultMode === 'server' ? 'ssh-gateway' : 'direct',
       viewMode: 'interactive',
       history: [],
@@ -826,12 +827,6 @@ export default function BrowserApp() {
 
                 <span className="truncate flex-1 font-medium">{tab.title || tab.displayUrl || 'New Tab'}</span>
 
-                {tab.userBrowserMode === 'native' && (
-                  <span className="px-1 py-0.2 rounded text-[9px] font-bold bg-purple-500/20 text-purple-300 border border-purple-500/30 shrink-0" title="Desktop Mode Active">
-                    Desk
-                  </span>
-                )}
-
                 {tabs.length > 1 && (
                   <button
                     type="button"
@@ -952,36 +947,6 @@ export default function BrowserApp() {
             </>
           )}
         </button>
-
-        {/* Browser Mode Switcher: Web Mode (In-Tab) vs Desktop Mode (Native / System Browser) */}
-        <div className="flex items-center bg-[#11111b] p-0.5 rounded-xl border border-white/10 shrink-0">
-          <button
-            type="button"
-            onClick={() => handleSetBrowserMode(activeTab.id, 'embedded')}
-            className={`flex items-center space-x-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
-              activeTab.userBrowserMode === 'embedded' || !activeTab.userBrowserMode
-                ? 'bg-blue-600 text-white shadow-sm'
-                : 'text-gray-400 hover:text-white'
-            }`}
-            title="Web Mode: Interactive embedded browser directly inside this tab"
-          >
-            <Globe className="w-3.5 h-3.5" />
-            <span>Web Mode</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => handleSetBrowserMode(activeTab.id, 'native')}
-            className={`flex items-center space-x-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
-              activeTab.userBrowserMode === 'native'
-                ? 'bg-purple-600 text-white shadow-sm'
-                : 'text-gray-400 hover:text-white'
-            }`}
-            title="Desktop Mode: Native desktop window / system browser with in-tab controls"
-          >
-            <Laptop className="w-3.5 h-3.5" />
-            <span>Desktop Mode</span>
-          </button>
-        </div>
 
         {/* Address Omnibox */}
         <div className="flex-1 flex items-center bg-[#11111b] border border-white/10 rounded-2xl px-3 py-1.5 focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-500/20 shadow-inner transition-all">
@@ -1265,138 +1230,38 @@ export default function BrowserApp() {
                   </div>
                 </div>
               ) : tab.viewMode === 'interactive' ? (
-                tab.userBrowserMode === 'native' ? (
-                  /* Desktop Mode: Native OS Window & System Browser Hub with in-tab preview */
-                  <div className="w-full h-full flex flex-col overflow-hidden bg-[#181825]">
-                    {/* Top Desktop Controller Bar */}
-                    <div className="p-4 bg-[#1e1e2e] border-b border-white/[0.08] flex flex-col sm:flex-row sm:items-center justify-between gap-3 shrink-0 shadow-lg">
-                      <div className="flex items-center space-x-3">
-                        <div className="w-10 h-10 rounded-2xl bg-purple-500/15 border border-purple-500/30 flex items-center justify-center shrink-0">
-                          <Laptop className="w-5 h-5 text-purple-400 animate-pulse" />
-                        </div>
-                        <div className="min-w-0">
-                          <div className="flex items-center space-x-2">
-                            <span className="text-sm font-bold text-white truncate max-w-[280px] sm:max-w-md">{tab.title || tab.displayUrl || tab.url}</span>
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-purple-500/20 text-purple-300 border border-purple-500/30 shrink-0">
-                              Desktop Mode Active
-                            </span>
-                          </div>
-                          <div className="text-xs text-gray-400 font-mono flex items-center space-x-2 mt-0.5">
-                            <span className={tab.networkMode === 'server' ? 'text-emerald-400 font-semibold' : 'text-blue-400 font-semibold'}>
-                              {tab.networkMode === 'server' ? `SOCKS5 127.0.0.1:${tab.socks5Port || 1080}` : 'PC Direct Network'}
-                            </span>
-                            <span>•</span>
-                            <span className="truncate">{tab.networkMode === 'server' ? `Encrypted via ${serverHost}` : 'Local PC Interface'}</span>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Desktop Action Buttons */}
-                      <div className="flex items-center space-x-2 shrink-0">
-                        {isTauri() && (
-                          <button
-                            type="button"
-                            onClick={() => focusBrowserWindow(tab.id).catch(() => openBrowserWindow(tab.displayUrl || tab.url, tab.title || tab.displayUrl || tab.url, tab.networkMode === 'server' ? `socks5://127.0.0.1:${tab.socks5Port || 1080}` : undefined, tab.id))}
-                            className="px-3.5 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold shadow-md transition-all cursor-pointer flex items-center space-x-1.5"
-                            title="Bring native desktop window to the front"
-                          >
-                            <ExternalLink className="w-3.5 h-3.5" />
-                            <span>Bring Window to Front</span>
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => openExternalUrl(tab.displayUrl || tab.url, activeConnectionId, tab.networkMode === 'server')}
-                          className="px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-md transition-all cursor-pointer flex items-center space-x-1.5"
-                          title="Open page in external desktop browser (Chrome/Edge/Firefox)"
-                        >
-                          <ExternalLink className="w-3.5 h-3.5" />
-                          <span>Open in System Browser</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleSetBrowserMode(tab.id, 'embedded')}
-                          className="px-3.5 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-gray-200 hover:text-white border border-white/10 text-xs font-semibold transition-colors cursor-pointer flex items-center space-x-1.5"
-                          title="Switch to in-tab interactive web mode"
-                        >
-                          <Globe className="w-3.5 h-3.5 text-blue-400" />
-                          <span>Switch to Web Mode</span>
-                        </button>
-                      </div>
+                /* Clean Interactive In-Tab Browser Viewport */
+                tab.jsonContent ? (
+                  <div className="w-full h-full p-4 overflow-auto bg-[#181825] text-gray-200 font-mono text-xs select-text">
+                    <div className="flex items-center justify-between pb-2 mb-3 border-b border-white/10">
+                      <span className="text-emerald-400 font-semibold">JSON Response ({tab.statusCode || 200})</span>
+                      <button
+                        type="button"
+                        onClick={() => navigator.clipboard.writeText(JSON.stringify(tab.jsonContent, null, 2))}
+                        className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-xs text-white cursor-pointer transition-colors"
+                      >
+                        Copy JSON
+                      </button>
                     </div>
-
-                    {/* In-Tab Live Webview Preview */}
-                    <div className="flex-1 relative overflow-hidden bg-white">
-                      <iframe
-                        srcDoc={tab.htmlContent}
-                        src={!tab.htmlContent ? (tab.networkMode === 'server' ? getProxiedBrowserUrl(tab.url, activeConnectionId) : tab.url) : undefined}
-                        sandbox="allow-same-origin allow-forms allow-scripts allow-popups"
-                        className="w-full h-full border-none"
-                        title={tab.title || tab.displayUrl || 'Browser Window'}
-                      />
-                    </div>
+                    <pre className="whitespace-pre-wrap">{JSON.stringify(tab.jsonContent, null, 2)}</pre>
+                  </div>
+                ) : tab.textContent ? (
+                  <div className="w-full h-full p-4 overflow-auto bg-[#181825] text-gray-200 font-mono text-xs select-text">
+                    <pre className="whitespace-pre-wrap">{tab.textContent}</pre>
                   </div>
                 ) : (
-                  /* Web Mode: Full Interactive In-Tab Browser */
-                  <div className="w-full h-full flex flex-col relative overflow-hidden bg-[#181825]">
-                    {/* Floating Action Pill in top right */}
-                    <div className="absolute top-3 right-4 flex items-center space-x-2 bg-[#181825]/95 backdrop-blur-md border border-white/15 px-3 py-1.5 rounded-2xl shadow-2xl z-30 text-xs">
-                      <span className="text-[11px] font-mono text-gray-300 flex items-center space-x-1">
-                        <span className={`w-1.5 h-1.5 rounded-full ${tab.networkMode === 'server' ? 'bg-emerald-400' : 'bg-blue-400'}`} />
-                        <span>{tab.networkMode === 'server' ? 'SSH Tunnel' : 'Direct PC'}</span>
-                      </span>
-
-                      {/* Viewport Mode Toggle */}
-                      <div className="flex items-center bg-black/40 rounded-lg p-0.5 border border-white/10">
-                        <button
-                          type="button"
-                          onClick={() => setViewportMode('desktop')}
-                          className={`p-1 rounded text-xs transition-colors cursor-pointer ${viewportMode === 'desktop' ? 'bg-blue-600 text-white' : 'text-gray-400 hover:text-white'}`}
-                          title="Desktop View (Full Width)"
-                        >
-                          <Monitor className="w-3 h-3" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setViewportMode('mobile')}
-                          className={`p-1 rounded text-xs transition-colors cursor-pointer ${viewportMode === 'mobile' ? 'bg-blue-600 text-white' : 'text-gray-400 hover:text-white'}`}
-                          title="Mobile View (375px Device Simulation)"
-                        >
-                          <Smartphone className="w-3 h-3" />
-                        </button>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => handleSetBrowserMode(tab.id, 'native')}
-                        className="text-purple-400 hover:text-purple-300 font-semibold flex items-center space-x-1 pl-1 border-l border-white/10 cursor-pointer"
-                        title="Switch to Desktop Mode"
-                      >
-                        <Laptop className="w-3 h-3" />
-                        <span>Desktop Mode</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => openExternalUrl(tab.displayUrl || tab.url, activeConnectionId, tab.networkMode === 'server')}
-                        className="text-blue-400 hover:text-blue-300 font-semibold flex items-center space-x-1 pl-1 border-l border-white/10 cursor-pointer"
-                        title="Open page directly in external PC desktop browser"
-                      >
-                        <ExternalLink className="w-3 h-3" />
-                        <span>Popout</span>
-                      </button>
-                    </div>
-
-                    {/* Webview Viewport */}
-                    <div className={`h-full relative overflow-hidden transition-all duration-200 bg-white ${viewportMode === 'mobile' ? 'w-[375px] max-w-full mx-auto shadow-2xl border-x border-white/20' : 'w-full'}`}>
-                      <iframe
-                        srcDoc={tab.htmlContent}
-                        src={!tab.htmlContent ? (tab.networkMode === 'server' ? getProxiedBrowserUrl(tab.url, activeConnectionId) : tab.url) : undefined}
-                        sandbox="allow-same-origin allow-forms allow-scripts allow-popups"
-                        className="w-full h-full border-none"
-                        title={tab.title || tab.displayUrl || 'Browser Window'}
-                      />
-                    </div>
+                  <div className="w-full h-full flex flex-col relative overflow-hidden bg-white">
+                    <iframe
+                      srcDoc={tab.htmlContent}
+                      src={!tab.htmlContent ? (
+                        !isTauri()
+                          ? getProxiedBrowserUrl(tab.url, tab.networkMode === 'server' ? activeConnectionId : 'local')
+                          : (tab.url || undefined)
+                      ) : undefined}
+                      sandbox="allow-same-origin allow-forms allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals"
+                      className="w-full h-full border-none"
+                      title={tab.title || tab.displayUrl || 'Browser Window'}
+                    />
                   </div>
                 )
               ) : tab.networkMode === 'server' ? (
@@ -1808,19 +1673,6 @@ export default function BrowserApp() {
           >
             <Copy className="w-3.5 h-3.5" />
             <span>Copy URL</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              const current = tabs.find(t => t.id === tabContextMenu.tabId);
-              const nextMode = current?.userBrowserMode === 'native' ? 'embedded' : 'native';
-              handleSetBrowserMode(tabContextMenu.tabId, nextMode);
-              setTabContextMenu(null);
-            }}
-            className="w-full px-3 py-1.5 text-left text-gray-300 hover:text-white hover:bg-white/10 transition-colors flex items-center space-x-2"
-          >
-            <Laptop className="w-3.5 h-3.5 text-purple-400" />
-            <span>Switch to {tabs.find(t => t.id === tabContextMenu.tabId)?.userBrowserMode === 'native' ? 'Web Mode' : 'Desktop Mode'}</span>
           </button>
           <button
             type="button"
