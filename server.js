@@ -5755,14 +5755,38 @@ fi
         }
       }
       let sftp = entry.sftp || await getSftp(entry.client);
+      if (!entry.accountMap && entry.client) {
+        entry.accountMap = { uidMap: { '0': 'root' }, gidMap: { '0': 'root' } };
+        runRemoteExec(entry.client, "getent passwd 2>/dev/null || cat /etc/passwd 2>/dev/null; echo '---GROUPS---'; getent group 2>/dev/null || cat /etc/group 2>/dev/null").then(res => {
+          const [passwdSec, groupSec] = (res.stdout || '').split('---GROUPS---');
+          if (passwdSec) {
+            for (const line of passwdSec.split('\n')) {
+              const p = line.trim().split(':');
+              if (p.length >= 3 && p[0] && p[2]) entry.accountMap.uidMap[p[2]] = p[0];
+            }
+          }
+          if (groupSec) {
+            for (const line of groupSec.split('\n')) {
+              const p = line.trim().split(':');
+              if (p.length >= 3 && p[0] && p[2]) entry.accountMap.gidMap[p[2]] = p[0];
+            }
+          }
+        }).catch(() => {});
+      }
       return new Promise((resolve, reject) => {
         sftp.readdir(target, (err, list) => {
           if (err) return reject(new Error(`sftp_list_dir failed on '${target}': ${err.message}`));
+          const uMap = (entry.accountMap && entry.accountMap.uidMap) || { '0': 'root' };
+          const gMap = (entry.accountMap && entry.accountMap.gidMap) || { '0': 'root' };
           const results = (list || []).slice(0, 10000).map(item => {
             const isDir = (item.attrs.mode & 0o040000) !== 0;
             const isLink = (item.attrs.mode & 0o120000) === 0o120000;
             const size = item.attrs.size || 0;
             const mtime = item.attrs.mtime ? item.attrs.mtime * 1000 : Date.now();
+            const rawUid = item.attrs.uid !== undefined ? String(item.attrs.uid) : '';
+            const rawGid = item.attrs.gid !== undefined ? String(item.attrs.gid) : '';
+            const owner = uMap[rawUid] || (rawUid === '0' ? 'root' : rawUid);
+            const group = gMap[rawGid] || (rawGid === '0' ? 'root' : rawGid);
             return {
               name: item.filename,
               path: path.posix.join(target, item.filename),
@@ -5774,8 +5798,8 @@ fi
               permissions: formatPermissions(item.attrs.mode),
               modified: mtime,
               modified_formatted: new Date(mtime).toLocaleString(),
-              owner: item.attrs.uid !== undefined ? String(item.attrs.uid) : '',
-              group: item.attrs.gid !== undefined ? String(item.attrs.gid) : ''
+              owner,
+              group
             };
           });
           results.sort((a, b) => (a.is_dir && !b.is_dir ? -1 : !a.is_dir && b.is_dir ? 1 : a.name.localeCompare(b.name)));

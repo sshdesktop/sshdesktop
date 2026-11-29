@@ -7,7 +7,8 @@ import { useWindowManager } from '../../lib/hooks/useWindowManager';
 import { useWindowedList } from '../../lib/hooks/useWindowedList';
 import { 
   sftpListDir, sftpReadFileBase64, sftpReadTextFile, sftpWriteFile, sftpWriteTextFile,
-  sftpRename, sftpMkdir, sftpDownloadFile, sshExec, sendDesktopNotification, sftpFolderSize 
+  sftpRename, sftpMkdir, sftpDownloadFile, sshExec, sendDesktopNotification, sftpFolderSize,
+  userList, groupList
 } from '../../lib/tauri-bridge';
 
 import { 
@@ -256,6 +257,78 @@ export const FileManager: React.FC = () => {
     }
   }, []);
 
+  // User/Group Account Maps for resolving numeric UIDs/GIDs to actual usernames/group names
+  const accountMapsRef = useRef<{
+    connId: string;
+    uidMap: Map<string, string>;
+    gidMap: Map<string, string>;
+  }>({
+    connId: '',
+    uidMap: new Map([['0', 'root']]),
+    gidMap: new Map([['0', 'root']]),
+  });
+
+  const resolveOwnerString = useCallback((rawOwner: any, rawGroup?: any): string => {
+    const uMap = accountMapsRef.current.uidMap;
+    const gMap = accountMapsRef.current.gidMap;
+    let o = String(rawOwner ?? '').trim();
+    let g = String(rawGroup ?? '').trim();
+
+    if (o.includes(':')) {
+      const [uPart, gPart] = o.split(':');
+      const resU = uMap.get(uPart) || (uPart === '0' ? 'root' : uPart);
+      const resG = gMap.get(gPart) || (gPart === '0' ? 'root' : gPart);
+      return resU && resG && resU !== resG ? `${resU}:${resG}` : (resU || resG || 'root');
+    }
+
+    if (/^\d+$/.test(o)) {
+      o = uMap.get(o) || (o === '0' ? 'root' : o);
+    }
+    if (!o) o = 'root';
+
+    if (g && /^\d+$/.test(g)) {
+      g = gMap.get(g) || (g === '0' ? 'root' : g);
+    }
+
+    return (g && g !== o && !/^\d+$/.test(g)) ? `${o}:${g}` : o;
+  }, []);
+
+  useEffect(() => {
+    if (!activeConnId) return;
+    if (accountMapsRef.current.connId === activeConnId && accountMapsRef.current.uidMap.size > 1) {
+      return;
+    }
+    Promise.allSettled([userList(activeConnId), groupList(activeConnId)]).then(([usersRes, groupsRes]) => {
+      const uMap = new Map<string, string>([['0', 'root']]);
+      const gMap = new Map<string, string>([['0', 'root']]);
+      if (usersRes.status === 'fulfilled' && Array.isArray(usersRes.value)) {
+        for (const u of usersRes.value) {
+          if (u && (u.username || u.name)) {
+            const uname = u.username || u.name;
+            if (u.uid !== undefined) uMap.set(String(u.uid), uname);
+          }
+        }
+      }
+      if (groupsRes.status === 'fulfilled' && Array.isArray(groupsRes.value)) {
+        for (const g of groupsRes.value) {
+          if (g && (g.name || g.groupname)) {
+            const gname = g.name || g.groupname;
+            if (g.gid !== undefined) gMap.set(String(g.gid), gname);
+          }
+        }
+      }
+      accountMapsRef.current = { connId: activeConnId, uidMap: uMap, gidMap: gMap };
+      setFiles(prev => prev.map(f => {
+        if (/^\d+$/.test(f.owner) || f.owner.includes(':')) {
+          return { ...f, owner: resolveOwnerString(f.owner) };
+        }
+        return f;
+      }));
+    }).catch(err => {
+      console.warn('Failed to load user/group map in filemanager:', err);
+    });
+  }, [activeConnId, resolveOwnerString]);
+
   // Directory Loader
   const loadDirectory = useCallback(async (path: string, force: boolean = false) => {
     const clean = path.replace(/\/+/g, '/') || '/';
@@ -278,7 +351,7 @@ export const FileManager: React.FC = () => {
           size: item.is_dir ? '—' : formatRawBytes(item.size),
           rawSize: item.is_dir ? -1 : (item.size || 0),
           permissions: item.permissions || (item.is_dir ? 'drwxr-xr-x' : '-rw-r--r--'),
-          owner: item.owner || 'root',
+          owner: resolveOwnerString(item.owner, item.group),
           modified: item.modified ? new Date(item.modified * 1000).toLocaleDateString() : 'Recent',
           extension: item.name.includes('.') ? item.name.split('.').pop()?.toLowerCase() : undefined,
         }));
@@ -301,7 +374,7 @@ export const FileManager: React.FC = () => {
               size: item.is_dir ? '—' : formatRawBytes(item.size),
               rawSize: item.is_dir ? -1 : (item.size || 0),
               permissions: item.permissions || (item.is_dir ? 'drwxr-xr-x' : '-rw-r--r--'),
-              owner: item.owner || 'root',
+              owner: resolveOwnerString(item.owner, item.group),
               modified: item.modified ? new Date(item.modified * 1000).toLocaleDateString() : 'Recent',
               extension: item.name.includes('.') ? item.name.split('.').pop()?.toLowerCase() : undefined,
             }));

@@ -190,8 +190,8 @@ pub async fn sftp_list_dir(
                         is_dir,
                         is_symlink,
                         permissions,
-                        owner: entry.metadata().uid.map(|u| u.to_string()).unwrap_or_default(),
-                        group: entry.metadata().gid.map(|g| g.to_string()).unwrap_or_default(),
+                        owner: entry.metadata().uid.map(|u| if u == 0 { "root".to_string() } else { u.to_string() }).unwrap_or_default(),
+                        group: entry.metadata().gid.map(|g| if g == 0 { "root".to_string() } else { g.to_string() }).unwrap_or_default(),
                         modified,
                     });
                 }

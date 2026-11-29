@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { Key, Users, X, RefreshCw, AlertTriangle, ShieldCheck } from 'lucide-react';
 import { RemoteFile } from '../types';
 import { sftpChmod, sftpChown, userList, groupList } from '../../../lib/tauri-bridge';
@@ -125,6 +125,13 @@ export const ChownModal: React.FC<ChownModalProps> = ({
   const [group, setGroup] = useState('');
   const [availableUsers, setAvailableUsers] = useState<string[]>([]);
   const [availableGroups, setAvailableGroups] = useState<string[]>([]);
+  const [accountMap, setAccountMap] = useState<{
+    uidMap: Map<string, string>;
+    gidMap: Map<string, string>;
+  }>({
+    uidMap: new Map([['0', 'root']]),
+    gidMap: new Map([['0', 'root']]),
+  });
   const [isLoadingAccounts, setIsLoadingAccounts] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -137,8 +144,12 @@ export const ChownModal: React.FC<ChownModalProps> = ({
     // 1. Pre-populate from target owner string if present (e.g. "root:root" or "ubuntu")
     if (target?.owner) {
       const parts = target.owner.trim().split(/[:\s]+/);
-      setOwner(parts[0] || '');
-      setGroup(parts[1] || parts[0] || '');
+      const rawU = parts[0] || '';
+      const rawG = parts[1] || parts[0] || '';
+      const resolvedUser = accountMap.uidMap.get(rawU) || (rawU === '0' ? 'root' : rawU);
+      const resolvedGroup = accountMap.gidMap.get(rawG) || accountMap.uidMap.get(rawG) || (rawG === '0' ? 'root' : rawG);
+      setOwner(resolvedUser);
+      setGroup(resolvedGroup);
     } else {
       setOwner('');
       setGroup('');
@@ -151,17 +162,47 @@ export const ChownModal: React.FC<ChownModalProps> = ({
         userList(activeConnId),
         groupList(activeConnId),
       ]).then(([usersRes, groupsRes]) => {
+        const uMap = new Map<string, string>([['0', 'root']]);
+        const gMap = new Map<string, string>([['0', 'root']]);
+
         if (usersRes.status === 'fulfilled' && Array.isArray(usersRes.value)) {
-          const uNames = usersRes.value
-            .map((u: any) => (typeof u === 'string' ? u : u.username || u.name || ''))
-            .filter(Boolean);
+          const uNames: string[] = [];
+          for (const u of usersRes.value) {
+            const uname = typeof u === 'string' ? u : (u.username || u.name || '');
+            if (uname) {
+              uNames.push(uname);
+              if (u.uid !== undefined) uMap.set(String(u.uid), uname);
+            }
+          }
           setAvailableUsers(Array.from(new Set(uNames)).sort());
         }
+
         if (groupsRes.status === 'fulfilled' && Array.isArray(groupsRes.value)) {
-          const gNames = groupsRes.value
-            .map((g: any) => (typeof g === 'string' ? g : g.name || ''))
-            .filter(Boolean);
+          const gNames: string[] = [];
+          for (const g of groupsRes.value) {
+            const gname = typeof g === 'string' ? g : (g.name || g.groupname || '');
+            if (gname) {
+              gNames.push(gname);
+              if (g.gid !== undefined) gMap.set(String(g.gid), gname);
+            }
+          }
           setAvailableGroups(Array.from(new Set(gNames)).sort());
+        }
+
+        setAccountMap({ uidMap: uMap, gidMap: gMap });
+
+        // Resolve target owner / group if they were numeric or from target
+        if (target?.owner) {
+          const parts = target.owner.trim().split(/[:\s]+/);
+          const rawU = parts[0] || '';
+          const rawG = parts[1] || parts[0] || '';
+          const resolvedUser = uMap.get(rawU) || (rawU === '0' ? 'root' : rawU);
+          const resolvedGroup = gMap.get(rawG) || uMap.get(rawG) || (rawG === '0' ? 'root' : rawG);
+          setOwner(resolvedUser);
+          setGroup(resolvedGroup);
+        } else {
+          setOwner(prev => (/^\d+$/.test(prev) ? (uMap.get(prev) || (prev === '0' ? 'root' : prev)) : prev));
+          setGroup(prev => (/^\d+$/.test(prev) ? (gMap.get(prev) || uMap.get(prev) || (prev === '0' ? 'root' : prev)) : prev));
         }
       }).catch(err => {
         console.warn('Could not load server users/groups:', err);
@@ -170,6 +211,16 @@ export const ChownModal: React.FC<ChownModalProps> = ({
       });
     }
   }, [isOpen, target, activeConnId]);
+
+  const resolvedExistingOwner = useMemo(() => {
+    if (!target?.owner) return '';
+    const parts = target.owner.trim().split(/[:\s]+/);
+    const uPart = parts[0] || '';
+    const gPart = parts[1] || '';
+    const resU = accountMap.uidMap.get(uPart) || (uPart === '0' ? 'root' : uPart);
+    const resG = gPart ? (accountMap.gidMap.get(gPart) || (gPart === '0' ? 'root' : gPart)) : '';
+    return resG && resG !== resU ? `${resU}:${resG}` : resU;
+  }, [target?.owner, accountMap]);
 
   if (!isOpen) return null;
 
@@ -195,8 +246,12 @@ export const ChownModal: React.FC<ChownModalProps> = ({
     }
   };
 
-  const commonUsers = Array.from(new Set(['root', owner, ...availableUsers.slice(0, 4)].filter(Boolean)));
-  const commonGroups = Array.from(new Set(['root', group, 'sudo', 'www-data', 'docker', ...availableGroups.slice(0, 3)].filter(Boolean)));
+  const commonUsers = Array.from(
+    new Set(['root', owner, ...availableUsers.slice(0, 4)].filter(u => Boolean(u) && !/^\d+$/.test(u)))
+  );
+  const commonGroups = Array.from(
+    new Set(['root', group, 'sudo', 'www-data', 'docker', ...availableGroups.slice(0, 3)].filter(g => Boolean(g) && !/^\d+$/.test(g)))
+  );
 
   return (
     <PortalModal isOpen={isOpen && (!!target || selectedFiles.length > 0)} onClose={onClose}>
@@ -212,7 +267,9 @@ export const ChownModal: React.FC<ChownModalProps> = ({
         {target?.owner && (
           <div className="bg-purple-500/10 border border-purple-500/20 rounded-xl px-3 py-1.5 flex items-center justify-between text-xs text-purple-300 font-mono">
             <span>Existing Owner:</span>
-            <span className="font-bold text-white bg-black/40 px-2 py-0.5 rounded">{target.owner}</span>
+            <span className="font-bold text-white bg-black/40 px-2 py-0.5 rounded">
+              {resolvedExistingOwner || target.owner}
+            </span>
           </div>
         )}
 
