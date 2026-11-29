@@ -43,7 +43,10 @@ import {
   ZoomOut,
   Maximize2,
   Save,
-  ShieldAlert
+  ShieldAlert,
+  Lock,
+  Unlock,
+  Zap
 } from 'lucide-react';
 import {
   sftpReadTextFile,
@@ -78,6 +81,8 @@ interface FileTab {
   mediaUrl?: string;
   fileSize?: number;
   initialHash?: string;
+  isReadOnly?: boolean;
+  readOnlyReason?: string;
 }
 
 const MAX_EDITOR_WARN_BYTES = 5 * 1024 * 1024;
@@ -232,6 +237,20 @@ export default function CodeEditor() {
   const monacoRef = useRef<any>(null);
   const handleSaveRef = useRef<() => Promise<void>>(() => Promise.resolve());
   const handleSaveAllRef = useRef<() => Promise<boolean>>(() => Promise.resolve(true));
+
+  // Auto Save State & References
+  const [autoSaveEnabled, setAutoSaveEnabled] = useState<boolean>(() => {
+    const saved = localStorage.getItem('sshdesktop_editor_autosave');
+    return saved !== null ? saved === 'true' : true;
+  });
+  const [autoSaveStatus, setAutoSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [lastAutoSaveTime, setLastAutoSaveTime] = useState<Date | null>(null);
+  const autoSaveTimerRef = useRef<any>(null);
+  const isAutoSavingRef = useRef<boolean>(false);
+  const filesRef = useRef<FileTab[]>(files);
+  useEffect(() => {
+    filesRef.current = files;
+  }, [files]);
 
   // VS Code Language Mode Selector State
   const [isLanguagePickerOpen, setIsLanguagePickerOpen] = useState<boolean>(false);
@@ -1088,10 +1107,28 @@ export default function CodeEditor() {
         setActiveFileId(newTab.id);
         addRecentFile(clean);
       } else {
-        // Large-file guard before reading content into Monaco
+        // Large-file guard and write-permission verification before reading content into Monaco
         const escapedClean = clean.replace(/'/g, "'\\''");
-        const sizeRes = await sshExec(activeConnId, `(stat -c '%s' '${escapedClean}' 2>/dev/null || wc -c < '${escapedClean}' 2>/dev/null || echo 0)`).catch(() => null);
-        const remoteSize = parseInt((sizeRes?.stdout || '0').trim(), 10);
+        const checkRes = await sshExec(
+          activeConnId,
+          `printf "SIZE=%s\nWRITE=%s\n" "$(stat -c '%s' '${escapedClean}' 2>/dev/null || wc -c < '${escapedClean}' 2>/dev/null || echo 0)" "$([ -w '${escapedClean}' ] && echo '1' || echo '0')"`
+        ).catch(() => null);
+
+        const checkOutput = (checkRes?.stdout || '').trim();
+        let remoteSize = 0;
+        let isReadOnly = false;
+
+        const sizeMatch = checkOutput.match(/SIZE=(\d+)/);
+        if (sizeMatch) {
+          remoteSize = parseInt(sizeMatch[1], 10);
+        }
+        const writeMatch = checkOutput.match(/WRITE=(\d+)/);
+        if (writeMatch) {
+          isReadOnly = writeMatch[1] === '0';
+        } else if (checkRes && checkRes.exit_code !== 0) {
+          isReadOnly = true;
+        }
+
         if (Number.isFinite(remoteSize) && remoteSize > MAX_EDITOR_WARN_BYTES) {
           const mb = (remoteSize / (1024 * 1024)).toFixed(1);
           if (!window.confirm(`'${fileName}' is ${mb} MB. Opening files larger than 5 MB in the editor can cause sluggishness. Continue anyway?`)) {
@@ -1113,6 +1150,8 @@ export default function CodeEditor() {
           isMedia: false,
           fileSize: Number.isFinite(remoteSize) && remoteSize > 0 ? remoteSize : content.length,
           initialHash,
+          isReadOnly,
+          readOnlyReason: isReadOnly ? 'No write permission for current user' : undefined,
         };
         setFiles(prev => [...prev, newTab]);
         setActiveFileId(newTab.id);
@@ -1166,6 +1205,10 @@ export default function CodeEditor() {
   // Save active file
   const handleSave = useCallback(async () => {
     if (!activeFile || activeFile.isMedia) return;
+    if (activeFile.isReadOnly) {
+      showEditorToast(`Cannot save: '${activeFile.name}' is read-only (no write permission)`);
+      return;
+    }
     setLoading(true);
     setLoadingAction(`Saving ${activeFile.name}...`);
     setError(null);
@@ -1234,7 +1277,7 @@ export default function CodeEditor() {
   }, [handleSave]);
 
   const handleSaveAll = useCallback(async (): Promise<boolean> => {
-    const modified = files.filter(f => f.isModified && !f.isMedia);
+    const modified = files.filter(f => f.isModified && !f.isMedia && !f.isReadOnly);
     if (modified.length === 0) return true;
     setLoading(true);
     setLoadingAction('Saving all modified files...');
@@ -1280,6 +1323,103 @@ export default function CodeEditor() {
   useEffect(() => {
     handleSaveAllRef.current = handleSaveAll;
   }, [handleSaveAll]);
+
+  // Helper to re-verify if file permissions have changed
+  const handleRecheckPermissions = useCallback(async (tabId: string) => {
+    const target = filesRef.current.find(f => f.id === tabId);
+    if (!target || !target.remotePath) return;
+    const escaped = target.remotePath.replace(/'/g, "'\\''");
+    const checkRes = await sshExec(activeConnId, `[ -w '${escaped}' ] && echo '1' || echo '0'`).catch(() => null);
+    const isWritable = (checkRes?.stdout || '').trim() === '1';
+    setFiles(prev => prev.map(f => f.id === tabId ? {
+      ...f,
+      isReadOnly: !isWritable,
+      readOnlyReason: !isWritable ? 'No write permission for current user' : undefined,
+    } : f));
+    showEditorToast(isWritable ? `Write permission confirmed for ${target.name}` : `${target.name} is still read-only`);
+  }, [activeConnId, showEditorToast]);
+
+  // Enterprise Auto-Save All Files Controller
+  const triggerAutoSaveAll = useCallback(async (customFiles?: FileTab[]) => {
+    if (isAutoSavingRef.current) return;
+    const targetFiles = customFiles || filesRef.current;
+    const dirtyFiles = targetFiles.filter(f => f.isModified && !f.isMedia && !f.isReadOnly && f.remotePath);
+    if (dirtyFiles.length === 0) return;
+
+    isAutoSavingRef.current = true;
+    setAutoSaveStatus('saving');
+
+    const savedIds = new Set<string>();
+    const hashUpdates = new Map<string, string>();
+
+    for (const f of dirtyFiles) {
+      try {
+        await saveFileWithElevatedFallback(activeConnId, f.remotePath, f.content);
+        const nextHash = await computeContentSha256Hex(f.content);
+        savedIds.add(f.id);
+        if (nextHash) hashUpdates.set(f.id, nextHash);
+      } catch (err: any) {
+        console.warn(`[AutoSave] Could not auto-save ${f.name}:`, err);
+        const errMsg = String(err?.message || err);
+        if (isPermissionDenied(errMsg)) {
+          setFiles(prev => prev.map(file => file.id === f.id ? {
+            ...file,
+            isReadOnly: true,
+            readOnlyReason: 'Write permission denied',
+          } : file));
+        }
+      }
+    }
+
+    if (savedIds.size > 0) {
+      setFiles(prev => prev.map(f => {
+        if (savedIds.has(f.id)) {
+          return {
+            ...f,
+            isModified: false,
+            initialHash: hashUpdates.get(f.id) || f.initialHash,
+          };
+        }
+        return f;
+      }));
+      setAutoSaveStatus('saved');
+      setLastAutoSaveTime(new Date());
+      setTimeout(() => {
+        setAutoSaveStatus(curr => (curr === 'saved' ? 'idle' : curr));
+      }, 2500);
+    } else {
+      setAutoSaveStatus('idle');
+    }
+
+    isAutoSavingRef.current = false;
+  }, [activeConnId, saveFileWithElevatedFallback]);
+
+  // Debounced auto-save schedule after typing
+  const scheduleAutoSave = useCallback(() => {
+    if (!autoSaveEnabled) return;
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+    }
+    autoSaveTimerRef.current = setTimeout(() => {
+      triggerAutoSaveAll();
+    }, 1500);
+  }, [autoSaveEnabled, triggerAutoSaveAll]);
+
+  // Window blur / background trigger for auto-save
+  useEffect(() => {
+    const handleWindowBlur = () => {
+      if (autoSaveEnabled) {
+        triggerAutoSaveAll();
+      }
+    };
+    window.addEventListener('blur', handleWindowBlur);
+    return () => {
+      window.removeEventListener('blur', handleWindowBlur);
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+      }
+    };
+  }, [autoSaveEnabled, triggerAutoSaveAll]);
 
   // Tab Close Handling
   const requestCloseTab = (id: string, e?: React.MouseEvent) => {
@@ -2335,6 +2475,23 @@ export default function CodeEditor() {
   const commandsList = useMemo(() => [
     { title: 'File: Save Active File', shortcut: '⌘S / Ctrl+S', action: () => handleSave() },
     { title: 'File: Save All Modified Files', shortcut: 'Ctrl+Shift+S', action: () => handleSaveAll() },
+    {
+      title: 'File: Toggle Auto-Save',
+      shortcut: '',
+      action: () => {
+        setAutoSaveEnabled(prev => {
+          const next = !prev;
+          localStorage.setItem('sshdesktop_editor_autosave', String(next));
+          showEditorToast(`Auto-Save ${next ? 'Enabled' : 'Disabled'}`);
+          return next;
+        });
+      }
+    },
+    {
+      title: 'File: Re-check Write Permissions for Active File',
+      shortcut: '',
+      action: () => activeFile?.id && handleRecheckPermissions(activeFile.id)
+    },
     { title: 'File: New Untitled Document', shortcut: 'Ctrl+N', action: () => newUntitledFile() },
     { title: 'File: Close Active Editor', shortcut: 'Ctrl+W', action: () => activeFile?.id && requestCloseTab(activeFile.id) },
     { title: 'Edit: Find in Document', shortcut: '⌘F / Ctrl+F', action: () => editorRef.current?.trigger('keyboard', 'actions.find', null) },
@@ -2355,7 +2512,7 @@ export default function CodeEditor() {
     { title: 'Preferences: Catppuccin Mocha Theme', shortcut: '', action: () => setEditorTheme('catppuccin-mocha') },
     { title: 'Change Language Mode (Syntax Highlighting)', shortcut: 'Ctrl+K M', action: () => setIsLanguagePickerOpen(true) },
     { title: 'Terminal: Add New Bash Terminal in Current Folder', shortcut: '', action: () => addNewTerminal() },
-  ], [handleSave, handleSaveAll, activeFile, addNewTerminal]);
+  ], [handleSave, handleSaveAll, handleRecheckPermissions, showEditorToast, activeFile, addNewTerminal]);
 
   return (
     <div className={`flex h-full bg-[#1e1e2e] text-[#cdd6f4] font-sans antialiased overflow-hidden select-none relative ${loading || loadingTree || loadingAction ? 'cursor-mac-wait' : ''}`}>
@@ -2881,7 +3038,12 @@ export default function CodeEditor() {
             {files.map(file => (
               <div
                 key={file.id}
-                onClick={() => setActiveFileId(file.id)}
+                onClick={() => {
+                  if (autoSaveEnabled && activeFile && activeFile.isModified && !activeFile.isReadOnly && !activeFile.isMedia) {
+                    triggerAutoSaveAll();
+                  }
+                  setActiveFileId(file.id);
+                }}
                 onContextMenu={(e) => handleTabContextMenu(e, file.id)}
                 className={`flex items-center space-x-2 px-3 py-1 rounded-t-md text-xs font-mono transition-colors cursor-pointer group shrink-0 ${
                   activeFile?.id === file.id
@@ -2889,13 +3051,23 @@ export default function CodeEditor() {
                     : 'text-gray-400 hover:bg-white/5 hover:text-gray-200'
                 }`}
               >
-                {file.isMedia ? (
+                {file.isReadOnly ? (
+                  <span title="Read-Only: No write permission" className="flex items-center shrink-0">
+                    <Lock className="w-3.5 h-3.5 text-amber-400" />
+                  </span>
+                ) : file.isMedia ? (
                   <Eye className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                 ) : (
                   <FileCode className="w-3.5 h-3.5 text-blue-400 shrink-0" />
                 )}
                 <span className="truncate max-w-[130px]">{file.name}</span>
-                {file.isModified && <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" />}
+                {file.isReadOnly ? (
+                  <span className="text-[9px] px-1 py-0.5 rounded bg-amber-500/15 text-amber-300 font-sans font-medium shrink-0 border border-amber-500/25">
+                    RO
+                  </span>
+                ) : file.isModified ? (
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" />
+                ) : null}
                 
                 {/* Close Tab Button */}
                 <button
@@ -2917,32 +3089,81 @@ export default function CodeEditor() {
             </button>
           </div>
 
-          {/* Top Right Tools: Save & Split Editor */}
+          {/* Top Right Tools: Auto-Save, Save All, Save & Split Editor */}
           <div className="flex items-center space-x-1.5 shrink-0 ml-2">
-            {activeFile && !activeFile.isMedia && (
+            {/* Auto Save Toggle */}
+            <button
+              onClick={() => setAutoSaveEnabled(prev => {
+                const next = !prev;
+                localStorage.setItem('sshdesktop_editor_autosave', String(next));
+                showEditorToast(`Auto-Save ${next ? 'Enabled' : 'Disabled'}`);
+                return next;
+              })}
+              className={`px-2 py-1 rounded-md text-xs font-mono flex items-center space-x-1.5 transition-all shadow-sm ${
+                autoSaveEnabled
+                  ? 'bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 hover:bg-cyan-500/25'
+                  : 'bg-white/5 border border-white/5 text-gray-400 hover:text-gray-200 hover:bg-white/10'
+              }`}
+              title={`Auto-Save: ${autoSaveEnabled ? 'Enabled (automatic save after edits)' : 'Disabled (click to enable)'}`}
+            >
+              <Zap className={`w-3.5 h-3.5 ${autoSaveEnabled ? 'text-cyan-400 fill-cyan-400/20' : 'text-gray-500'}`} />
+              <span className="hidden md:inline">Auto Save</span>
+              <span className={`text-[10px] px-1 py-0.5 rounded font-semibold ${autoSaveEnabled ? 'bg-cyan-400/20 text-cyan-200' : 'text-gray-500'}`}>
+                {autoSaveEnabled ? 'ON' : 'OFF'}
+              </span>
+            </button>
+
+            {/* Save All Button (when modified files exist) */}
+            {files.some(f => f.isModified && !f.isMedia && !f.isReadOnly) && (
               <button
-                onClick={() => handleSave()}
-                disabled={loading || !activeFile.isModified}
-                className={`px-2.5 py-1 rounded-md text-xs font-mono flex items-center space-x-1.5 transition-all shadow-sm ${
-                  savedSuccess
-                    ? 'bg-emerald-600/90 text-white font-medium'
-                    : activeFile.isModified
-                    ? 'bg-blue-600 hover:bg-blue-500 text-white font-semibold cursor-pointer shadow-blue-500/20 shadow-md'
-                    : 'bg-white/5 text-gray-400 hover:text-gray-200 hover:bg-white/10 opacity-70 cursor-default'
-                }`}
-                title={activeFile.isModified ? "Save File (Ctrl+S)" : "File is saved"}
+                onClick={() => handleSaveAll()}
+                disabled={loading}
+                className="px-2.5 py-1 rounded-md text-xs font-mono flex items-center space-x-1.5 transition-all bg-indigo-600/80 hover:bg-indigo-600 text-white font-medium shadow-sm shadow-indigo-600/20 cursor-pointer"
+                title="Save All Modified Files (Ctrl+Shift+S)"
               >
-                {loading && loadingAction?.includes('Saving') ? (
-                  <RefreshCw className="w-3.5 h-3.5 animate-spin text-white" />
-                ) : savedSuccess ? (
-                  <Check className="w-3.5 h-3.5 text-white" />
-                ) : (
-                  <Save className="w-3.5 h-3.5" />
-                )}
-                <span className="hidden sm:inline">
-                  {savedSuccess ? 'Saved' : 'Save'}
+                <Save className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Save All</span>
+                <span className="bg-white/20 text-[10px] px-1.5 py-0.5 rounded-full font-bold">
+                  {files.filter(f => f.isModified && !f.isMedia && !f.isReadOnly).length}
                 </span>
               </button>
+            )}
+
+            {activeFile && !activeFile.isMedia && (
+              activeFile.isReadOnly ? (
+                <button
+                  disabled
+                  className="px-2.5 py-1 rounded-md text-xs font-mono flex items-center space-x-1.5 bg-amber-500/10 border border-amber-500/25 text-amber-300/80 cursor-not-allowed shadow-sm select-none"
+                  title="Read-Only: You do not have write permission for this file"
+                >
+                  <Lock className="w-3.5 h-3.5 text-amber-400" />
+                  <span className="hidden sm:inline">Read-Only</span>
+                </button>
+              ) : (
+                <button
+                  onClick={() => handleSave()}
+                  disabled={loading || !activeFile.isModified}
+                  className={`px-2.5 py-1 rounded-md text-xs font-mono flex items-center space-x-1.5 transition-all shadow-sm ${
+                    savedSuccess
+                      ? 'bg-emerald-600/90 text-white font-medium'
+                      : activeFile.isModified
+                      ? 'bg-blue-600 hover:bg-blue-500 text-white font-semibold cursor-pointer shadow-blue-500/20 shadow-md'
+                      : 'bg-white/5 text-gray-400 hover:text-gray-200 hover:bg-white/10 opacity-70 cursor-default'
+                  }`}
+                  title={activeFile.isModified ? "Save File (Ctrl+S)" : "File is saved"}
+                >
+                  {loading && loadingAction?.includes('Saving') ? (
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-white" />
+                  ) : savedSuccess ? (
+                    <Check className="w-3.5 h-3.5 text-white" />
+                  ) : (
+                    <Save className="w-3.5 h-3.5" />
+                  )}
+                  <span className="hidden sm:inline">
+                    {savedSuccess ? 'Saved' : 'Save'}
+                  </span>
+                </button>
+              )
             )}
 
             <button
@@ -2964,17 +3185,47 @@ export default function CodeEditor() {
 
         {/* Breadcrumb Navigation Bar */}
         {activeFile && (
-          <div className="h-6 bg-[#181825]/60 border-b border-white/[0.04] px-4 flex items-center space-x-1 text-[11px] font-mono text-gray-400 shrink-0">
-            <span className="text-gray-500">{activeConn?.name || 'Remote Server'}</span>
-            <span>›</span>
-            {breadcrumbs.map((segment, idx) => (
-              <React.Fragment key={idx}>
-                <span className={idx === breadcrumbs.length - 1 ? 'text-gray-200 font-medium' : 'text-gray-400'}>
-                  {segment}
-                </span>
-                {idx < breadcrumbs.length - 1 && <span className="text-gray-600">›</span>}
-              </React.Fragment>
-            ))}
+          <div className="h-6 bg-[#181825]/60 border-b border-white/[0.04] px-4 flex items-center justify-between text-[11px] font-mono text-gray-400 shrink-0">
+            <div className="flex items-center space-x-1 truncate min-w-0">
+              <span className="text-gray-500">{activeConn?.name || 'Remote Server'}</span>
+              <span>›</span>
+              {breadcrumbs.map((segment, idx) => (
+                <React.Fragment key={idx}>
+                  <span className={idx === breadcrumbs.length - 1 ? 'text-gray-200 font-medium' : 'text-gray-400'}>
+                    {segment}
+                  </span>
+                  {idx < breadcrumbs.length - 1 && <span className="text-gray-600">›</span>}
+                </React.Fragment>
+              ))}
+            </div>
+
+            {activeFile.isReadOnly && (
+              <div className="flex items-center space-x-1 px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/25 text-amber-300 text-[10px] font-sans font-medium shrink-0 ml-2">
+                <Lock className="w-3 h-3 text-amber-400" />
+                <span>Read-Only File</span>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Read-Only File Alert Notice Banner */}
+        {activeFile && !activeFile.isMedia && activeFile.isReadOnly && (
+          <div className="bg-amber-500/10 border-b border-amber-500/20 px-3.5 py-1.5 text-xs text-amber-300 flex items-center justify-between z-20 shrink-0 select-none">
+            <div className="flex items-center space-x-2 truncate">
+              <Lock className="w-4 h-4 text-amber-400 shrink-0" />
+              <span className="font-semibold text-amber-200">Read-Only:</span>
+              <span className="text-amber-300/80 truncate">
+                No write permission for &apos;{activeFile.name}&apos;. Code modifications are locked.
+              </span>
+            </div>
+            <button
+              onClick={() => handleRecheckPermissions(activeFile.id)}
+              className="px-2.5 py-0.5 rounded text-[11px] bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/30 transition-colors flex items-center space-x-1 shrink-0 ml-2"
+              title="Re-check if write permissions were granted on the server"
+            >
+              <RefreshCw className="w-3 h-3" />
+              <span>Re-check</span>
+            </button>
           </div>
         )}
 
@@ -3195,12 +3446,15 @@ export default function CodeEditor() {
                   value={activeFile.content || ''}
                   theme={editorTheme}
                   onChange={(val) => {
-                    if (val === undefined) return;
+                    if (val === undefined || activeFile.isReadOnly) return;
                     setFiles(prev =>
                       prev.map(f =>
                         f.id === activeFile.id ? { ...f, content: val, isModified: true } : f
                       )
                     );
+                    if (autoSaveEnabled) {
+                      scheduleAutoSave();
+                    }
                   }}
                   onMount={handleMonacoMount}
                   options={{
@@ -3208,6 +3462,10 @@ export default function CodeEditor() {
                     tabSize,
                     wordWrap,
                     lineNumbers,
+                    readOnly: Boolean(activeFile.isReadOnly),
+                    readOnlyMessage: {
+                      value: 'Cannot edit in read-only editor: You do not have write permission for this file.'
+                    },
                     minimap: { enabled: minimapEnabled },
                     fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
                     scrollBeyondLastLine: false,
@@ -3225,14 +3483,24 @@ export default function CodeEditor() {
           {isSplitEditor && splitActiveFile && (
             <div className="flex-1 flex flex-col h-full overflow-hidden">
               <div className="h-7 bg-[#14141e] border-b border-white/[0.08] px-3 flex items-center justify-between text-xs text-gray-300 select-none">
-                <span className="font-mono text-[11px] truncate">{splitActiveFile.name}</span>
+                <div className="flex items-center space-x-2 truncate">
+                  {splitActiveFile.isReadOnly && (
+                    <span className="flex items-center gap-1 text-[10px] text-amber-400 bg-amber-500/10 px-1.5 py-0.5 rounded border border-amber-500/20 font-mono">
+                      <Lock className="w-2.5 h-2.5" />
+                      <span>RO</span>
+                    </span>
+                  )}
+                  <span className="font-mono text-[11px] truncate">{splitActiveFile.name}</span>
+                </div>
                 <select
                   value={splitActiveFile.id}
                   onChange={e => setSplitActiveFileId(e.target.value)}
                   className="bg-[#11111b] border border-white/10 rounded px-1.5 py-0.5 text-[10px] text-gray-300 font-mono"
                 >
                   {files.map(f => (
-                    <option key={f.id} value={f.id}>{f.name}</option>
+                    <option key={f.id} value={f.id}>
+                      {f.name} {f.isReadOnly ? '(Read-Only)' : ''}
+                    </option>
                   ))}
                 </select>
               </div>
@@ -3243,18 +3511,25 @@ export default function CodeEditor() {
                   value={splitActiveFile.content || ''}
                   theme={editorTheme}
                   onChange={(val) => {
-                    if (val === undefined) return;
+                    if (val === undefined || splitActiveFile.isReadOnly) return;
                     setFiles(prev =>
                       prev.map(f =>
                         f.id === splitActiveFile.id ? { ...f, content: val, isModified: true } : f
                       )
                     );
+                    if (autoSaveEnabled) {
+                      scheduleAutoSave();
+                    }
                   }}
                   options={{
                     fontSize,
                     tabSize,
                     wordWrap,
                     lineNumbers,
+                    readOnly: Boolean(splitActiveFile.isReadOnly),
+                    readOnlyMessage: {
+                      value: 'Cannot edit in read-only editor: You do not have write permission for this file.'
+                    },
                     minimap: { enabled: false },
                     fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
                     scrollBeyondLastLine: false,
@@ -3419,6 +3694,65 @@ export default function CodeEditor() {
             <span>Spaces: {tabSize}</span>
             <span>Font: {fontSize}px</span>
             <span>Wrap: {wordWrap.toUpperCase()}</span>
+            {/* Permission State Indicator */}
+            {activeFile && (
+              activeFile.isReadOnly ? (
+                <button
+                  onClick={() => handleRecheckPermissions(activeFile.id)}
+                  className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold text-amber-400 bg-amber-500/10 border border-amber-500/30 hover:bg-amber-500/20 transition-all cursor-pointer"
+                  title="File is Read-Only (no write permission). Click to re-check write permissions."
+                >
+                  <Lock className="w-2.5 h-2.5" />
+                  <span>Read-Only</span>
+                </button>
+              ) : (
+                <span
+                  className="flex items-center gap-1 text-[10px] text-gray-400 font-sans"
+                  title="File is writable"
+                >
+                  <Unlock className="w-2.5 h-2.5 text-emerald-400" />
+                  <span>Writable</span>
+                </span>
+              )
+            )}
+
+            {/* Auto-Save Toggle & Live Status */}
+            <button
+              onClick={() => {
+                setAutoSaveEnabled(prev => {
+                  const next = !prev;
+                  localStorage.setItem('sshdesktop_editor_autosave', String(next));
+                  showEditorToast(`Auto-Save ${next ? 'enabled' : 'disabled'}`);
+                  return next;
+                });
+              }}
+              className={`flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans transition-all cursor-pointer ${
+                autoSaveEnabled
+                  ? autoSaveStatus === 'saving'
+                    ? 'text-cyan-400 bg-cyan-500/15 border border-cyan-500/30 font-medium'
+                    : autoSaveStatus === 'saved'
+                    ? 'text-emerald-400 bg-emerald-500/15 border border-emerald-500/30 font-medium'
+                    : 'text-emerald-400 hover:bg-white/5 border border-emerald-500/20'
+                  : 'text-gray-500 hover:text-gray-300 hover:bg-white/5 border border-transparent'
+              }`}
+              title={autoSaveEnabled ? 'Auto-Save is ON. Click to toggle.' : 'Auto-Save is OFF. Click to toggle.'}
+            >
+              {autoSaveStatus === 'saving' ? (
+                <RefreshCw className="w-2.5 h-2.5 animate-spin text-cyan-400" />
+              ) : (
+                <Zap className={`w-2.5 h-2.5 ${autoSaveEnabled ? 'text-amber-400 fill-amber-400' : 'text-gray-500'}`} />
+              )}
+              <span>
+                {autoSaveStatus === 'saving'
+                  ? 'Auto-saving...'
+                  : autoSaveStatus === 'saved'
+                  ? 'Auto-saved'
+                  : autoSaveEnabled
+                  ? 'Auto-Save: ON'
+                  : 'Auto-Save: OFF'}
+              </span>
+            </button>
+
             {/* Language Mode Selector Button */}
             <button
               onClick={() => setIsLanguagePickerOpen(true)}
@@ -3592,20 +3926,46 @@ export default function CodeEditor() {
             return (
               <>
                 {targetTab && !targetTab.isMedia && (
+                  targetTab.isReadOnly ? (
+                    <button
+                      disabled
+                      className="w-full px-3 py-1.5 flex items-center justify-between text-gray-500 opacity-60 cursor-not-allowed text-left"
+                      title="File is read-only (no write permission)"
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <Lock className="w-3 h-3 text-amber-500" />
+                        <span>Save (Read-Only)</span>
+                      </span>
+                      <kbd className="text-[10px] text-gray-600">Locked</kbd>
+                    </button>
+                  ) : (
+                    <button
+                      onClick={() => {
+                        if (activeFileId === targetTab.id) {
+                          handleSave();
+                        } else {
+                          setActiveFileId(targetTab.id);
+                          setTimeout(() => handleSave(), 50);
+                        }
+                        setTabContextMenu(prev => ({ ...prev, visible: false }));
+                      }}
+                      className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-blue-600 hover:text-white text-left"
+                    >
+                      <span>Save</span>
+                      <kbd className="text-[10px] text-gray-400">Ctrl+S</kbd>
+                    </button>
+                  )
+                )}
+                {targetTab && targetTab.isReadOnly && (
                   <button
                     onClick={() => {
-                      if (activeFileId === targetTab.id) {
-                        handleSave();
-                      } else {
-                        setActiveFileId(targetTab.id);
-                        setTimeout(() => handleSave(), 50);
-                      }
+                      handleRecheckPermissions(targetTab.id);
                       setTabContextMenu(prev => ({ ...prev, visible: false }));
                     }}
-                    className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-blue-600 hover:text-white text-left"
+                    className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-amber-600/30 text-amber-400 text-left transition-colors"
                   >
-                    <span>Save</span>
-                    <kbd className="text-[10px] text-gray-400">Ctrl+S</kbd>
+                    <RefreshCw className="w-3 h-3 text-amber-400" />
+                    <span>Re-check Write Permission</span>
                   </button>
                 )}
                 {targetTab && (
