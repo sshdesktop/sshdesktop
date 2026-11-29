@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Rnd } from 'react-rnd';
 import { useWindowStore, useSettingsStore } from '../lib/store';
 import { WindowState } from '../lib/types';
@@ -13,6 +13,7 @@ import {
   calculateAeroSnapLayout,
   clampWindowCoordinates
 } from './window-layout-utils';
+import { WindowContext } from './WindowContext';
 
 export default function Window({ window: win, children }: { window: WindowState; children: React.ReactNode }) {
   const { 
@@ -28,6 +29,18 @@ export default function Window({ window: win, children }: { window: WindowState;
   const [showSnapMenu, setShowSnapMenu] = useState(false);
   const snapMenuTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dragStartPos = useRef<{ x: number; y: number } | null>(null);
+
+  // Modal portal container for window-scoped dialogs
+  const [modalContainer, setModalContainer] = useState<HTMLDivElement | null>(null);
+
+  const windowContextValue = useMemo(() => ({
+    windowId: win.id,
+    appId: win.appId,
+    isFocused: Boolean(win.focused),
+    modalContainer,
+    focusWindow: () => focusWindow(win.id),
+    bringToFront: () => bringToFront(win.id),
+  }), [win.id, win.appId, win.focused, modalContainer, focusWindow, bringToFront]);
 
   // Viewport tracking for precise pixel math
   const [viewport, setViewport] = useState({
@@ -248,7 +261,8 @@ export default function Window({ window: win, children }: { window: WindowState;
           animate={{ opacity: 1, scale: 1 }}
           exit={{ opacity: 0, scale: 0.96 }}
           transition={{ duration: 0.15, ease: 'easeOut' }}
-          className={`window-inner-frame w-full h-full flex flex-col min-w-0 min-h-0 backdrop-blur-3xl overflow-hidden transition-all duration-200 border ${
+          style={{ transform: 'translate3d(0, 0, 0)' }}
+          className={`window-inner-frame relative w-full h-full flex flex-col min-w-0 min-h-0 backdrop-blur-3xl overflow-hidden transition-all duration-200 border ${
             isFullScreen ? 'rounded-none border-none' : 'rounded-2xl'
           } ${
             isLight
@@ -544,8 +558,17 @@ export default function Window({ window: win, children }: { window: WindowState;
         <div className={`window-content-canvas flex-1 min-w-0 min-h-0 overflow-auto relative ${
           isLight ? 'bg-white text-slate-900' : 'bg-[#181825]/90 text-gray-200'
         }`}>
-          {children}
+          <WindowContext.Provider value={windowContextValue}>
+            {children}
+          </WindowContext.Provider>
         </div>
+
+        {/* Modal Portal Container for Window-Scoped Popups / Dialogs */}
+        <div 
+          ref={setModalContainer}
+          data-window-id={win.id}
+          className="window-modal-portal-slot absolute top-10 inset-x-0 bottom-0 pointer-events-none z-50 overflow-hidden rounded-b-[inherit]"
+        />
       </motion.div>
       </Rnd>
     </>

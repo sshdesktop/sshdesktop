@@ -6,6 +6,7 @@ import {
 import { networkKillPort } from '../../../lib/tauri-bridge';
 import { useConnectionStore } from '../../../lib/store';
 import { evaluatePortKillRisk, validatePortNumber } from '../network-utils';
+import PortalModal from '../../../components/PortalModal';
 
 interface KillPortModalProps {
   initialPort?: number;
@@ -97,7 +98,7 @@ export default function KillPortModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-150 select-none">
+    <PortalModal isOpen={true} onClose={onClose} backdropClassName="bg-black/75 backdrop-blur-md">
       <div className="bg-[#181825]/95 border border-white/20 rounded-3xl max-w-md w-full shadow-2xl p-6 space-y-4 text-gray-200">
         {/* Header */}
         <div className="flex items-center justify-between pb-3 border-b border-white/10">
@@ -312,6 +313,6 @@ export default function KillPortModal({
           </div>
         </form>
       </div>
-    </div>
+    </PortalModal>
   );
 }

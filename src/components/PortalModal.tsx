@@ -1,5 +1,6 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useContext } from 'react';
 import { createPortal } from 'react-dom';
+import { WindowContext } from '../shell/WindowContext';
 
 export interface PortalModalProps {
   isOpen?: boolean;
@@ -8,18 +9,30 @@ export interface PortalModalProps {
   backdropClassName?: string;
   className?: string;
   zIndex?: number;
+  /**
+   * If true, forces the modal to portal directly to document.body desktop-wide,
+   * regardless of whether it's rendered inside an application window.
+   * Useful for Desktop Lock screen, System Disconnect alerts, Desktop wallpaper selector, etc.
+   * Default is false (scoped to the window).
+   */
+  globalDesktop?: boolean;
 }
 
 /**
- * Universal Portal-based Modal Dialog Wrapper.
+ * Enterprise Window-Scoped Portal Modal Wrapper.
  * 
- * Attaches directly to document.body via React createPortal so it completely
- * escapes parent window CSS transforms (react-rnd translate, motion.div scale)
- * and overflow:hidden containers.
+ * When rendered within an application window, it portals cleanly into that window's
+ * dedicated modal container (`window-modal-portal-slot`). This prevents the dialog from:
+ * 1. Creating a full-desktop click-capturing shield that blocks all other open applications.
+ * 2. Dimming windows other than the application that triggered the dialog.
+ * 3. Becoming detached from the window when the window is dragged, minimized, or stacked.
  * 
- * When application windows are small, resized, or minimized, dialogs wrapped
- * in PortalModal always render front-and-center on the desktop with full screen-wide
- * backdrop dimming, proper viewport centering, and responsive max-height scrolling.
+ * Users can freely multi-task (interact with Terminal, Code Editor, Browser, etc.)
+ * even while another window has an active dialog (e.g. file extraction, deletion, docker inspect).
+ * Clicking anywhere on this window's dialog brings the window to the front.
+ * 
+ * When rendered outside a window (or with `globalDesktop: true`), it portals to `document.body`
+ * for true desktop-wide system alerts.
  */
 export const PortalModal: React.FC<PortalModalProps> = ({
   isOpen = true,
@@ -27,36 +40,80 @@ export const PortalModal: React.FC<PortalModalProps> = ({
   children,
   backdropClassName = 'bg-black/60 backdrop-blur-sm',
   className = '',
-  zIndex = 999999,
+  zIndex,
+  globalDesktop = false,
 }) => {
+  const windowContext = useContext(WindowContext);
+
+  // If inside an application window and not explicitly globalDesktop, scope to that window
+  const isWindow = Boolean(windowContext && !globalDesktop);
+  const targetContainer = isWindow
+    ? windowContext?.modalContainer
+    : (typeof document !== 'undefined' ? document.body : null);
+
   useEffect(() => {
     if (!isOpen || !onClose) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        // If window-scoped, only dismiss if this window is currently focused
+        if (isWindow && windowContext && !windowContext.isFocused) {
+          return;
+        }
         e.stopPropagation();
         onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [isOpen, onClose]);
+  }, [isOpen, onClose, isWindow, windowContext]);
 
-  if (!isOpen || typeof document === 'undefined') return null;
+  // If window-scoped but container not yet mounted, wait for next tick
+  if (!isOpen || !targetContainer) return null;
+
+  const effectiveZIndex = zIndex ?? (isWindow ? 50 : 999999);
 
   return createPortal(
     <div
-      className={`fixed inset-0 ${backdropClassName} flex items-center justify-center p-4 animate-in fade-in duration-150 select-auto pointer-events-auto ${className}`}
-      style={{ zIndex }}
-      onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      className={`${
+        isWindow 
+          ? 'absolute inset-0 rounded-[inherit] overflow-hidden' 
+          : 'fixed inset-0'
+      } ${backdropClassName} flex items-center justify-center p-3 sm:p-4 select-auto pointer-events-auto transition-all duration-150 animate-in fade-in ${className}`}
+      style={{ zIndex: effectiveZIndex }}
+      onMouseDown={() => {
+        // Ensure clicking modal backdrop focuses and brings this window to front
+        if (isWindow) {
+          windowContext?.bringToFront?.();
+          windowContext?.focusWindow?.();
+        }
+      }}
+      onClick={(e) => {
+        if (onClose) {
+          onClose();
+        }
+      }}
     >
       <div 
-        className="max-h-[94vh] max-w-[96vw] overflow-y-auto flex flex-col pointer-events-auto scrollbar-thin"
+        className={`${
+          isWindow 
+            ? 'max-h-[96%] max-w-[96%] w-auto' 
+            : 'max-h-[94vh] max-w-[96vw]'
+        } overflow-y-auto flex flex-col pointer-events-auto scrollbar-thin [&>*]:!max-w-full`}
+        onMouseDown={(e) => {
+          if (isWindow) {
+            windowContext?.bringToFront?.();
+            windowContext?.focusWindow?.();
+          }
+        }}
         onClick={e => e.stopPropagation()}
       >
         {children}
       </div>
     </div>,
-    document.body
+    targetContainer
   );
 };
+
 export default PortalModal;
