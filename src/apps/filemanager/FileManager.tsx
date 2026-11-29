@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { 
-  Folder, HardDrive, ChevronRight, Upload, AlertTriangle, RefreshCw, Grid, Plus, X, ArrowLeft
+  Folder, HardDrive, ChevronRight, Upload, AlertTriangle, RefreshCw, Grid, Plus, X, ArrowLeft, Search
 } from 'lucide-react';
 import { useConnectionStore, useEditorStore, useSettingsStore, useFileClipboardStore } from '../../lib/store';
 import { useWindowManager } from '../../lib/hooks/useWindowManager';
@@ -448,18 +448,27 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
   }, [isResizingSidebar]);
 
   // Global Recursive Search (Always Active When Typing Search)
-  const executeGlobalSearch = useCallback(async (query: string) => {
+  const searchQueryIdRef = useRef<number>(0);
+
+  const executeGlobalSearch = useCallback(async (query: string, reqId?: number) => {
     const trimmed = query.trim();
     if (!trimmed) {
+      searchQueryIdRef.current += 1;
       setGlobalResults([]);
+      setIsSearchingGlobal(false);
       return;
     }
+    const currentReqId = reqId ?? ++searchQueryIdRef.current;
     setIsSearchingGlobal(true);
     try {
       const safeQ = trimmed.replace(/'/g, '');
       const sq = (s: string) => `'${String(s || '').replace(/'/g, "'\\''")}'`;
       const cmd = `find ${sq(currentPath)} -maxdepth 4 -iname ${sq(`*${safeQ}*`)} -exec sh -c 'for x; do if [ -d "$x" ]; then echo "d|$x"; else echo "f|$x"; fi; done' sh {} + 2>/dev/null | head -n 120`;
       const res = await sshExec(activeConnId, cmd);
+      // Discard stale responses if query was changed or cleared during network roundtrip
+      if (currentReqId !== searchQueryIdRef.current) {
+        return;
+      }
       if (res.stdout) {
         const lines = res.stdout.split('\n').map(l => l.trim()).filter(Boolean);
         const mapped: RemoteFile[] = lines.map(line => {
@@ -486,21 +495,38 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
         setGlobalResults([]);
       }
     } catch (err) {
-      console.warn('Global search failed:', err);
-      setGlobalResults([]);
+      if (currentReqId === searchQueryIdRef.current) {
+        console.warn('Global search failed:', err);
+        setGlobalResults([]);
+      }
     } finally {
-      setIsSearchingGlobal(false);
+      if (currentReqId === searchQueryIdRef.current) {
+        setIsSearchingGlobal(false);
+      }
     }
   }, [activeConnId, currentPath, currentUsername]);
 
+  const handleClearSearch = useCallback(() => {
+    searchQueryIdRef.current += 1;
+    setSearch('');
+    setGlobalResults([]);
+    setIsSearchingGlobal(false);
+    searchInputRef.current?.focus();
+  }, []);
+
   useEffect(() => {
-    if (search.trim().length >= 2) {
+    const trimmed = search.trim();
+    if (trimmed.length >= 2) {
       const timer = setTimeout(() => {
-        executeGlobalSearch(search);
+        const reqId = ++searchQueryIdRef.current;
+        executeGlobalSearch(trimmed, reqId);
       }, 350);
       return () => clearTimeout(timer);
     } else {
+      // Invalidate any pending queries and clear immediately
+      searchQueryIdRef.current += 1;
       setGlobalResults([]);
+      setIsSearchingGlobal(false);
     }
   }, [search, executeGlobalSearch]);
 
@@ -2265,7 +2291,7 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
   };
 
   const handleSelectAll = () => {
-    setSelectedFiles(new Set(sortedFiles.map(f => f.name)));
+    setSelectedFiles(new Set(activeDisplayFiles.map(f => f.name)));
   };
 
   const handleOpenTerminalHere = () => {
@@ -2731,6 +2757,7 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
           setShowActionMenu={setShowActionMenu}
           search={search}
           setSearch={setSearch}
+          onClearSearch={handleClearSearch}
           isSearchingGlobal={isSearchingGlobal}
           searchInputRef={searchInputRef}
           selectedFiles={selectedFiles}
@@ -2821,10 +2848,19 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
               <span className="font-medium text-white">Opening {currentPath.split('/').filter(Boolean).pop() || 'Location'}...</span>
               <span className="text-[10px] text-gray-500 font-mono">{currentPath}</span>
             </div>
-          ) : filteredFiles.length === 0 ? (
+          ) : activeDisplayFiles.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-gray-500 py-16 space-y-2">
-              <Folder className="w-12 h-12 opacity-25" />
-              <span className="text-xs">This directory is empty</span>
+              {search.trim().length >= 2 ? (
+                <>
+                  <Search className="w-12 h-12 opacity-25 text-gray-400" />
+                  <span className="text-xs">No files matching &ldquo;{search}&rdquo;</span>
+                </>
+              ) : (
+                <>
+                  <Folder className="w-12 h-12 opacity-25" />
+                  <span className="text-xs">This directory is empty</span>
+                </>
+              )}
             </div>
           ) : view === 'icons' ? (
             <IconsView
@@ -3155,6 +3191,19 @@ window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
           await loadDirectory(currentPath, true);
           setSelectedFiles(new Set());
           setShowLiveDeleteModal(false);
+
+          // Synchronize global search results if items were deleted while searching
+          if (deleteItemsTarget.length > 0) {
+            const targetSet = new Set(deleteItemsTarget);
+            setGlobalResults(prev => prev.filter(f => {
+              const fullP = f.fullPath || (currentPath === '/' ? `/${f.name}` : `${currentPath}/${f.name}`);
+              return !targetSet.has(fullP) && !targetSet.has(f.name);
+            }));
+          }
+          if (search.trim().length >= 2) {
+            executeGlobalSearch(search);
+          }
+
           window.dispatchEvent(new CustomEvent('sshdesktop:files-changed'));
 window.dispatchEvent(new CustomEvent('clouddesk:files-changed'));
         }}

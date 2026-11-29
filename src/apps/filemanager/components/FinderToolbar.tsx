@@ -3,7 +3,7 @@ import {
   ArrowLeft, ArrowRight, ArrowUp, Grid, List, Columns, Image as ImageIcon, 
   Search, RefreshCw, MoreHorizontal, Eye, EyeOff, Sliders, Info, Copy, 
   Scissors, ClipboardPaste, Plus, FileText, Folder, PackageOpen, Archive, Trash2, Terminal,
-  PanelLeft, HardDrive, Key, Users
+  PanelLeft, HardDrive, Key, Users, X
 } from 'lucide-react';
 import { RemoteFile, FinderTab } from '../types';
 
@@ -33,6 +33,7 @@ interface FinderToolbarProps {
   setShowActionMenu: (val: boolean | ((prev: boolean) => boolean)) => void;
   search: string;
   setSearch: (val: string) => void;
+  onClearSearch?: () => void;
   isSearchingGlobal: boolean;
   searchInputRef: React.RefObject<HTMLInputElement | null>;
   selectedFiles: Set<string>;
@@ -86,6 +87,7 @@ export const FinderToolbar: React.FC<FinderToolbarProps> = ({
   setShowActionMenu,
   search,
   setSearch,
+  onClearSearch,
   isSearchingGlobal,
   searchInputRef,
   selectedFiles,
@@ -552,8 +554,8 @@ export const FinderToolbar: React.FC<FinderToolbarProps> = ({
         {/* Global Search Pill - Sleek & Expandable in compact mode */}
         <div className={`flex items-center bg-[#0f0f18] border border-white/10 rounded-xl overflow-hidden shadow-inner relative shrink-0 transition-all ${
           isVeryCompact 
-            ? search ? 'w-24 ring-1 ring-blue-500/50' : 'w-7 focus-within:w-28 focus-within:ring-1 focus-within:ring-blue-500/50' 
-            : isCompact ? 'w-24 focus-within:w-32' : 'w-24 sm:w-36 focus-within:w-48'
+            ? search ? 'w-28 ring-1 ring-blue-500/50' : 'w-7 focus-within:w-28 focus-within:ring-1 focus-within:ring-blue-500/50' 
+            : isCompact ? 'w-28 focus-within:w-36' : 'w-28 sm:w-44 focus-within:w-56'
         }`}>
           <Search className="w-3.5 h-3.5 absolute left-2 text-gray-400 pointer-events-none" />
           <input
@@ -561,13 +563,47 @@ export const FinderToolbar: React.FC<FinderToolbarProps> = ({
             type="text"
             placeholder={isVeryCompact ? "" : "Search..."}
             value={search}
-            onChange={e => setSearch(e.target.value)}
-            className="bg-transparent pl-7 pr-2 py-1 text-xs text-gray-200 focus:outline-none w-full font-sans"
-            title="Global Search (Ctrl+S)"
+            onChange={e => {
+              const val = e.target.value;
+              setSearch(val);
+              if (!val.trim()) {
+                onClearSearch?.();
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                if (onClearSearch) {
+                  onClearSearch();
+                } else {
+                  setSearch('');
+                }
+                searchInputRef.current?.blur();
+              }
+            }}
+            className="bg-transparent pl-7 pr-7 py-1 text-xs text-gray-200 focus:outline-none w-full font-sans"
+            title="Search Files (Ctrl+S, Esc to clear)"
           />
-          {isSearchingGlobal && (
+          {search ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (onClearSearch) {
+                  onClearSearch();
+                } else {
+                  setSearch('');
+                  searchInputRef.current?.focus();
+                }
+              }}
+              className="absolute right-1.5 p-0.5 rounded-full hover:bg-white/10 text-gray-400 hover:text-white transition-colors cursor-pointer"
+              title="Clear search (Esc)"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          ) : isSearchingGlobal ? (
             <RefreshCw className="w-3 h-3 text-blue-400 animate-spin absolute right-2 pointer-events-none" />
-          )}
+          ) : null}
         </div>
       </div>
     </div>
