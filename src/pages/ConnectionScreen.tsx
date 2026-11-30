@@ -68,7 +68,7 @@ export default function ConnectionScreen() {
     name: '',
     host: '',
     port: 22,
-    username: 'root',
+    username: '',
     authMethod: 'password',
     password: '',
     privateKeyPath: '',
@@ -92,6 +92,31 @@ export default function ConnectionScreen() {
   const [selectedGroupFilter, setSelectedGroupFilter] = useState('all');
   const [managerViewMode, setManagerViewMode] = useState<'grid' | 'table'>('grid');
   const importJsonInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Enterprise Delete Profile Confirmation State
+  const [profileToDelete, setProfileToDelete] = useState<{ id: string; name: string; host: string; port?: number; username?: string } | null>(null);
+
+  const handleConfirmDeleteProfile = () => {
+    if (!profileToDelete) return;
+    const targetId = profileToDelete.id;
+    removeConnection(targetId);
+    if (selectedId === targetId) {
+      const remaining = connections.filter(c => c.id !== targetId);
+      setSelectedId(remaining[0]?.id || null);
+    }
+    setProfileToDelete(null);
+    if (modalForm.id === targetId) {
+      setProfileModalOpen(false);
+    }
+  };
+
+  const handleDeleteConnection = (connId: string) => {
+    removeConnection(connId);
+    if (selectedId === connId) {
+      const remaining = connections.filter(c => c.id !== connId);
+      setSelectedId(remaining[0]?.id || null);
+    }
+  };
 
   // Pre-flight connection probe state
   const [isTestingProbe, setIsTestingProbe] = useState(false);
@@ -154,7 +179,7 @@ export default function ConnectionScreen() {
   // Active server form states for login
   const [host, setHost] = useState('');
   const [port, setPort] = useState(22);
-  const [username, setUsername] = useState('root');
+  const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [serverName, setServerName] = useState('');
   const [authMethod, setAuthMethod] = useState<'password' | 'key'>('password');
@@ -387,7 +412,7 @@ export default function ConnectionScreen() {
       if (conn) {
         setHost(conn.host || '');
         setPort(conn.port || 22);
-        setUsername(conn.username || 'root');
+        setUsername(conn.username || '');
         setPassword(conn.password || '');
         setServerName(conn.name || '');
         setKeyPassphrase('');
@@ -800,7 +825,7 @@ export default function ConnectionScreen() {
       name: connToEdit.name || '',
       host: connToEdit.host || '',
       port: connToEdit.port || 22,
-      username: connToEdit.username || 'root',
+      username: connToEdit.username || '',
       authMethod: isKey ? 'key' : 'password',
       password: connToEdit.password || '',
       privateKeyPath: keyP,
@@ -821,7 +846,7 @@ export default function ConnectionScreen() {
       name: '',
       host: '',
       port: 22,
-      username: 'root',
+      username: '',
       authMethod: 'password',
       password: '',
       privateKeyPath: '',
@@ -839,10 +864,10 @@ export default function ConnectionScreen() {
     e.preventDefault();
     if (!modalForm.host.trim()) return;
 
-    const cleanName = modalForm.name.trim() || `${modalForm.username.trim()}@${modalForm.host.trim()}`;
+    const cleanUser = modalForm.username.trim();
     const cleanHost = modalForm.host.trim();
     const cleanPort = Number(modalForm.port) || 22;
-    const cleanUser = modalForm.username.trim() || 'root';
+    const cleanName = modalForm.name.trim() || (cleanUser ? `${cleanUser}@${cleanHost}` : cleanHost);
     const keyPath = modalForm.authMethod === 'key' ? sanitizeKeyPath(modalForm.privateKeyPath) : undefined;
     const pass = modalForm.password?.trim() || undefined;
     const cleanTags = modalForm.tags
@@ -978,7 +1003,7 @@ export default function ConnectionScreen() {
           name: val,
           host: '',
           port: 22,
-          username: 'root',
+          username: '',
           authMethod: 'password',
           color: '#cba6f7',
           group: 'SSH Config',
@@ -1226,7 +1251,7 @@ export default function ConnectionScreen() {
         }}
         onOpenAddModal={handleOpenAddModal}
         onOpenEditModal={handleOpenEditModal}
-        onDeleteConnection={removeConnection}
+        onDeleteConnection={handleDeleteConnection}
         onOpenImportModal={() => setShowImportModal(true)}
         onOpenKeyGenModal={() => setShowKeyGenModal(true)}
         onOpenProfileManager={() => setShowProfileManagerModal(true)}
@@ -1394,9 +1419,10 @@ export default function ConnectionScreen() {
                 <input
                   type="text"
                   required
+                  placeholder="e.g. root, ubuntu, or admin"
                   value={modalForm.username}
                   onChange={e => setModalForm(f => ({ ...f, username: e.target.value }))}
-                  className="w-full bg-[#10121d] border border-white/10 rounded-xl px-3 py-2 text-white font-mono focus:outline-none focus:border-blue-500"
+                  className="w-full bg-[#10121d] border border-white/10 rounded-xl px-3 py-2 text-white font-mono focus:outline-none focus:border-blue-500 placeholder:text-gray-500"
                 />
               </div>
 
@@ -1551,12 +1577,15 @@ export default function ConnectionScreen() {
                 <button
                   type="button"
                   onClick={() => {
-                    if (confirm(`Delete profile "${modalForm.name}"?`)) {
-                      removeConnection(modalForm.id);
-                      setProfileModalOpen(false);
-                    }
+                    setProfileToDelete({
+                      id: modalForm.id,
+                      name: modalForm.name || modalForm.host,
+                      host: modalForm.host,
+                      port: modalForm.port,
+                      username: modalForm.username,
+                    });
                   }}
-                  className="px-3 py-1.5 rounded-xl text-xs text-rose-400 hover:bg-rose-500/20 transition-colors flex items-center space-x-1"
+                  className="px-3 py-1.5 rounded-xl text-xs text-rose-400 hover:bg-rose-500/20 transition-colors flex items-center space-x-1 cursor-pointer"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                   <span>Delete</span>
@@ -1857,14 +1886,14 @@ export default function ConnectionScreen() {
                                 className="w-10 h-10 rounded-2xl flex items-center justify-center text-sm font-bold shadow-md shrink-0 border border-white/15"
                                 style={{ backgroundColor: conn.color ? `${conn.color}30` : '#89b4fa30', color: conn.color || '#89b4fa' }}
                               >
-                                {conn.name ? conn.name[0].toUpperCase() : conn.username[0].toUpperCase()}
+                                {conn.name ? conn.name[0].toUpperCase() : (conn.username ? conn.username[0].toUpperCase() : 'S')}
                               </div>
                               <div className="min-w-0">
                                 <h4 className="text-xs font-bold text-white truncate" title={conn.name}>
                                   {conn.name}
                                 </h4>
                                 <div className="text-[10px] text-gray-400 font-mono truncate">
-                                  {conn.username}@{conn.host}:{conn.port || 22}
+                                  {conn.username ? `${conn.username}@` : ''}{conn.host}:{conn.port || 22}
                                 </div>
                               </div>
                             </div>
@@ -1945,16 +1974,17 @@ export default function ConnectionScreen() {
                             </button>
                             <button
                               type="button"
-                              onClick={() => {
-                                if (confirm(`Permanently delete profile "${conn.name || conn.host}"?`)) {
-                                  removeConnection(conn.id);
-                                  if (selectedId === conn.id) {
-                                    const remaining = connections.filter(c => c.id !== conn.id);
-                                    setSelectedId(remaining[0]?.id || null);
-                                  }
-                                }
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setProfileToDelete({
+                                  id: conn.id,
+                                  name: conn.name || conn.host,
+                                  host: conn.host,
+                                  port: conn.port,
+                                  username: conn.username,
+                                });
                               }}
-                              className="p-1.5 rounded-lg text-gray-400 hover:text-rose-400 hover:bg-white/10 transition-colors"
+                              className="p-1.5 rounded-lg text-gray-400 hover:text-rose-400 hover:bg-white/10 transition-colors cursor-pointer"
                               title="Delete Profile"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
@@ -1995,13 +2025,13 @@ export default function ConnectionScreen() {
                                 className="w-6 h-6 rounded-full flex items-center justify-center text-[11px] font-bold shrink-0"
                                 style={{ backgroundColor: conn.color ? `${conn.color}30` : '#89b4fa30', color: conn.color || '#89b4fa' }}
                               >
-                                {conn.name ? conn.name[0].toUpperCase() : conn.username[0].toUpperCase()}
+                                {conn.name ? conn.name[0].toUpperCase() : (conn.username ? conn.username[0].toUpperCase() : 'S')}
                               </div>
                               <span className="truncate max-w-xs">{conn.name}</span>
                             </td>
                             <td className="py-3 px-4 font-mono text-gray-300">{conn.host}</td>
                             <td className="py-3 px-4 font-mono text-gray-400">{conn.port || 22}</td>
-                            <td className="py-3 px-4 font-mono text-gray-300">{conn.username}</td>
+                            <td className="py-3 px-4 font-mono text-gray-300">{conn.username || <span className="text-gray-500 italic">none</span>}</td>
                             <td className="py-3 px-4">
                               <span className="px-2 py-0.5 rounded bg-white/5 text-[10px] text-gray-300 inline-flex items-center space-x-1">
                                 {conn.authMethod === 'key' || conn.privateKeyPath ? <Key className="w-3 h-3 text-blue-400" /> : <Lock className="w-3 h-3 text-amber-400" />}
@@ -2058,12 +2088,17 @@ export default function ConnectionScreen() {
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => {
-                                    if (confirm(`Delete profile "${conn.name}"?`)) {
-                                      removeConnection(conn.id);
-                                    }
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setProfileToDelete({
+                                      id: conn.id,
+                                      name: conn.name || conn.host,
+                                      host: conn.host,
+                                      port: conn.port,
+                                      username: conn.username,
+                                    });
                                   }}
-                                  className="p-1 rounded text-gray-400 hover:text-rose-400 hover:bg-white/10"
+                                  className="p-1 rounded text-gray-400 hover:text-rose-400 hover:bg-white/10 cursor-pointer"
                                   title="Delete"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
@@ -2372,6 +2407,66 @@ export default function ConnectionScreen() {
                 </div>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* ENTERPRISE DELETE PROFILE CONFIRMATION MODAL */}
+      {profileToDelete && (
+        <div 
+          className="fixed inset-0 z-[99999] flex items-center justify-center p-4 bg-black/70 backdrop-blur-md animate-in fade-in duration-150 select-none"
+          onClick={() => setProfileToDelete(null)}
+        >
+          <div 
+            className="bg-[#181a2e]/98 border border-white/20 rounded-3xl p-6 max-w-sm w-full shadow-2xl space-y-4 animate-in zoom-in-95 duration-150"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="flex items-center space-x-3">
+              <div className="w-10 h-10 rounded-2xl bg-rose-500/20 border border-rose-500/30 flex items-center justify-center text-rose-400 shrink-0 shadow-lg shadow-rose-500/10">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div className="truncate">
+                <h3 className="text-base font-bold text-white">Delete Server Profile</h3>
+                <p className="text-xs text-white/60 mt-0.5 truncate">
+                  Are you sure you want to delete <span className="text-white font-semibold">{profileToDelete.name}</span>?
+                </p>
+              </div>
+            </div>
+
+            <div className="bg-black/40 rounded-xl p-3 border border-white/10 font-mono text-xs text-white/70 space-y-1.5">
+              <div className="flex justify-between items-center">
+                <span className="text-white/40">Host:</span>
+                <span className="text-white font-medium">{profileToDelete.host}:{profileToDelete.port || 22}</span>
+              </div>
+              {profileToDelete.username && (
+                <div className="flex justify-between items-center">
+                  <span className="text-white/40">User:</span>
+                  <span className="text-white font-medium">{profileToDelete.username}</span>
+                </div>
+              )}
+            </div>
+
+            <p className="text-[11px] text-rose-300/80 leading-relaxed">
+              This action cannot be undone. Saved credentials and connection configurations will be permanently removed.
+            </p>
+
+            <div className="flex items-center space-x-2 pt-2 border-t border-white/10">
+              <button
+                type="button"
+                onClick={() => setProfileToDelete(null)}
+                className="flex-1 py-2 px-3 rounded-xl bg-white/10 hover:bg-white/15 text-white font-medium text-xs transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteProfile}
+                className="flex-1 py-2 px-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-semibold text-xs flex items-center justify-center space-x-1.5 transition-all shadow-md active:scale-95 cursor-pointer shadow-rose-600/30"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete Server</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

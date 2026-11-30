@@ -64,6 +64,9 @@ export default function HomeDashboardView({
   const [savePasswordCheckbox, setSavePasswordCheckbox] = useState(true);
   const [isSubmittingPassword, setIsSubmittingPassword] = useState(false);
 
+  // Delete Server Confirmation Modal state
+  const [serverToDelete, setServerToDelete] = useState<SavedConnection | null>(null);
+
   // Switch view mode and persist
   const handleSetViewMode = (mode: 'grid' | 'list') => {
     setViewMode(mode);
@@ -503,7 +506,7 @@ export default function HomeDashboardView({
                           className="w-10 h-10 rounded-xl flex items-center justify-center font-bold text-sm text-white shrink-0 shadow-md border border-white/15"
                           style={{ backgroundColor: conn.color ? `${conn.color}25` : '#3b82f625' }}
                         >
-                          <span className="uppercase">{conn.name ? conn.name[0] : conn.username[0]}</span>
+                          <span className="uppercase">{conn.name ? conn.name[0] : (conn.username ? conn.username[0] : 'S')}</span>
                         </div>
                         <div className="truncate">
                           <h4 className="text-sm font-bold text-white truncate group-hover:text-blue-300 transition-colors" title={conn.name}>
@@ -527,10 +530,9 @@ export default function HomeDashboardView({
                         </button>
                         <button
                           type="button"
-                          onClick={() => {
-                            if (confirm(`Delete server profile "${conn.name}"?`)) {
-                              onDeleteConnection(conn.id);
-                            }
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setServerToDelete(conn);
                           }}
                           className="p-1.5 rounded-lg hover:bg-rose-500/20 text-white/70 hover:text-rose-400 transition-colors cursor-pointer"
                           title="Delete server profile"
@@ -544,7 +546,7 @@ export default function HomeDashboardView({
                     <div className="bg-black/40 rounded-xl p-2.5 space-y-1.5 border border-white/5 font-mono text-[11px]">
                       <div className="flex items-center justify-between text-white/80">
                         <span className="truncate text-white font-medium">
-                          {conn.username}@{conn.host}:{conn.port || 22}
+                          {conn.username ? `${conn.username}@` : ''}{conn.host}:{conn.port || 22}
                         </span>
                         
                         {/* Probe Status Badge */}
@@ -698,7 +700,7 @@ export default function HomeDashboardView({
 
                         {/* Host Address */}
                         <td className="py-3 px-4 font-mono text-white/80 whitespace-nowrap">
-                          {conn.username}@{conn.host}:{conn.port || 22}
+                          {conn.username ? `${conn.username}@` : ''}{conn.host}:{conn.port || 22}
                         </td>
 
                         {/* Environment */}
@@ -744,10 +746,9 @@ export default function HomeDashboardView({
                             </button>
                             <button
                               type="button"
-                              onClick={() => {
-                                if (confirm(`Delete server profile "${conn.name}"?`)) {
-                                  onDeleteConnection(conn.id);
-                                }
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setServerToDelete(conn);
                               }}
                               className="p-1.5 rounded-lg hover:bg-rose-500/20 text-white/60 hover:text-rose-400 transition-colors cursor-pointer"
                               title="Delete profile"
@@ -774,7 +775,7 @@ export default function HomeDashboardView({
               <div>
                 <h3 className="text-base font-bold text-white">Enter SSH Password</h3>
                 <p className="text-xs text-white/60 mt-0.5">
-                  {passwordModalConn.name} ({passwordModalConn.username}@{passwordModalConn.host})
+                  {passwordModalConn.name} ({passwordModalConn.username ? `${passwordModalConn.username}@` : ''}{passwordModalConn.host})
                 </p>
               </div>
               <button
@@ -837,6 +838,75 @@ export default function HomeDashboardView({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* ENTERPRISE DELETE CONFIRMATION MODAL */}
+      {serverToDelete && (
+        <div 
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-md animate-in fade-in duration-150 select-none"
+          onClick={() => setServerToDelete(null)}
+        >
+          <div 
+            className="bg-[#181a2e]/98 border border-white/20 rounded-3xl p-6 max-w-sm w-full shadow-2xl space-y-4 animate-in zoom-in-95 duration-150"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="flex items-center space-x-3">
+              <div className="w-10 h-10 rounded-2xl bg-rose-500/20 border border-rose-500/30 flex items-center justify-center text-rose-400 shrink-0 shadow-lg shadow-rose-500/10">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div className="truncate">
+                <h3 className="text-base font-bold text-white">Delete Server Profile</h3>
+                <p className="text-xs text-white/60 mt-0.5 truncate">
+                  Are you sure you want to delete <span className="text-white font-semibold">{serverToDelete.name}</span>?
+                </p>
+              </div>
+            </div>
+
+            <div className="bg-black/40 rounded-xl p-3 border border-white/10 font-mono text-xs text-white/70 space-y-1.5">
+              <div className="flex justify-between items-center">
+                <span className="text-white/40">Host:</span>
+                <span className="text-white font-medium">{serverToDelete.host}:{serverToDelete.port || 22}</span>
+              </div>
+              {serverToDelete.username && (
+                <div className="flex justify-between items-center">
+                  <span className="text-white/40">User:</span>
+                  <span className="text-white font-medium">{serverToDelete.username}</span>
+                </div>
+              )}
+              {serverToDelete.group && (
+                <div className="flex justify-between items-center">
+                  <span className="text-white/40">Group:</span>
+                  <span className="text-blue-400">{serverToDelete.group}</span>
+                </div>
+              )}
+            </div>
+
+            <p className="text-[11px] text-rose-300/80 leading-relaxed">
+              This action cannot be undone. Saved credentials and connection configurations will be permanently removed.
+            </p>
+
+            <div className="flex items-center space-x-2 pt-2 border-t border-white/10">
+              <button
+                type="button"
+                onClick={() => setServerToDelete(null)}
+                className="flex-1 py-2 px-3 rounded-xl bg-white/10 hover:bg-white/15 text-white font-medium text-xs transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onDeleteConnection(serverToDelete.id);
+                  setServerToDelete(null);
+                }}
+                className="flex-1 py-2 px-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-semibold text-xs flex items-center justify-center space-x-1.5 transition-all shadow-md active:scale-95 cursor-pointer shadow-rose-600/30"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete Server</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

@@ -112,7 +112,7 @@ export default function Taskbar({
     name: '',
     host: '',
     port: 22,
-    username: 'root',
+    username: '',
     password: '',
     privateKeyPath: '',
     keepalive_interval_sec: 15,
@@ -259,7 +259,7 @@ export default function Taskbar({
         name: '',
         host: '',
         port: 22,
-        username: 'root',
+        username: '',
         password: '',
         privateKeyPath: '',
         keepalive_interval_sec: 15,
@@ -1000,7 +1000,7 @@ export default function Taskbar({
                   <input
                     type="text"
                     required
-                    placeholder="root or ubuntu"
+                    placeholder="e.g. root, ubuntu, or admin"
                     value={newServerForm.username}
                     onChange={e => setNewServerForm(f => ({ ...f, username: e.target.value }))}
                     className="w-full bg-[#11111b] border border-white/10 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-blue-500 font-mono"
