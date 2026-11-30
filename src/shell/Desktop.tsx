@@ -20,6 +20,7 @@ import DesktopActionModal, { DesktopActionType } from './desktop/DesktopActionMo
 import AppSwitcher from './desktop/AppSwitcher';
 import MissionControl from './desktop/MissionControl';
 import SudoAuthModal from '../components/SudoAuthModal';
+import SoftwareUpdateModal from '../components/SoftwareUpdateModal';
 import { ensureServerDirectories } from '../lib/server-init';
 import { loadSettingsFromServer, restoreSettingsToStore } from '../lib/server-settings';
 
@@ -1215,6 +1216,9 @@ export default function Desktop() {
 
       {/* Global Sudo Administrator Authorization Dialog */}
       <SudoAuthModal />
+
+      {/* Global Software Release & Update Notification Dialog */}
+      <SoftwareUpdateModal />
     </div>
   );
 }

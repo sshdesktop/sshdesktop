@@ -7,7 +7,8 @@ import {
   Monitor, Volume2, Bell, Cpu, HardDrive, Wifi, Lock, Moon, 
   Sun, Search, Sparkles, SlidersHorizontal, RotateCcw, ChevronRight, 
   User, CheckCheck, X, Archive, Download, FolderArchive, Trash2, Eye, FileArchive, Folder,
-  ChevronDown, ChevronUp, FileText, Key, FileDown, ShieldAlert, Play, Film
+  ChevronDown, ChevronUp, FileText, Key, FileDown, ShieldAlert, Play, Film,
+  Rocket
 } from 'lucide-react';
 import { WALLPAPERS } from '../../shell/Desktop';
 import {
@@ -82,6 +83,13 @@ import {
   BackupArchiveEntry,
   TarArchiveContentItem
 } from '../../lib/server-backup';
+import { 
+  checkForUpdates, 
+  isAutoCheckEnabled, 
+  setAutoCheckEnabled, 
+  CURRENT_VERSION, 
+  UpdateCheckResult 
+} from '../../lib/update-checker';
 
 const ACCENT_COLORS = [
   { name: 'Sapphire Blue', value: '#89B4FA' },
@@ -549,6 +557,30 @@ export default function AppSettings() {
   const [hostUname, setHostUname] = useState<string>('—');
   const [hostUptime, setHostUptime] = useState<string>('—');
   const [hostMemory, setHostMemory] = useState<string>('—');
+
+  // Software Updates State
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<string | null>(null);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [autoCheckUpdates, setAutoCheckUpdatesState] = useState<boolean>(() => isAutoCheckEnabled());
+
+  const handleManualCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    setUpdateStatus('Checking for latest releases on GitHub...');
+    try {
+      const res = await checkForUpdates(true);
+      setUpdateResult(res);
+      if (res.hasUpdate) {
+        setUpdateStatus(`Update available: v${res.latestVersion}`);
+      } else {
+        setUpdateStatus(`SSH Desktop is up to date (v${CURRENT_VERSION})`);
+      }
+    } catch {
+      setUpdateStatus('Unable to reach release servers. Please check your network connection.');
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
 
   const fetchServerTimeInfo = useCallback(async () => {
     if (!activeConnectionId) {
@@ -2884,6 +2916,76 @@ export default function AppSettings() {
                       Reset to Factory Defaults
                     </button>
                   </div>
+                </div>
+
+                {/* Software Release & Updates Card */}
+                <div className="w-full bg-[#14141e] p-4 rounded-2xl border border-white/10 text-xs text-left space-y-3">
+                  <div className="font-bold text-white flex items-center justify-between">
+                    <div className="flex items-center space-x-2">
+                      <Rocket className="w-4 h-4 text-cyan-400" />
+                      <span>Software Updates</span>
+                    </div>
+                    <span className="text-[10px] text-gray-400 font-mono">Installed: v{CURRENT_VERSION}</span>
+                  </div>
+
+                  <p className="text-[11px] text-gray-400">
+                    SSH Desktop checks GitHub releases for certified binary updates across Windows (EXE/MSI), macOS (DMG), Linux Desktop (DEB/RPM), and Linux Server web mode.
+                  </p>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <div className="flex items-center space-x-2">
+                      <button
+                        onClick={handleManualCheckUpdate}
+                        disabled={checkingUpdate}
+                        className="px-3.5 py-1.5 rounded-xl bg-cyan-600/20 hover:bg-cyan-600 text-cyan-300 hover:text-white border border-cyan-500/30 text-xs font-semibold cursor-pointer flex items-center space-x-1.5 transition-all disabled:opacity-50"
+                      >
+                        {checkingUpdate ? (
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="w-3.5 h-3.5" />
+                        )}
+                        <span>{checkingUpdate ? 'Checking Releases...' : 'Check for Updates Now'}</span>
+                      </button>
+
+                      {updateResult?.hasUpdate && (
+                        <button
+                          onClick={() => {
+                            window.dispatchEvent(new CustomEvent('sshdesktop:open-update-modal', {
+                              detail: { manifest: updateResult.manifest }
+                            }));
+                          }}
+                          className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs shadow-md shadow-emerald-500/20 flex items-center space-x-1.5 cursor-pointer animate-pulse"
+                        >
+                          <Rocket className="w-3.5 h-3.5" />
+                          <span>View Release v{updateResult.latestVersion}</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <label className="flex items-center space-x-2 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={autoCheckUpdates}
+                        onChange={(e) => {
+                          const val = e.target.checked;
+                          setAutoCheckUpdatesState(val);
+                          setAutoCheckEnabled(val);
+                        }}
+                        className="rounded border-white/20 bg-black/40 text-cyan-500 focus:ring-0 cursor-pointer"
+                      />
+                      <span className="text-[11px] text-gray-300">Auto-check on startup</span>
+                    </label>
+                  </div>
+
+                  {updateStatus && (
+                    <div className={`text-[11px] font-mono px-3 py-1.5 rounded-lg border ${
+                      updateResult?.hasUpdate 
+                        ? 'bg-blue-500/10 border-blue-500/30 text-cyan-300' 
+                        : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                    }`}>
+                      {updateStatus}
+                    </div>
+                  )}
                 </div>
 
                 <div className="text-[11px] text-gray-500 leading-relaxed max-w-md">

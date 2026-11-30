@@ -6,7 +6,7 @@ import {
   Trash2, Search, Key, Upload, FileCode, ArrowRight, Shield, Globe, RefreshCw,
   Folder, Activity, Container, Database, HardDrive, Flame, ScrollText, Package,
   Users, Clock, StickyNote, Variable, KeyRound, Compass, Send, LayoutGrid, Monitor, Workflow,
-  Columns, SplitSquareVertical, Layers, HelpCircle
+  Columns, SplitSquareVertical, Layers, HelpCircle, Rocket
 } from 'lucide-react';
 import { useConnectionStore, useSettingsStore, useWindowStore, useTelemetryStore, useNotificationStore } from '../lib/store';
 import { useWindowManager } from '../lib/hooks/useWindowManager';
@@ -16,6 +16,7 @@ import { SshDesktopLogo } from '../components/SshDesktopLogo';
 import { MainWindowControls } from '../components/MainWindowControls';
 import OnboardingGuideModal from '../components/OnboardingGuideModal';
 import { clampTelemetryMetric } from './dock-utils';
+import { checkForUpdates, UpdateCheckResult } from '../lib/update-checker';
 
 const TASKBAR_ICONS: Record<string, React.ElementType> = {
   automation: Workflow,
@@ -130,6 +131,32 @@ export default function Taskbar({
     updateTime();
     const interval = setInterval(updateTime, 1000);
     return () => clearInterval(interval);
+  }, []);
+
+  // Software Release & Update Notification
+  const [availableUpdate, setAvailableUpdate] = useState<UpdateCheckResult | null>(null);
+
+  useEffect(() => {
+    const handleUpdate = (e: any) => {
+      if (e.detail?.hasUpdate) {
+        setAvailableUpdate(e.detail);
+      }
+    };
+    window.addEventListener('sshdesktop:update-available', handleUpdate);
+
+    // Initial background check (delayed by 3.5s so startup is instantaneous)
+    const timer = setTimeout(() => {
+      checkForUpdates(false).then(res => {
+        if (res.hasUpdate && !res.isSnoozed && !res.isSkipped) {
+          setAvailableUpdate(res);
+        }
+      }).catch(() => {});
+    }, 3500);
+
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('sshdesktop:update-available', handleUpdate);
+    };
   }, []);
 
   // Close Layout Menu on outside click or Escape
@@ -487,6 +514,22 @@ export default function Taskbar({
                 <span className="hidden sm:inline">Unlock Sudo</span>
               </>
             )}
+          </button>
+        )}
+
+        {/* Release Update Available Badge */}
+        {availableUpdate && (
+          <button
+            onClick={() => {
+              window.dispatchEvent(new CustomEvent('sshdesktop:open-update-modal', {
+                detail: { manifest: availableUpdate.manifest }
+              }));
+            }}
+            className="flex items-center space-x-1.5 px-2.5 py-0.5 rounded-lg text-[10px] font-sans font-bold bg-gradient-to-r from-blue-600/30 via-purple-600/30 to-blue-600/30 hover:from-blue-600/50 hover:to-purple-600/50 text-white border border-blue-400/40 shadow-sm animate-pulse cursor-pointer shrink-0 transition-all active:scale-95"
+            title={`New Release Available: v${availableUpdate.latestVersion} (Click to inspect changelog & download)`}
+          >
+            <Rocket className="w-3 h-3 text-cyan-300" />
+            <span className="hidden sm:inline">Update: v{availableUpdate.latestVersion}</span>
           </button>
         )}
 
