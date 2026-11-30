@@ -122,7 +122,7 @@ export default function FirewallManager() {
   const currentConn = connections.find(c => c.id === activeConnId);
   const activeSshPort = String(currentConn?.port || 22);
 
-  const { hasSudo, isRoot, username } = useUserPrivilege();
+  const { hasSudo, isRoot, username, isSudoAuthenticated, requestSudoElevation } = useUserPrivilege();
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   const showToast = (message: string, type: 'success' | 'error' = 'success') => {
@@ -318,6 +318,12 @@ export default function FirewallManager() {
       setRestrictedAction('Toggle Firewall Power State');
       return;
     }
+    if (!isRoot && !isSudoAuthenticated) {
+      requestSudoElevation('Toggle Firewall Power State', () => {
+        handleToggle();
+      }, 'Firewall Manager');
+      return;
+    }
     const nextState = !statusInfo.active;
 
     // Safety check: if enabling firewall, verify active SSH session is protected
@@ -391,13 +397,26 @@ export default function FirewallManager() {
       setRestrictedAction(`Install ${tool.toUpperCase()} Firewall`);
       return;
     }
+    if (!isRoot && !isSudoAuthenticated) {
+      requestSudoElevation(`Install ${tool.toUpperCase()} Firewall`, () => {
+        handleInstallFirewall(tool);
+      }, 'Firewall Manager');
+      return;
+    }
     setInstallingTool(tool);
     try {
       const res = await firewallInstall(activeConnId, tool);
       showToast(res || `${tool.toUpperCase()} installed successfully!`);
       await loadFirewall();
     } catch (err: any) {
-      showToast(err?.message || String(err), 'error');
+      const errMsg = err?.message || String(err);
+      if (errMsg.toLowerCase().includes('interactive authentication') || errMsg.toLowerCase().includes('sudo password required') || errMsg.toLowerCase().includes('permission denied')) {
+        requestSudoElevation(`Install ${tool.toUpperCase()} Firewall`, () => {
+          handleInstallFirewall(tool);
+        }, 'Firewall Manager');
+      } else {
+        showToast(errMsg, 'error');
+      }
     } finally {
       setInstallingTool(null);
     }

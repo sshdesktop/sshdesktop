@@ -81,6 +81,29 @@ export function useUserPrivilege(connectionIdOverride?: string) {
     authenticateSudo,
     requestSudoElevation: (actionName: string, onSuccess?: () => void, appName?: string) => {
       triggerSudoAuthModal({ actionName, appName, onSuccess });
+    },
+    executeWithSudoElevation: async <T>(
+      actionName: string,
+      operation: () => Promise<T>,
+      appName?: string
+    ): Promise<T | null> => {
+      if (isRoot || isSudoAuthenticated) {
+        return await operation();
+      }
+      return new Promise<T | null>((resolve, reject) => {
+        triggerSudoAuthModal({
+          actionName,
+          appName: appName || 'System Privileges',
+          onSuccess: async () => {
+            try {
+              const res = await operation();
+              resolve(res);
+            } catch (err) {
+              reject(err);
+            }
+          }
+        });
+      });
     }
   };
 }

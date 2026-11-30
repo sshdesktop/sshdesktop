@@ -168,7 +168,7 @@ export default function UserManager() {
   }, []);
 
   const activeConnId = useConnectionStore(s => s.activeConnectionId) || 'default';
-  const { hasSudo, isRoot, username: currentUsername } = useUserPrivilege();
+  const { hasSudo, isRoot, username: currentUsername, isSudoAuthenticated, requestSudoElevation } = useUserPrivilege();
   const { openApp } = useWindowManager();
   const { navigateFinder, runTerminalCommand } = useEditorStore();
 
@@ -401,6 +401,12 @@ export default function UserManager() {
   const handleAddUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newUser.username.trim()) return;
+    if (!isRoot && !isSudoAuthenticated) {
+      requestSudoElevation('Create User Account', () => {
+        handleAddUser(e);
+      }, 'Users & Groups');
+      return;
+    }
     setIsAddingUser(true);
     setAddUserError(null);
     try {
@@ -444,6 +450,12 @@ export default function UserManager() {
   const handleCreateGroup = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newGroupName.trim()) return;
+    if (!isRoot && !isSudoAuthenticated) {
+      requestSudoElevation('Create User Group', () => {
+        handleCreateGroup(e);
+      }, 'Users & Groups');
+      return;
+    }
     setIsAddingGroup(true);
     setAddGroupError(null);
     try {

@@ -1312,8 +1312,22 @@ async function runRemotePrivExec(entry, command, timeoutMs = 60000, stdinData = 
         return pipeRes;
       }
       const pLower = (pipeRes.stdout + '\n' + pipeRes.stderr).toLowerCase();
-      // If the command failed because the command itself returned non-zero (not sudo password failure):
-      if (!pLower.includes('password is required') && !pLower.includes('no password was provided') && !pLower.includes('sorry, try again') && !pLower.includes('incorrect password')) {
+      // If the command completed execution (not a sudo password rejection or SUID error), return its output
+      if (
+        !pLower.includes('password is required') &&
+        !pLower.includes('a password is required') &&
+        !pLower.includes('no password was provided') &&
+        !pLower.includes('interactive authentication is required') &&
+        !pLower.includes('interactive authentication required') &&
+        !pLower.includes('terminal is required') &&
+        !pLower.includes('a terminal is required') &&
+        !pLower.includes('askpass') &&
+        !pLower.includes('sorry, try again') &&
+        !pLower.includes('incorrect password') &&
+        !pLower.includes('authentication failure') &&
+        !pLower.includes('effective uid is not 0') &&
+        !pLower.includes('nosuid')
+      ) {
         return pipeRes;
       }
     }
@@ -1370,12 +1384,22 @@ async function runRemotePrivExec(entry, command, timeoutMs = 60000, stdinData = 
   }
 
   // If user has no password stored and sudo -n required a password
-  if (lowerOut.includes('password is required') || lowerOut.includes('terminal is required')) {
-    const msg = `Permission Denied: Sudo password required for user '${username}', but no password is saved in session.`;
+  const passwordRequired = lowerOut.includes('password is required') ||
+    lowerOut.includes('password required') ||
+    lowerOut.includes('a password is required') ||
+    lowerOut.includes('no password was provided') ||
+    lowerOut.includes('interactive authentication is required') ||
+    lowerOut.includes('interactive authentication required') ||
+    lowerOut.includes('terminal is required') ||
+    lowerOut.includes('a terminal is required') ||
+    lowerOut.includes('askpass');
+
+  if (passwordRequired) {
+    const msg = `Permission Denied: Sudo password required for user '${username}', but no password is saved in session. Please authenticate administrator privileges.`;
     return {
       stdout: '',
       stderr: msg,
-      exit_code: nRes.exit_code || 1,
+      exit_code: 126,
       duration_ms: nRes.duration_ms
     };
   }

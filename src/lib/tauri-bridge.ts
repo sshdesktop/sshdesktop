@@ -145,6 +145,24 @@ export function handleBridgeErrorEvents(cmd: string, args: Record<string, any>, 
     window.dispatchEvent(new CustomEvent('sshdesktop-ssh-disconnected', { detail }));
     window.dispatchEvent(new CustomEvent('clouddesk-ssh-disconnected', { detail }));
   }
+
+  // 3. Sudo elevation & Interactive authentication required detection
+  const isSudoAuthRequired =
+    upper.includes('INTERACTIVE AUTHENTICATION IS REQUIRED') ||
+    upper.includes('INTERACTIVE AUTHENTICATION REQUIRED') ||
+    upper.includes('SUDO PASSWORD REQUIRED') ||
+    upper.includes('SUDO: A TERMINAL IS REQUIRED') ||
+    upper.includes('A PASSWORD IS REQUIRED') ||
+    upper.includes('PERMISSION DENIED: SUDO PASSWORD REQUIRED');
+
+  if (isSudoAuthRequired) {
+    window.dispatchEvent(new CustomEvent('sshdesktop:open-sudo-auth', {
+      detail: {
+        actionName: `Privileged Operation (${cmd.replace(/_/g, ' ')})`,
+        appName: 'Administrator Privileges',
+      }
+    }));
+  }
 }
 
 export interface SafeInvokeOptions {

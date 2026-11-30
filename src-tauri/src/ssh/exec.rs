@@ -585,8 +585,14 @@ pub async fn run_cmd_priv(state: &AppState, conn_id: &str, command: &str) -> (St
 
     // Only retry with a password when sudo explicitly reports that one is required.
     let password_required = lower_out.contains("password is required")
+        || lower_out.contains("password required")
         || lower_out.contains("a password is required")
-        || lower_out.contains("no password was provided");
+        || lower_out.contains("no password was provided")
+        || lower_out.contains("interactive authentication is required")
+        || lower_out.contains("interactive authentication required")
+        || lower_out.contains("a terminal is required")
+        || lower_out.contains("terminal is required")
+        || lower_out.contains("askpass");
     if !password_required {
         return (n_out, n_code);
     }
@@ -612,6 +618,10 @@ pub async fn run_cmd_priv(state: &AppState, conn_id: &str, command: &str) -> (St
             if !p_lower.contains("password is required")
                 && !p_lower.contains("a password is required")
                 && !p_lower.contains("no password was provided")
+                && !p_lower.contains("interactive authentication is required")
+                && !p_lower.contains("interactive authentication required")
+                && !p_lower.contains("a terminal is required")
+                && !p_lower.contains("terminal is required")
                 && !p_lower.contains("sorry, try again")
                 && !p_lower.contains("incorrect password")
                 && !p_lower.contains("authentication failure")
@@ -674,12 +684,12 @@ pub async fn run_cmd_priv(state: &AppState, conn_id: &str, command: &str) -> (St
     }
 
     // If user has no password stored (e.g. key auth) and sudo -n required a password
-    if lower_out.contains("password is required") || lower_out.contains("terminal is required") {
+    if password_required {
         let msg = format!(
-            "Permission Denied: Sudo password required for user '{}', but no password is saved in session.",
+            "Permission Denied: Sudo password required for user '{}', but no password is saved in session. Please authenticate administrator privileges.",
             username
         );
-        return (msg, n_code);
+        return (msg, 126);
     }
 
     // Fallback: return the output of sudo -n
@@ -946,8 +956,14 @@ pub async fn run_cmd_priv_with_stdin(
     }
     let n_out_lower = n_out.to_ascii_lowercase();
     let password_required = n_out_lower.contains("password is required")
+        || n_out_lower.contains("password required")
         || n_out_lower.contains("a password is required")
-        || n_out_lower.contains("no password was provided");
+        || n_out_lower.contains("no password was provided")
+        || n_out_lower.contains("interactive authentication is required")
+        || n_out_lower.contains("interactive authentication required")
+        || n_out_lower.contains("a terminal is required")
+        || n_out_lower.contains("terminal is required")
+        || n_out_lower.contains("askpass");
     if !password_required {
         return (n_out, n_code);
     }
@@ -970,7 +986,17 @@ pub async fn run_cmd_priv_with_stdin(
                     return (pipe_out, pipe_code);
                 }
                 let p_lower = pipe_out.to_ascii_lowercase();
-                if !p_lower.contains("password is required") && !p_lower.contains("no password was provided") && !p_lower.contains("sorry, try again") && !p_lower.contains("incorrect password") {
+                if !p_lower.contains("password is required")
+                    && !p_lower.contains("a password is required")
+                    && !p_lower.contains("no password was provided")
+                    && !p_lower.contains("interactive authentication is required")
+                    && !p_lower.contains("interactive authentication required")
+                    && !p_lower.contains("a terminal is required")
+                    && !p_lower.contains("terminal is required")
+                    && !p_lower.contains("sorry, try again")
+                    && !p_lower.contains("incorrect password")
+                    && !p_lower.contains("authentication failure")
+                {
                     return (pipe_out, pipe_code);
                 }
             }
@@ -989,6 +1015,14 @@ pub async fn run_cmd_priv_with_stdin(
             sudo_input.extend_from_slice(stdin_data);
             return run_cmd_with_stdin(state, conn_id, &sudo_s_cmd, &sudo_input).await;
         }
+    }
+
+    if password_required {
+        let msg = format!(
+            "Permission Denied: Sudo password required for user '{}', but no password is saved in session. Please authenticate administrator privileges.",
+            username
+        );
+        return (msg, 126);
     }
 
     (n_out, n_code)

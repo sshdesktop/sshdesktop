@@ -123,7 +123,7 @@ export default function DiskManager() {
   const activeConnId = useConnectionStore(s => s.activeConnectionId) || 'default';
   const connections = useConnectionStore(s => s.connections);
   const activeServer = connections.find(c => c.id === activeConnId);
-  const { hasSudo, isRoot, username } = useUserPrivilege();
+  const { hasSudo, isRoot, username, isSudoAuthenticated, requestSudoElevation } = useUserPrivilege();
   const [restrictedAction, setRestrictedAction] = useState<string | null>(null);
 
   const showToast = (message: string, type: 'success' | 'error' = 'success') => {
@@ -449,6 +449,12 @@ export default function DiskManager() {
   const handleRunCleanup = async (action: 'apt-clean' | 'docker-prune' | 'vacuum-logs') => {
     if (!hasSudo && !isRoot) {
       setRestrictedAction(`Run Storage Cleanup (${action})`);
+      return;
+    }
+    if (!isRoot && !isSudoAuthenticated) {
+      requestSudoElevation(`Run Storage Cleanup (${action})`, () => {
+        handleRunCleanup(action);
+      }, 'Disks');
       return;
     }
     setCleanupActionRunning(action);

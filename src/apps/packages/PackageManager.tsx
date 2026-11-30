@@ -255,7 +255,7 @@ export default function PackageManager() {
   const exportDropdownRef = useRef<HTMLDivElement | null>(null);
 
   const activeConnId = useConnectionStore(s => s.activeConnectionId) || 'default';
-  const { hasSudo, isRoot, username } = useUserPrivilege();
+  const { hasSudo, isRoot, username, isSudoAuthenticated, requestSudoElevation } = useUserPrivilege();
   const { openApp } = useWindowManager();
   const { runTerminalCommand } = useEditorStore();
   const { runCancellable } = useCancellableSshRequest(activeConnId);
@@ -623,6 +623,12 @@ export default function PackageManager() {
       setRestrictedAction(`Upgrade Package '${name}'`);
       return;
     }
+    if (!isRoot && !isSudoAuthenticated) {
+      requestSudoElevation(`Upgrade Package '${name}'`, () => {
+        handleUpgradeSingle(name);
+      }, 'Package Manager');
+      return;
+    }
     const val = validatePackageName(name);
     if (!val.valid) {
       setActionNotice({ text: `Invalid package name: ${val.error}`, isError: true });
@@ -678,6 +684,14 @@ export default function PackageManager() {
   const handleInstallPackage = async (name: string) => {
     if (!hasSudo && !isRoot) {
       setRestrictedAction(`Install Package '${name}'`);
+      return;
+    }
+    if (!isRoot && !isSudoAuthenticated) {
+      setShowInstallModal(false);
+      setContextMenu(null);
+      requestSudoElevation(`Install Package '${name}'`, () => {
+        handleInstallPackage(name);
+      }, 'Package Manager');
       return;
     }
     const val = validatePackageName(name);

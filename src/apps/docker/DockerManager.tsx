@@ -190,7 +190,7 @@ export default function DockerManager() {
   const [systemDfText, setSystemDfText] = useState('');
 
   const activeConnId = useConnectionStore(s => s.activeConnectionId) || 'default';
-  const { hasSudo, isRoot, username, userPrivilege } = useUserPrivilege();
+  const { hasSudo, isRoot, username, userPrivilege, isSudoAuthenticated, requestSudoElevation } = useUserPrivilege();
   const [restrictedAction, setRestrictedAction] = useState<string | null>(null);
   const isDockerPermitted = hasSudo || isRoot || (userPrivilege?.groups || []).includes('docker');
   const { openApp } = useWindowManager();
@@ -394,6 +394,12 @@ export default function DockerManager() {
       setRestrictedAction('Start Docker Daemon Service');
       return;
     }
+    if (!isRoot && !isSudoAuthenticated) {
+      requestSudoElevation('Start Docker Daemon Service', () => {
+        handleStartDockerService();
+      }, 'Docker Manager');
+      return;
+    }
     setServiceActionLoading('start');
     showNotification('Starting Docker daemon service...');
     try {
@@ -415,6 +421,12 @@ export default function DockerManager() {
       setRestrictedAction('Enable Docker Service on Boot');
       return;
     }
+    if (!isRoot && !isSudoAuthenticated) {
+      requestSudoElevation('Enable Docker Service on Boot', () => {
+        handleEnableDockerService();
+      }, 'Docker Manager');
+      return;
+    }
     setServiceActionLoading('enable');
     showNotification('Enabling Docker on system boot...');
     try {
@@ -434,6 +446,12 @@ export default function DockerManager() {
   const handleInstallDocker = async () => {
     if (!hasSudo && !isRoot) {
       setRestrictedAction('Install Docker Engine');
+      return;
+    }
+    if (!isRoot && !isSudoAuthenticated) {
+      requestSudoElevation('Install Docker Engine', () => {
+        handleInstallDocker();
+      }, 'Docker Manager');
       return;
     }
     setServiceActionLoading('install');

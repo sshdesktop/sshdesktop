@@ -89,7 +89,7 @@ export default function ServiceManager() {
   const [restrictedAction, setRestrictedAction] = useState<string | null>(null);
 
   const activeConnId = useConnectionStore(s => s.activeConnectionId) || 'default';
-  const { hasSudo, isRoot, username } = useUserPrivilege();
+  const { hasSudo, isRoot, username, isSudoAuthenticated, requestSudoElevation } = useUserPrivilege();
   const { openApp } = useWindowManager();
   const { runTerminalCommand } = useEditorStore();
 
@@ -133,6 +133,13 @@ export default function ServiceManager() {
       setContextMenu(null);
       return;
     }
+    if (!isRoot && !isSudoAuthenticated) {
+      setContextMenu(null);
+      requestSudoElevation(`${action.toUpperCase()} service '${name}'`, () => {
+        handleAction(name, action);
+      }, 'Service Manager');
+      return;
+    }
     setActionInProgress(`${name}-${action}`);
     setContextMenu(null);
     try {
@@ -141,7 +148,14 @@ export default function ServiceManager() {
       setTimeout(() => setActionNotice(null), 3500);
       await loadServices();
     } catch (err: any) {
-      setActionNotice({ text: `Failed to ${action} ${name}: ${err?.message || err}`, isError: true });
+      const errMsg = err?.message || String(err);
+      if (errMsg.toLowerCase().includes('interactive authentication') || errMsg.toLowerCase().includes('sudo password required') || errMsg.toLowerCase().includes('permission denied')) {
+        requestSudoElevation(`${action.toUpperCase()} service '${name}'`, () => {
+          handleAction(name, action);
+        }, 'Service Manager');
+      } else {
+        setActionNotice({ text: `Failed to ${action} ${name}: ${errMsg}`, isError: true });
+      }
     } finally {
       setActionInProgress(null);
     }
@@ -152,6 +166,12 @@ export default function ServiceManager() {
       setRestrictedAction('systemctl daemon-reload');
       return;
     }
+    if (!isRoot && !isSudoAuthenticated) {
+      requestSudoElevation('systemctl daemon-reload', () => {
+        handleDaemonReload();
+      }, 'Service Manager');
+      return;
+    }
     setIsReloadingDaemon(true);
     try {
       const res = await sshExec(activeConnId, 'sudo systemctl daemon-reload');
@@ -160,10 +180,24 @@ export default function ServiceManager() {
         setTimeout(() => setActionNotice(null), 3000);
         await loadServices();
       } else {
-        setActionNotice({ text: `daemon-reload failed: ${res.stderr || res.stdout}`, isError: true });
+        const errMsg = res.stderr || res.stdout;
+        if (errMsg.toLowerCase().includes('interactive authentication') || errMsg.toLowerCase().includes('sudo password required') || errMsg.toLowerCase().includes('permission denied')) {
+          requestSudoElevation('systemctl daemon-reload', () => {
+            handleDaemonReload();
+          }, 'Service Manager');
+        } else {
+          setActionNotice({ text: `daemon-reload failed: ${errMsg}`, isError: true });
+        }
       }
     } catch (err: any) {
-      setActionNotice({ text: `daemon-reload error: ${err?.message || err}`, isError: true });
+      const errMsg = err?.message || String(err);
+      if (errMsg.toLowerCase().includes('interactive authentication') || errMsg.toLowerCase().includes('sudo password required') || errMsg.toLowerCase().includes('permission denied')) {
+        requestSudoElevation('systemctl daemon-reload', () => {
+          handleDaemonReload();
+        }, 'Service Manager');
+      } else {
+        setActionNotice({ text: `daemon-reload error: ${errMsg}`, isError: true });
+      }
     } finally {
       setIsReloadingDaemon(false);
     }
