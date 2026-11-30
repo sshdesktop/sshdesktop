@@ -261,6 +261,7 @@ fn main() {
             system::user::group_remove_user,
             system::user::who_is_logged_in,
             system::user::last_logins,
+            system::user::user_audit_logs,
             system::cron::cron_list,
             system::cron::cron_list_all,
             system::cron::cron_add,

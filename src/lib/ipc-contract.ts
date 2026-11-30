@@ -177,6 +177,7 @@ export const UNIFIED_COMMAND_CONTRACT: Record<string, CommandContractSpec> = {
   recordings_list: { domain: 'terminal', mutating: false, webSupported: true, defaultTimeoutMs: 10_000 },
   recordings_save: { domain: 'terminal', mutating: true, webSupported: true, defaultTimeoutMs: 30_000 },
   recordings_get: { domain: 'terminal', mutating: false, webSupported: true, defaultTimeoutMs: 20_000 },
+  recordings_delete: { domain: 'terminal', mutating: true, webSupported: true, defaultTimeoutMs: 15_000 },
 
   // SSH Connections, Keys, Tunnels & Execution
   ssh_connect: { domain: 'ssh', mutating: true, webSupported: true, defaultTimeoutMs: 30_000 },
@@ -184,6 +185,7 @@ export const UNIFIED_COMMAND_CONTRACT: Record<string, CommandContractSpec> = {
   ssh_list_connections: { domain: 'ssh', mutating: false, webSupported: true, defaultTimeoutMs: 10_000 },
   ssh_test_connection: { domain: 'ssh', mutating: false, webSupported: true, defaultTimeoutMs: 20_000 },
   ssh_get_user_privilege: { domain: 'ssh', mutating: false, webSupported: true, defaultTimeoutMs: 15_000 },
+  ssh_set_sudo_password: { domain: 'ssh', mutating: true, webSupported: true, defaultTimeoutMs: 20_000 },
   ssh_exec: { domain: 'ssh', mutating: true, webSupported: true, defaultTimeoutMs: 60_000 },
   ssh_exec_stream: { domain: 'ssh', mutating: true, webSupported: false, defaultTimeoutMs: 60_000 },
   ssh_exec_stop: { domain: 'ssh', mutating: true, webSupported: false, defaultTimeoutMs: 10_000 },
@@ -281,6 +283,7 @@ export const UNIFIED_COMMAND_CONTRACT: Record<string, CommandContractSpec> = {
   group_remove_user: { domain: 'user', mutating: true, webSupported: true, defaultTimeoutMs: 15_000 },
   who_is_logged_in: { domain: 'user', mutating: false, webSupported: true, defaultTimeoutMs: 15_000 },
   last_logins: { domain: 'user', mutating: false, webSupported: true, defaultTimeoutMs: 15_000 },
+  user_audit_logs: { domain: 'user', mutating: false, webSupported: true, defaultTimeoutMs: 25_000 },
   cron_list: { domain: 'cron', mutating: false, webSupported: true, defaultTimeoutMs: 15_000 },
   cron_list_all: { domain: 'cron', mutating: false, webSupported: true, defaultTimeoutMs: 15_000 },
   cron_add: { domain: 'cron', mutating: true, webSupported: true, defaultTimeoutMs: 15_000 },

@@ -676,3 +676,59 @@ pub async fn last_logins(
     }
     Ok("(No login history available)".into())
 }
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct UserAuditLogsResult {
+    pub raw_output: String,
+    pub is_elevated: bool,
+    pub is_root: bool,
+    pub has_sudo: bool,
+}
+
+#[tauri::command]
+pub async fn user_audit_logs(
+    state: tauri::State<'_, AppState>,
+    conn_id: String,
+    elevated: Option<bool>,
+) -> Result<UserAuditLogsResult, String> {
+    let priv_info = crate::ssh::connection::get_cached_user_privilege(&conn_id);
+    let is_root = priv_info.as_ref().map(|p| p.is_root).unwrap_or(false);
+    let has_sudo = priv_info.as_ref().map(|p| p.has_sudo).unwrap_or(false);
+
+    let want_elevated = elevated.unwrap_or(true);
+    let should_elevate = want_elevated && (is_root || has_sudo);
+
+    let script = r#"
+echo "===LAST==="; (last -F -n 120 2>/dev/null || last -n 120 2>/dev/null || true);
+echo "===LASTB==="; (lastb -F -n 80 2>/dev/null || lastb -n 80 2>/dev/null || true);
+echo "===SUDO==="; (journalctl _COMM=sudo -n 100 --output=short-iso --no-pager 2>/dev/null || grep -E "sudo(\[[0-9]+\])?:.*COMMAND=" /var/log/auth.log 2>/dev/null | tail -n 100 || grep -E "sudo(\[[0-9]+\])?:.*COMMAND=" /var/log/secure 2>/dev/null | tail -n 100 || true);
+echo "===SSHD==="; (journalctl -u ssh -u sshd -n 100 --output=short-iso --no-pager 2>/dev/null || journalctl _COMM=sshd -n 100 --output=short-iso --no-pager 2>/dev/null || grep -E "sshd(\[[0-9]+\])?: (Accepted|Failed|Invalid|Connection closed|Disconnected|error:)" /var/log/auth.log 2>/dev/null | tail -n 100 || grep -E "sshd(\[[0-9]+\])?: (Accepted|Failed|Invalid|Connection closed|Disconnected|error:)" /var/log/secure 2>/dev/null | tail -n 100 || true);
+echo "===LASTLOG==="; (lastlog 2>/dev/null | head -n 150 || true);
+echo "===FAILLOG==="; (faillog -a 2>/dev/null || true);
+"#;
+
+    if should_elevate {
+        let (out, code) = run_cmd_priv(&state, &conn_id, script).await;
+        if code != -1 && !out.trim().is_empty() {
+            return Ok(UserAuditLogsResult {
+                raw_output: out,
+                is_elevated: true,
+                is_root,
+                has_sudo,
+            });
+        }
+    }
+
+    // Fallback to standard execution if elevated wasn't requested, or elevated run returned empty
+    let (stdout, code) = run_cmd(&state, &conn_id, script).await;
+    if code == -1 && stdout.is_empty() {
+        return Err("No active SSH connection.".into());
+    }
+
+    Ok(UserAuditLogsResult {
+        raw_output: stdout,
+        is_elevated: false,
+        is_root,
+        has_sudo,
+    })
+}

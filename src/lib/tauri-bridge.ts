@@ -998,22 +998,35 @@ export async function lastLogins(connId: string): Promise<string> {
   return safeInvoke<string>('last_logins', { connId }, '');
 }
 
-export async function fetchUserLogsRaw(connId: string): Promise<string> {
-  const script = [
-    'echo "===LAST==="; last -n 80 2>/dev/null || true;',
-    'echo "===LASTB==="; (lastb -n 50 2>/dev/null || sudo -n lastb -n 50 2>/dev/null || true);',
-    'echo "===SUDO==="; (journalctl _COMM=sudo -n 60 --no-pager 2>/dev/null || grep -E "sudo:.*COMMAND=" /var/log/auth.log 2>/dev/null | tail -n 60 || grep -E "sudo:.*COMMAND=" /var/log/secure 2>/dev/null | tail -n 60 || true);',
-    'echo "===SSHD==="; (journalctl _COMM=sshd -n 60 --no-pager 2>/dev/null || grep -E "sshd\\[.*\\]: (Accepted|Failed|Invalid)" /var/log/auth.log 2>/dev/null | tail -n 60 || grep -E "sshd\\[.*\\]: (Accepted|Failed|Invalid)" /var/log/secure 2>/dev/null | tail -n 60 || true);',
-    'echo "===LASTLOG==="; (lastlog 2>/dev/null | head -n 120 || true);'
-  ].join(' ');
+export interface UserAuditLogsResult {
+  raw_output: string;
+  is_elevated: boolean;
+  is_root: boolean;
+  has_sudo: boolean;
+}
 
+export async function userAuditLogs(connId: string, elevated?: boolean): Promise<UserAuditLogsResult> {
   try {
-    const res = await sshExec(connId, script);
-    return res.stdout || '';
+    return await safeInvoke<UserAuditLogsResult>('user_audit_logs', { connId, elevated }, {
+      raw_output: '',
+      is_elevated: false,
+      is_root: false,
+      has_sudo: false,
+    });
   } catch (err) {
-    console.warn('fetchUserLogsRaw fallback error:', err);
-    return '';
+    console.warn('userAuditLogs invocation failed:', err);
+    return {
+      raw_output: '',
+      is_elevated: false,
+      is_root: false,
+      has_sudo: false,
+    };
   }
+}
+
+export async function fetchUserLogsRaw(connId: string): Promise<string> {
+  const audit = await userAuditLogs(connId);
+  return audit.raw_output || '';
 }
 
 export async function cronList(connId: string): Promise<any[]> {

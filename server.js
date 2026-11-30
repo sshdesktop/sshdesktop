@@ -5212,6 +5212,50 @@ echo "Port ${port}/${proto} terminated."
       return res.stdout;
     }
 
+    case 'user_audit_logs': {
+      if (!entry) {
+        return { raw_output: '', is_elevated: false, is_root: false, has_sudo: false };
+      }
+      const isRoot = Boolean(entry.privilege?.is_root);
+      const hasSudo = Boolean(entry.privilege?.has_sudo);
+      const { elevated } = args || {};
+      const wantElevated = elevated !== false;
+      const shouldElevate = wantElevated && (isRoot || hasSudo);
+
+      const script = [
+        'echo "===LAST==="; (last -F -n 120 2>/dev/null || last -n 120 2>/dev/null || true);',
+        'echo "===LASTB==="; (lastb -F -n 80 2>/dev/null || lastb -n 80 2>/dev/null || true);',
+        'echo "===SUDO==="; (journalctl _COMM=sudo -n 100 --output=short-iso --no-pager 2>/dev/null || grep -E "sudo(\\[[0-9]+\\])?:.*COMMAND=" /var/log/auth.log 2>/dev/null | tail -n 100 || grep -E "sudo(\\[[0-9]+\])?:.*COMMAND=" /var/log/secure 2>/dev/null | tail -n 100 || true);',
+        'echo "===SSHD==="; (journalctl -u ssh -u sshd -n 100 --output=short-iso --no-pager 2>/dev/null || journalctl _COMM=sshd -n 100 --output=short-iso --no-pager 2>/dev/null || grep -E "sshd(\\[[0-9]+\\])?: (Accepted|Failed|Invalid|Connection closed|Disconnected|error:)" /var/log/auth.log 2>/dev/null | tail -n 100 || grep -E "sshd(\\[[0-9]+\])?: (Accepted|Failed|Invalid|Connection closed|Disconnected|error:)" /var/log/secure 2>/dev/null | tail -n 100 || true);',
+        'echo "===LASTLOG==="; (lastlog 2>/dev/null | head -n 150 || true);',
+        'echo "===FAILLOG==="; (faillog -a 2>/dev/null || true);'
+      ].join(' ');
+
+      if (shouldElevate) {
+        try {
+          const privRes = await runRemotePrivExec(entry, script);
+          if (privRes && privRes.stdout && privRes.stdout.trim().length > 0) {
+            return {
+              raw_output: privRes.stdout,
+              is_elevated: true,
+              is_root: isRoot,
+              has_sudo: hasSudo
+            };
+          }
+        } catch {
+          // fallback to unprivileged
+        }
+      }
+
+      const res = await runRemoteExec(entry.client, script);
+      return {
+        raw_output: res.stdout || '',
+        is_elevated: false,
+        is_root: isRoot,
+        has_sudo: hasSudo
+      };
+    }
+
     // ==========================================
     // 12. Cron Job Scheduler
     // ==========================================
