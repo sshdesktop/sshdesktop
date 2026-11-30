@@ -466,14 +466,27 @@ export default function TerminalApp() {
       const instance = tabInstances.current.get(payload.terminal_id);
       if (instance && !instance.disposed) {
         let decodedText = '';
-        if (payload.text) {
+        if (typeof payload.text === 'string') {
           decodedText = payload.text;
           instance.term.write(payload.text);
-        } else if (payload.data && Array.isArray(payload.data)) {
-          const u8 = new Uint8Array(payload.data);
+        } else if (payload.data) {
+          let u8: Uint8Array;
+          if (payload.data instanceof Uint8Array) {
+            u8 = payload.data;
+          } else if (Array.isArray(payload.data)) {
+            u8 = new Uint8Array(payload.data);
+          } else if (payload.data.buffer) {
+            u8 = new Uint8Array(payload.data.buffer, payload.data.byteOffset || 0, payload.data.byteLength);
+          } else {
+            u8 = new Uint8Array(payload.data);
+          }
           instance.term.write(u8);
           if (recordingRef.current?.active && recordingRef.current.tabId === payload.terminal_id) {
-            decodedText = new TextDecoder().decode(u8);
+            try {
+              decodedText = new TextDecoder('utf-8', { fatal: false }).decode(u8);
+            } catch {
+              decodedText = String.fromCharCode(...u8);
+            }
           }
         }
         const rec = recordingRef.current;
@@ -1064,9 +1077,15 @@ export default function TerminalApp() {
   const handleToggleRecording = async () => {
     const inst = tabInstances.current.get(activeTab);
     if (!recordingActive) {
-      recordingRef.current = { active: true, tabId: activeTab, startedAt: Date.now(), frames: [] };
+      const initBanner = '\r\n\x1b[1;35m--- [Session Recording Active - asciicast v2] ---\x1b[0m\r\n';
+      recordingRef.current = { 
+        active: true, 
+        tabId: activeTab, 
+        startedAt: Date.now(), 
+        frames: [[0, 'o', initBanner]] 
+      };
       setRecordingActive(true);
-      inst?.term.writeln('\r\n\x1b[35m[Audit Recording Started - asciicast v2]\x1b[0m');
+      inst?.term.writeln(initBanner);
       return;
     }
     const rec = recordingRef.current;
