@@ -256,3 +256,26 @@ test('Recommendation: picks best matched artifact based on client OS, Arch, and 
   const webPick = pickRecommendedAsset(assets, { os: 'linux', arch: 'x64', mode: 'web' });
   assert.equal(webPick?.name, 'sshdesktop-server-linux-x64.deb');
 });
+
+test('Website API Manifest: public/api/version.json is valid and covers all 14 packages', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+
+  const filePath = path.resolve('public/api/version.json');
+  assert.ok(fs.existsSync(filePath), 'public/api/version.json must exist');
+
+  const content = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  assert.equal(content.version, '2.4.2');
+  assert.equal(content.tag_name, 'v2.4.2');
+  assert.ok(Array.isArray(content.packages), 'packages must be an array');
+  assert.equal(content.packages.length, 14, 'packages array must contain all 14 official packages');
+  assert.ok(Array.isArray(content.assets), 'assets array must exist');
+  assert.equal(content.assets.length, 14, 'assets array must contain all 14 official packages');
+
+  for (const pkg of content.packages) {
+    assert.ok(pkg.name, 'package name must exist');
+    assert.ok(pkg.download_url, `download_url must exist for ${pkg.name}`);
+    assert.ok(pkg.sha256 && pkg.sha256.length === 64, `sha256 64-char hex must exist for ${pkg.name}`);
+    assert.ok(pkg.size_bytes > 0, `size_bytes must be > 0 for ${pkg.name}`);
+  }
+});

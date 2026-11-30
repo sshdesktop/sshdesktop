@@ -1,0 +1,246 @@
+{
+  "version": "2.4.2",
+  "tag_name": "v2.4.2",
+  "name": "SSH Desktop v2.4.2",
+  "published_at": "2026-11-30T10:00:00Z",
+  "min_supported_version": "2.0.0",
+  "html_url": "https://github.com/sshdesktop/sshdesktop/releases/tag/v2.4.2",
+  "download_url": "https://sshdesktop.com/downloads",
+  "docker_pull": "docker pull ghcr.io/sshdesktop/sshdesktop:2.4.2",
+  "highlights": [
+    "Software Release & Update Notification Engine with automated architecture matching",
+    "Universal Asciicast v1/v2 Terminal Recording Player with zero black screens",
+    "Enterprise Infrastructure Operations Hub & multi-environment filtering",
+    "Advanced SSH user audit log parser with intrusion detection & metrics",
+    "Dual-window native browser station with SOCKS5 proxy routing"
+  ],
+  "body": "## What's Changed in v2.4.2\n\n- **Software Updates**: Added real-time release notification banner and modal across all 14 official binary packages.\n- **Terminal Recordings**: Resolved initial playback black screen with instant frame preview and asciicast v1/v2 normalization.\n- **User Audit Logs**: Full forensic log inspection supporting last, lastb, sudo, and sshd authentication logs.\n- **Security & Integrity**: 64-character SHA-256 integrity checksum verification for every downloadable binary.\n\n### SHA-256 Checksums\n\n```\n[sshdesktop-windows-x64-SSH Desktop_2.4.2_x64-setup.exe](https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-windows-x64-SSH.Desktop_2.4.2_x64-setup.exe)\nsha256:ff4f7600ee1ead872f7a04e2f8e4f7c691a79524f7870b33c83d4001829507b0\n\n[sshdesktop-windows-x64-SSH Desktop_2.4.2_x64_en-US.msi](https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-windows-x64-SSH.Desktop_2.4.2_x64_en-US.msi)\nsha256:1867c4e5f72cf7f794320b57112ea99557a55288b22a0ba34da5d9859f14b622\n\n[sshdesktop-windows-arm64-SSH Desktop_2.4.2_arm64-setup.exe](https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-windows-arm64-SSH.Desktop_2.4.2_arm64-setup.exe)\nsha256:27fded254524212cb69b06c193e5a00b21c2581ff4c675eb48b27f10f90e7b1b\n\n[sshdesktop-windows-arm64-SSH Desktop_2.4.2_arm64_en-US.msi](https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-windows-arm64-SSH.Desktop_2.4.2_arm64_en-US.msi)\nsha256:2b202a917557e0f9058d0cc7413f6af2eca68bd45619861500a53085460c661b\n\n[sshdesktop-macos-arm64-SSH Desktop_2.4.2_aarch64.dmg](https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-macos-arm64-SSH.Desktop_2.4.2_aarch64.dmg)\nsha256:5086e18bb8fac9669797fb82339929d5d1df591c383b9f6aa63f5404d9e9b798\n\n[sshdesktop-macos-x64-SSH Desktop_2.4.2_x64.dmg](https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-macos-x64-SSH.Desktop_2.4.2_x64.dmg)\nsha256:f4322aa123082815102b83f52f59234190b91dbcb57d6cc3db0d4d17233bad08\n\n[sshdesktop-linux-x64-SSH Desktop_2.4.2_amd64.deb](https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-linux-x64-SSH.Desktop_2.4.2_amd64.deb)\nsha256:5610d8be29f93b99e9517ee3d94f64de627c50812f6a7eb24243a9293a798c5e\n\n[sshdesktop-linux-x64-SSH Desktop-2.4.2-1.x86_64.rpm](https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-linux-x64-SSH.Desktop-2.4.2-1.x86_64.rpm)\nsha256:dfd24237206dd32603b8d5069d6c723ff37e294991342f60e565637bdf9dd249\n\n[sshdesktop-linux-arm64-SSH Desktop_2.4.2_arm64.deb](https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-linux-arm64-SSH.Desktop_2.4.2_arm64.deb)\nsha256:4c860dace4b804566475a06dcf9a749400ebfea827693b766f37483da1e2e114\n\n[sshdesktop-linux-arm64-SSH Desktop-2.4.2-1.aarch64.rpm](https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-linux-arm64-SSH.Desktop-2.4.2-1.aarch64.rpm)\nsha256:bdb2e842f16f1e8bef1dd6a18f5f9beb8bbc6a9097a357169f18cdbb1d0c82c6\n\n[sshdesktop-server-linux-x64.deb](https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-server-linux-x64.deb)\nsha256:218e95ad5fe74ba6b26fbead756ce4e630f6cc5c285428d4677bb7eddc95924d\n\n[sshdesktop-server-linux-x64.rpm](https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-server-linux-x64.rpm)\nsha256:6c1183683196edc6911ca3cb8ac1387bad98f6e30b261aa47e33f7e1d5c96200\n\n[sshdesktop-server-linux-arm64.deb](https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-server-linux-arm64.deb)\nsha256:c8f526073e9d610f62c2bb3ce63c7768f78534b11f0bada7dfaf1ae67644e5b1\n\n[sshdesktop-server-linux-arm64.rpm](https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-server-linux-arm64.rpm)\nsha256:4d45444ffa3b1882a8f9fe43c083655d98505c82595ce6a9d0a3e95e159820cd\n```",
+  "packages": [
+    {
+      "name": "sshdesktop-windows-x64-SSH Desktop_2.4.2_x64-setup.exe",
+      "os": "windows",
+      "arch": "x64",
+      "package_type": "exe",
+      "target": "desktop",
+      "size_bytes": 10391388,
+      "size_label": "9.91 MB",
+      "sha256": "ff4f7600ee1ead872f7a04e2f8e4f7c691a79524f7870b33c83d4001829507b0",
+      "download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-windows-x64-SSH.Desktop_2.4.2_x64-setup.exe"
+    },
+    {
+      "name": "sshdesktop-windows-x64-SSH Desktop_2.4.2_x64_en-US.msi",
+      "os": "windows",
+      "arch": "x64",
+      "package_type": "msi",
+      "target": "desktop",
+      "size_bytes": 14155776,
+      "size_label": "13.5 MB",
+      "sha256": "1867c4e5f72cf7f794320b57112ea99557a55288b22a0ba34da5d9859f14b622",
+      "download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-windows-x64-SSH.Desktop_2.4.2_x64_en-US.msi"
+    },
+    {
+      "name": "sshdesktop-windows-arm64-SSH Desktop_2.4.2_arm64-setup.exe",
+      "os": "windows",
+      "arch": "arm64",
+      "package_type": "exe",
+      "target": "desktop",
+      "size_bytes": 9133097,
+      "size_label": "8.71 MB",
+      "sha256": "27fded254524212cb69b06c193e5a00b21c2581ff4c675eb48b27f10f90e7b1b",
+      "download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-windows-arm64-SSH.Desktop_2.4.2_arm64-setup.exe"
+    },
+    {
+      "name": "sshdesktop-windows-arm64-SSH Desktop_2.4.2_arm64_en-US.msi",
+      "os": "windows",
+      "arch": "arm64",
+      "package_type": "msi",
+      "target": "desktop",
+      "size_bytes": 14155776,
+      "size_label": "13.5 MB",
+      "sha256": "2b202a917557e0f9058d0cc7413f6af2eca68bd45619861500a53085460c661b",
+      "download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-windows-arm64-SSH.Desktop_2.4.2_arm64_en-US.msi"
+    },
+    {
+      "name": "sshdesktop-macos-arm64-SSH Desktop_2.4.2_aarch64.dmg",
+      "os": "macos",
+      "arch": "arm64",
+      "package_type": "dmg",
+      "target": "desktop",
+      "size_bytes": 15833497,
+      "size_label": "15.1 MB",
+      "sha256": "5086e18bb8fac9669797fb82339929d5d1df591c383b9f6aa63f5404d9e9b798",
+      "download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-macos-arm64-SSH.Desktop_2.4.2_aarch64.dmg"
+    },
+    {
+      "name": "sshdesktop-macos-x64-SSH Desktop_2.4.2_x64.dmg",
+      "os": "macos",
+      "arch": "x64",
+      "package_type": "dmg",
+      "target": "desktop",
+      "size_bytes": 16357785,
+      "size_label": "15.6 MB",
+      "sha256": "f4322aa123082815102b83f52f59234190b91dbcb57d6cc3db0d4d17233bad08",
+      "download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-macos-x64-SSH.Desktop_2.4.2_x64.dmg"
+    },
+    {
+      "name": "sshdesktop-linux-x64-SSH Desktop_2.4.2_amd64.deb",
+      "os": "linux",
+      "arch": "x64",
+      "package_type": "deb",
+      "target": "desktop",
+      "size_bytes": 16986931,
+      "size_label": "16.2 MB",
+      "sha256": "5610d8be29f93b99e9517ee3d94f64de627c50812f6a7eb24243a9293a798c5e",
+      "download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-linux-x64-SSH.Desktop_2.4.2_amd64.deb"
+    },
+    {
+      "name": "sshdesktop-linux-x64-SSH Desktop-2.4.2-1.x86_64.rpm",
+      "os": "linux",
+      "arch": "x64",
+      "package_type": "rpm",
+      "target": "desktop",
+      "size_bytes": 16986931,
+      "size_label": "16.2 MB",
+      "sha256": "dfd24237206dd32603b8d5069d6c723ff37e294991342f60e565637bdf9dd249",
+      "download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-linux-x64-SSH.Desktop-2.4.2-1.x86_64.rpm"
+    },
+    {
+      "name": "sshdesktop-linux-arm64-SSH Desktop_2.4.2_arm64.deb",
+      "os": "linux",
+      "arch": "arm64",
+      "package_type": "deb",
+      "target": "desktop",
+      "size_bytes": 17406361,
+      "size_label": "16.6 MB",
+      "sha256": "4c860dace4b804566475a06dcf9a749400ebfea827693b766f37483da1e2e114",
+      "download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-linux-arm64-SSH.Desktop_2.4.2_arm64.deb"
+    },
+    {
+      "name": "sshdesktop-linux-arm64-SSH Desktop-2.4.2-1.aarch64.rpm",
+      "os": "linux",
+      "arch": "arm64",
+      "package_type": "rpm",
+      "target": "desktop",
+      "size_bytes": 17406361,
+      "size_label": "16.6 MB",
+      "sha256": "bdb2e842f16f1e8bef1dd6a18f5f9beb8bbc6a9097a357169f18cdbb1d0c82c6",
+      "download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-linux-arm64-SSH.Desktop-2.4.2-1.aarch64.rpm"
+    },
+    {
+      "name": "sshdesktop-server-linux-x64.deb",
+      "os": "linux",
+      "arch": "x64",
+      "package_type": "deb",
+      "target": "server",
+      "size_bytes": 42572185,
+      "size_label": "40.6 MB",
+      "sha256": "218e95ad5fe74ba6b26fbead756ce4e630f6cc5c285428d4677bb7eddc95924d",
+      "download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-server-linux-x64.deb"
+    },
+    {
+      "name": "sshdesktop-server-linux-x64.rpm",
+      "os": "linux",
+      "arch": "x64",
+      "package_type": "rpm",
+      "target": "server",
+      "size_bytes": 42572185,
+      "size_label": "40.6 MB",
+      "sha256": "6c1183683196edc6911ca3cb8ac1387bad98f6e30b261aa47e33f7e1d5c96200",
+      "download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-server-linux-x64.rpm"
+    },
+    {
+      "name": "sshdesktop-server-linux-arm64.deb",
+      "os": "linux",
+      "arch": "arm64",
+      "package_type": "deb",
+      "target": "server",
+      "size_bytes": 42572185,
+      "size_label": "40.6 MB",
+      "sha256": "c8f526073e9d610f62c2bb3ce63c7768f78534b11f0bada7dfaf1ae67644e5b1",
+      "download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-server-linux-arm64.deb"
+    },
+    {
+      "name": "sshdesktop-server-linux-arm64.rpm",
+      "os": "linux",
+      "arch": "arm64",
+      "package_type": "rpm",
+      "target": "server",
+      "size_bytes": 42572185,
+      "size_label": "40.6 MB",
+      "sha256": "4d45444ffa3b1882a8f9fe43c083655d98505c82595ce6a9d0a3e95e159820cd",
+      "download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-server-linux-arm64.rpm"
+    }
+  ],
+  "assets": [
+    {
+      "name": "sshdesktop-windows-x64-SSH Desktop_2.4.2_x64-setup.exe",
+      "size": 10391388,
+      "browser_download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-windows-x64-SSH.Desktop_2.4.2_x64-setup.exe"
+    },
+    {
+      "name": "sshdesktop-windows-x64-SSH Desktop_2.4.2_x64_en-US.msi",
+      "size": 14155776,
+      "browser_download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-windows-x64-SSH.Desktop_2.4.2_x64_en-US.msi"
+    },
+    {
+      "name": "sshdesktop-windows-arm64-SSH Desktop_2.4.2_arm64-setup.exe",
+      "size": 9133097,
+      "browser_download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-windows-arm64-SSH.Desktop_2.4.2_arm64-setup.exe"
+    },
+    {
+      "name": "sshdesktop-windows-arm64-SSH Desktop_2.4.2_arm64_en-US.msi",
+      "size": 14155776,
+      "browser_download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-windows-arm64-SSH.Desktop_2.4.2_arm64_en-US.msi"
+    },
+    {
+      "name": "sshdesktop-macos-arm64-SSH Desktop_2.4.2_aarch64.dmg",
+      "size": 15833497,
+      "browser_download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-macos-arm64-SSH.Desktop_2.4.2_aarch64.dmg"
+    },
+    {
+      "name": "sshdesktop-macos-x64-SSH Desktop_2.4.2_x64.dmg",
+      "size": 16357785,
+      "browser_download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-macos-x64-SSH.Desktop_2.4.2_x64.dmg"
+    },
+    {
+      "name": "sshdesktop-linux-x64-SSH Desktop_2.4.2_amd64.deb",
+      "size": 16986931,
+      "browser_download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-linux-x64-SSH.Desktop_2.4.2_amd64.deb"
+    },
+    {
+      "name": "sshdesktop-linux-x64-SSH Desktop-2.4.2-1.x86_64.rpm",
+      "size": 16986931,
+      "browser_download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-linux-x64-SSH.Desktop-2.4.2-1.x86_64.rpm"
+    },
+    {
+      "name": "sshdesktop-linux-arm64-SSH Desktop_2.4.2_arm64.deb",
+      "size": 17406361,
+      "browser_download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-linux-arm64-SSH.Desktop_2.4.2_arm64.deb"
+    },
+    {
+      "name": "sshdesktop-linux-arm64-SSH Desktop-2.4.2-1.aarch64.rpm",
+      "size": 17406361,
+      "browser_download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-linux-arm64-SSH.Desktop-2.4.2-1.aarch64.rpm"
+    },
+    {
+      "name": "sshdesktop-server-linux-x64.deb",
+      "size": 42572185,
+      "browser_download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-server-linux-x64.deb"
+    },
+    {
+      "name": "sshdesktop-server-linux-x64.rpm",
+      "size": 42572185,
+      "browser_download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-server-linux-x64.rpm"
+    },
+    {
+      "name": "sshdesktop-server-linux-arm64.deb",
+      "size": 42572185,
+      "browser_download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-server-linux-arm64.deb"
+    },
+    {
+      "name": "sshdesktop-server-linux-arm64.rpm",
+      "size": 42572185,
+      "browser_download_url": "https://github.com/sshdesktop/sshdesktop/releases/download/v2.4.2/sshdesktop-server-linux-arm64.rpm"
+    }
+  ]
+}

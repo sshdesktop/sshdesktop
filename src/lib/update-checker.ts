@@ -329,22 +329,35 @@ export async function checkForUpdates(forceManual: boolean = false): Promise<Upd
   const timeoutId = setTimeout(() => controller.abort(), 6000);
 
   try {
-    const res = await fetch(GITHUB_RELEASES_API, {
-      signal: controller.signal,
-      headers: {
-        'Accept': 'application/vnd.github.v3+json',
-        'User-Agent': `SSHDesktop/${currentVersion}`
+    let data: any;
+    try {
+      const res = await fetch(GITHUB_RELEASES_API, {
+        signal: controller.signal,
+        headers: {
+          'Accept': 'application/vnd.github.v3+json',
+          'User-Agent': `SSHDesktop/${currentVersion}`
+        }
+      });
+
+      if (!res.ok) {
+        throw new Error(`GitHub API returned status ${res.status}`);
       }
-    });
+      data = await res.json();
+    } catch (ghErr) {
+      // Failover to website API version endpoint if GitHub API is unreachable/rate-limited
+      try {
+        const fallbackUrl = env.mode === 'web' ? '/api/version.json' : FALLBACK_VERSION_URL;
+        const fbRes = await fetch(fallbackUrl, { signal: controller.signal });
+        if (!fbRes.ok) throw ghErr;
+        data = await fbRes.json();
+      } catch {
+        throw ghErr;
+      }
+    }
 
     clearTimeout(timeoutId);
 
-    if (!res.ok) {
-      throw new Error(`GitHub API returned status ${res.status}`);
-    }
-
-    const data = await res.json();
-    const latestTag = String(data.tag_name || data.name || '').trim();
+    const latestTag = String(data.tag_name || data.version || data.name || '').trim();
     const latestVersion = latestTag.replace(/^v/i, '');
 
     const body = String(data.body || '');

@@ -8681,6 +8681,32 @@ const backendServer = http.createServer({ maxHeaderSize: 16 * 1024 }, async (req
     return;
   }
 
+  // Public Software Release & Version Manifest Endpoint
+  if (req.url === '/api/version' || req.url === '/api/version.json') {
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, OPTIONS',
+      'Cache-Control': 'public, max-age=300'
+    });
+    if (req.method === 'OPTIONS') {
+      res.end();
+      return;
+    }
+    const versionFilePath = path.join(__dirname, 'public', 'api', 'version.json');
+    if (fs.existsSync(versionFilePath)) {
+      res.end(fs.readFileSync(versionFilePath, 'utf8'));
+    } else {
+      res.end(JSON.stringify({
+        version: VERSION,
+        name: `SSH Desktop v${VERSION}`,
+        tag_name: `v${VERSION}`,
+        published_at: new Date().toISOString()
+      }));
+    }
+    return;
+  }
+
   if (req.url === '/api/sso/status' && req.method === 'GET') {
     const sso = readJsonSafe(SSO_FILE, { enabled: false, provider_name: 'OIDC Identity Provider' });
     res.writeHead(200, { 'Content-Type': 'application/json' });
