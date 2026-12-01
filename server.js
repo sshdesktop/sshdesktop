@@ -6006,6 +6006,11 @@ fi
                     results.sort((a, b) => (a.is_dir && !b.is_dir ? -1 : !a.is_dir && b.is_dir ? 1 : a.name.localeCompare(b.name)));
                     return resolve(results);
                   }
+                } else {
+                  const pOut = (privRes.stderr || privRes.stdout || '').trim();
+                  if (pOut.toLowerCase().includes('sudo password required') || pOut.toLowerCase().includes('interactive authentication')) {
+                    return reject(new Error(pOut));
+                  }
                 }
               } catch {}
             }
@@ -6094,6 +6099,10 @@ fi
               const privRes = await runRemotePrivExec(entry, `cat -- ${qFile}`, 30000);
               if (privRes.exit_code === 0) {
                 return resolve(privRes.stdout);
+              }
+              const pOut = (privRes.stderr || privRes.stdout || '').trim();
+              if (pOut) {
+                return reject(new Error(pOut));
               }
             } catch {}
           }
@@ -6222,13 +6231,17 @@ fi
         const qDst = shellQuote(targetPath);
         const tmpRes = await runRemoteExecWithStdin(entry.client, `umask 077 && (base64 -d || base64 -D) > ${qTmp}`, b64, 60000);
         if (tmpRes.exit_code === 0) {
-          const mvCmd = `if [ -f ${qDst} ] && [ ! -L ${qDst} ]; then chmod $(stat -c '%a' ${qDst} 2>/dev/null || echo 600) ${qTmp} 2>/dev/null || chmod 600 ${qTmp}; else chmod 600 ${qTmp}; fi && mv -f -- ${qTmp} ${qDst}`;
+          const mvCmd = `if [ -f ${qDst} ] && [ ! -L ${qDst} ]; then chmod $(stat -c '%a' ${qDst} 2>/dev/null || echo 644) ${qTmp} 2>/dev/null || chmod 644 ${qTmp}; owner=$(stat -c '%u:%g' ${qDst} 2>/dev/null); [ -n "$owner" ] && chown "$owner" ${qTmp} 2>/dev/null || true; else chown 0:0 ${qTmp} 2>/dev/null || true; chmod 644 ${qTmp}; fi && mv -f -- ${qTmp} ${qDst}`;
           const mvRes = await runRemotePrivExec(entry, mvCmd);
           if (mvRes.exit_code === 0) {
             appendAuditEvent({ event: 'sftp_write_priv', target: targetPath, bytes: buf.length, status: 'ok' });
             return true;
           }
           await runRemoteExec(entry.client, `rm -f -- ${qTmp}`);
+          const mvErr = (mvRes.stderr || mvRes.stdout || '').trim();
+          if (mvErr) {
+            throw new Error(mvErr);
+          }
         }
         throw err;
       }
@@ -6282,13 +6295,17 @@ fi
         const qDst = shellQuote(targetPath);
         const tmpRes = await runRemoteExecWithStdin(entry.client, `umask 077 && (base64 -d || base64 -D) > ${qTmp}`, b64, 60000);
         if (tmpRes.exit_code === 0) {
-          const mvCmd = `if [ -f ${qDst} ] && [ ! -L ${qDst} ]; then chmod $(stat -c '%a' ${qDst} 2>/dev/null || echo 600) ${qTmp} 2>/dev/null || chmod 600 ${qTmp}; else chmod 600 ${qTmp}; fi && mv -f -- ${qTmp} ${qDst}`;
+          const mvCmd = `if [ -f ${qDst} ] && [ ! -L ${qDst} ]; then chmod $(stat -c '%a' ${qDst} 2>/dev/null || echo 644) ${qTmp} 2>/dev/null || chmod 644 ${qTmp}; owner=$(stat -c '%u:%g' ${qDst} 2>/dev/null); [ -n "$owner" ] && chown "$owner" ${qTmp} 2>/dev/null || true; else chown 0:0 ${qTmp} 2>/dev/null || true; chmod 644 ${qTmp}; fi && mv -f -- ${qTmp} ${qDst}`;
           const mvRes = await runRemotePrivExec(entry, mvCmd);
           if (mvRes.exit_code === 0) {
             appendAuditEvent({ event: 'sftp_write_priv', target: targetPath, bytes: buf.length, status: 'ok' });
             return true;
           }
           await runRemoteExec(entry.client, `rm -f -- ${qTmp}`);
+          const mvErr = (mvRes.stderr || mvRes.stdout || '').trim();
+          if (mvErr) {
+            throw new Error(mvErr);
+          }
         }
         throw err;
       }
@@ -6391,7 +6408,10 @@ fi
       const qPath = shellQuote(args?.path);
       const res = await runRemoteExec(entry.client, `mkdir -p -- ${qPath} 2>&1`);
       if (res.exit_code !== 0) {
-        await runRemotePrivExec(entry, `mkdir -p -- ${qPath}`);
+        const privRes = await runRemotePrivExec(entry, `mkdir -p -- ${qPath}`);
+        if (privRes.exit_code !== 0) {
+          throw new Error((privRes.stderr || privRes.stdout || res.stderr || res.stdout || 'Permission denied').trim());
+        }
       }
       return;
     }
@@ -6424,7 +6444,10 @@ fi
       const qPath = shellQuote(target);
       const res = await runRemoteExec(entry.client, `rm -rf -- ${qPath} 2>&1`);
       if (res.exit_code !== 0) {
-        await runRemotePrivExec(entry, `rm -rf -- ${qPath}`);
+        const privRes = await runRemotePrivExec(entry, `rm -rf -- ${qPath}`);
+        if (privRes.exit_code !== 0) {
+          throw new Error((privRes.stderr || privRes.stdout || res.stderr || res.stdout || 'Permission denied').trim());
+        }
       }
       return;
     }
@@ -6435,7 +6458,10 @@ fi
       const qNew = shellQuote(args?.newPath);
       const res = await runRemoteExec(entry.client, `mv -- ${qOld} ${qNew} 2>&1`);
       if (res.exit_code !== 0) {
-        await runRemotePrivExec(entry, `mv -- ${qOld} ${qNew}`);
+        const privRes = await runRemotePrivExec(entry, `mv -- ${qOld} ${qNew}`);
+        if (privRes.exit_code !== 0) {
+          throw new Error((privRes.stderr || privRes.stdout || res.stderr || res.stdout || 'Permission denied').trim());
+        }
       }
       return;
     }
@@ -6446,7 +6472,10 @@ fi
       const qPath = shellQuote(args?.path);
       const res = await runRemoteExec(entry.client, `chmod ${octal} -- ${qPath} 2>&1`);
       if (res.exit_code !== 0) {
-        await runRemotePrivExec(entry, `chmod ${octal} -- ${qPath}`);
+        const privRes = await runRemotePrivExec(entry, `chmod ${octal} -- ${qPath}`);
+        if (privRes.exit_code !== 0) {
+          throw new Error((privRes.stderr || privRes.stdout || res.stderr || res.stdout || 'Permission denied').trim());
+        }
       }
       return;
     }
@@ -6459,7 +6488,10 @@ fi
       const qPath = shellQuote(args?.path);
       const res = await runRemoteExec(entry.client, `chown -- ${shellQuote(ownership)} ${qPath} 2>&1`);
       if (res.exit_code !== 0) {
-        await runRemotePrivExec(entry, `chown -- ${shellQuote(ownership)} ${qPath}`);
+        const privRes = await runRemotePrivExec(entry, `chown -- ${shellQuote(ownership)} ${qPath}`);
+        if (privRes.exit_code !== 0) {
+          throw new Error((privRes.stderr || privRes.stdout || res.stderr || res.stdout || 'Permission denied').trim());
+        }
       }
       return;
     }

@@ -6,6 +6,7 @@ export function triggerSudoAuthModal(detail: {
   actionName?: string; 
   appName?: string; 
   onSuccess?: () => void;
+  onCancel?: () => void;
 }) {
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('sshdesktop:open-sudo-auth', { detail }));
@@ -79,8 +80,8 @@ export function useUserPrivilege(connectionIdOverride?: string) {
     isLoading,
     refreshPrivilege,
     authenticateSudo,
-    requestSudoElevation: (actionName: string, onSuccess?: () => void, appName?: string) => {
-      triggerSudoAuthModal({ actionName, appName, onSuccess });
+    requestSudoElevation: (actionName: string, onSuccess?: () => void, appName?: string, onCancel?: () => void) => {
+      triggerSudoAuthModal({ actionName, appName, onSuccess, onCancel });
     },
     executeWithSudoElevation: async <T>(
       actionName: string,
@@ -101,6 +102,9 @@ export function useUserPrivilege(connectionIdOverride?: string) {
             } catch (err) {
               reject(err);
             }
+          },
+          onCancel: () => {
+            resolve(null);
           }
         });
       });

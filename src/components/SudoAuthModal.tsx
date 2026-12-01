@@ -9,6 +9,7 @@ interface SudoAuthModalProps {
   actionName?: string;
   appName?: string;
   onSuccess?: () => void;
+  onCancel?: () => void;
 }
 
 export default function SudoAuthModal({
@@ -17,6 +18,7 @@ export default function SudoAuthModal({
   actionName: propsActionName,
   appName: propsAppName,
   onSuccess: propsOnSuccess,
+  onCancel: propsOnCancel,
 }: SudoAuthModalProps = {}) {
   const { authenticateSudo, username, hasSudo, sudoType, isSudoAuthenticated, isRoot } = useUserPrivilege();
 
@@ -24,6 +26,7 @@ export default function SudoAuthModal({
   const [actionName, setActionName] = useState(propsActionName || 'General Administrator Operations');
   const [appName, setAppName] = useState(propsAppName || 'System Privileges');
   const [onSuccessCallback, setOnSuccessCallback] = useState<(() => void) | undefined>(propsOnSuccess);
+  const [onCancelCallback, setOnCancelCallback] = useState<(() => void) | undefined>(propsOnCancel);
 
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -40,7 +43,8 @@ export default function SudoAuthModal({
     if (propsActionName) setActionName(propsActionName);
     if (propsAppName) setAppName(propsAppName);
     if (propsOnSuccess) setOnSuccessCallback(() => propsOnSuccess);
-  }, [propsIsOpen, propsActionName, propsAppName, propsOnSuccess]);
+    if (propsOnCancel) setOnCancelCallback(() => propsOnCancel);
+  }, [propsIsOpen, propsActionName, propsAppName, propsOnSuccess, propsOnCancel]);
 
   // Listen to window event 'sshdesktop:open-sudo-auth'
   useEffect(() => {
@@ -48,7 +52,8 @@ export default function SudoAuthModal({
       const detail = e.detail || {};
       setActionName(detail.actionName || 'Administrator Operation');
       if (detail.appName) setAppName(detail.appName);
-      if (detail.onSuccess) setOnSuccessCallback(() => detail.onSuccess);
+      setOnSuccessCallback(() => detail.onSuccess);
+      setOnCancelCallback(() => detail.onCancel);
       setPassword('');
       setAuthError(null);
       setIsOpen(true);
@@ -58,12 +63,19 @@ export default function SudoAuthModal({
     return () => window.removeEventListener('sshdesktop:open-sudo-auth', handleOpenEvent);
   }, []);
 
-  const handleClose = () => {
+  const closeModalOnly = () => {
     setIsOpen(false);
     setPassword('');
     setAuthError(null);
     if (propsOnClose) {
       propsOnClose();
+    }
+  };
+
+  const handleClose = () => {
+    closeModalOnly();
+    if (onCancelCallback) {
+      onCancelCallback();
     }
   };
 
@@ -76,9 +88,12 @@ export default function SudoAuthModal({
     try {
       await authenticateSudo(password.trim(), rememberInProfile);
       setIsAuthenticating(false);
-      handleClose();
-      if (onSuccessCallback) {
-        onSuccessCallback();
+      const cb = onSuccessCallback;
+      setOnSuccessCallback(undefined);
+      setOnCancelCallback(undefined);
+      closeModalOnly();
+      if (cb) {
+        cb();
       }
     } catch (err: any) {
       setIsAuthenticating(false);

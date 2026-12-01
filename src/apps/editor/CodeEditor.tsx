@@ -44,12 +44,14 @@ import {
   Maximize2,
   Save,
   ShieldAlert,
+  ShieldCheck,
   Lock,
   Unlock,
   Zap
 } from 'lucide-react';
 import {
   sftpReadTextFile,
+  sftpReadFileBase64,
   sftpWriteTextFile,
   sftpListDir,
   sftpMkdir,
@@ -63,6 +65,7 @@ import {
 } from '../../lib/tauri-bridge';
 import { listen } from '@tauri-apps/api/event';
 import { useConnectionStore, useEditorStore, useSettingsStore, useWindowStore } from '../../lib/store';
+import { useUserPrivilege } from '../../lib/permissions';
 import { LanguagePickerModal } from './LanguagePickerModal';
 import { detectLanguage, getLanguageDisplayName } from './languages';
 import { PortalContextMenu } from '../../components/PortalContextMenu';
@@ -82,6 +85,8 @@ interface FileTab {
   fileSize?: number;
   initialHash?: string;
   isReadOnly?: boolean;
+  requiresSudo?: boolean;
+  isReadOnlyFs?: boolean;
   readOnlyReason?: string;
 }
 
@@ -208,6 +213,15 @@ export default function CodeEditor() {
   const connections = useConnectionStore(s => s.connections);
   const activeConn = connections.find(c => c.id === activeConnId);
   const { pendingFilePath, clearPendingFile } = useEditorStore();
+  const {
+    isRoot,
+    hasSudo,
+    isSudoAuthenticated,
+    isLoading: privIsLoading,
+    refreshPrivilege,
+    requestSudoElevation,
+    executeWithSudoElevation,
+  } = useUserPrivilege(activeConnId);
 
   // Compute default user home directory
   const defaultUserHome = useMemo(() => {
@@ -1035,8 +1049,10 @@ export default function CodeEditor() {
 
     try {
       // 1. Strictly verify the directory exists using test -d on the server
+      // Note: non-root sudo users may lack +x on parent root-owned folders (e.g. /etc/ssl/private),
+      // so if hasSudo/isRoot is active we still allow sftpListDir (which uses elevated fallback).
       const checkRes = await sshExec(activeConnId, `[ -d '${rawPath.replace(/'/g, "'\\''")}' ] && echo "EXISTS" || echo "NOT_FOUND"`);
-      if (checkRes.stdout.trim() !== 'EXISTS') {
+      if (checkRes.stdout.trim() !== 'EXISTS' && !(isRoot || hasSudo)) {
         setError(`Path not found: '${rawPath}'. The directory does not exist on the remote server.`);
         setLoadingTree(false);
         setLoadingAction(null);
@@ -1160,16 +1176,21 @@ export default function CodeEditor() {
 
     try {
       if (isMedia) {
-        // Fetch media file safely as Base64 to prevent binary text corruption
+        // Fetch media file safely as Base64 (with elevated SFTP fallback for protected system assets)
         const mime = getMediaMime(fileName);
-        const b64Res = await sshExec(activeConnId, `base64 -w 0 '${clean.replace(/'/g, "'\\''")}' 2>/dev/null || base64 '${clean.replace(/'/g, "'\\''")}'`);
+        let rawB64 = '';
+        try {
+          rawB64 = (await sftpReadFileBase64(activeConnId, clean)).replace(/\s+/g, '');
+        } catch {
+          const b64Res = await sshExec(activeConnId, `base64 -w 0 '${clean.replace(/'/g, "'\\''")}' 2>/dev/null || base64 '${clean.replace(/'/g, "'\\''")}'`);
+          rawB64 = b64Res.stdout.replace(/\s+/g, '');
+        }
         
         let mediaType: 'image' | 'video' | 'audio' | 'pdf' = 'image';
         if (isVideoFile(fileName)) mediaType = 'video';
         else if (isAudioFile(fileName)) mediaType = 'audio';
         else if (isPdfFile(fileName)) mediaType = 'pdf';
 
-        const rawB64 = b64Res.stdout.replace(/\s+/g, '');
         const dataUrl = rawB64 ? `data:${mime};base64,${rawB64}` : '';
 
         const newTab: FileTab = {
@@ -1188,27 +1209,48 @@ export default function CodeEditor() {
         setActiveFileId(newTab.id);
         addRecentFile(clean);
       } else {
+        // Ensure privilege capabilities are resolved before locking system files as read-only
+        let effectiveIsRoot = isRoot;
+        let effectiveHasSudo = hasSudo;
+        if (!effectiveIsRoot && !effectiveHasSudo && privIsLoading) {
+          const resolvedPriv = await Promise.race([
+            refreshPrivilege().catch(() => null),
+            new Promise<null>(resolve => setTimeout(() => resolve(null), 2000)),
+          ]);
+          if (resolvedPriv) {
+            effectiveIsRoot = Boolean(resolvedPriv.is_root);
+            effectiveHasSudo = Boolean(resolvedPriv.has_sudo);
+          }
+        }
+
         // Large-file guard and write-permission verification before reading content into Monaco
         const escapedClean = clean.replace(/'/g, "'\\''");
         const checkRes = await sshExec(
           activeConnId,
-          `printf "SIZE=%s\nWRITE=%s\n" "$(stat -c '%s' '${escapedClean}' 2>/dev/null || wc -c < '${escapedClean}' 2>/dev/null || echo 0)" "$([ -w '${escapedClean}' ] && echo '1' || echo '0')"`
+          `printf "SIZE=%s\nWRITE=%s\nROFS=%s\n" "$(stat -c '%s' '${escapedClean}' 2>/dev/null || wc -c < '${escapedClean}' 2>/dev/null || echo 0)" "$([ -w '${escapedClean}' ] && echo '1' || echo '0')" "$(findmnt -no OPTIONS -T '${escapedClean}' 2>/dev/null | grep -qE '(^|,)ro(,|$)' && echo '1' || echo '0')"`
         ).catch(() => null);
 
         const checkOutput = (checkRes?.stdout || '').trim();
         let remoteSize = 0;
-        let isReadOnly = false;
 
         const sizeMatch = checkOutput.match(/SIZE=(\d+)/);
         if (sizeMatch) {
           remoteSize = parseInt(sizeMatch[1], 10);
         }
         const writeMatch = checkOutput.match(/WRITE=(\d+)/);
-        if (writeMatch) {
-          isReadOnly = writeMatch[1] === '0';
-        } else if (checkRes && checkRes.exit_code !== 0) {
-          isReadOnly = true;
-        }
+        const directWritable = writeMatch ? writeMatch[1] === '1' : !(checkRes && checkRes.exit_code !== 0);
+        const isReadOnlyFs = checkOutput.match(/ROFS=(\d+)/)?.[1] === '1';
+        const isKernelPseudoFs = /^\/(proc|sys)(\/|$)/.test(clean);
+
+        // Non-root users with sudo privileges can edit and save protected system files via sudo elevation
+        const canSudoEdit = !directWritable && (effectiveIsRoot || effectiveHasSudo) && !isReadOnlyFs && !isKernelPseudoFs;
+        const isReadOnly = isReadOnlyFs || (!directWritable && !canSudoEdit);
+        const requiresSudo = !directWritable && canSudoEdit && !effectiveIsRoot;
+        const readOnlyReason = isReadOnlyFs
+          ? 'Filesystem is mounted read-only'
+          : isReadOnly
+          ? 'No write permission for current user (sudo privileges required)'
+          : undefined;
 
         if (Number.isFinite(remoteSize) && remoteSize > MAX_EDITOR_WARN_BYTES) {
           const mb = (remoteSize / (1024 * 1024)).toFixed(1);
@@ -1218,8 +1260,28 @@ export default function CodeEditor() {
             return;
           }
         }
-        // Plaintext / Code File
-        const content = await sftpReadTextFile(activeConnId, clean);
+
+        // Plaintext / Code File (automatically falls back to sudo read in Rust/Node for 0600 files)
+        let content: string;
+        try {
+          content = await sftpReadTextFile(activeConnId, clean);
+        } catch (readErr: any) {
+          const readErrMsg = String(readErr?.message || readErr);
+          if (effectiveHasSudo && !effectiveIsRoot && !isSudoAuthenticated && isPermissionDenied(readErrMsg)) {
+            const elevatedContent = await executeWithSudoElevation(
+              `Read Protected File '${fileName}'`,
+              () => sftpReadTextFile(activeConnId, clean),
+              'Code Editor'
+            );
+            if (elevatedContent === null) {
+              return;
+            }
+            content = elevatedContent;
+          } else {
+            throw readErr;
+          }
+        }
+
         const initialHash = await computeContentSha256Hex(content);
         const newTab: FileTab = {
           id: String(Date.now()),
@@ -1232,7 +1294,9 @@ export default function CodeEditor() {
           fileSize: Number.isFinite(remoteSize) && remoteSize > 0 ? remoteSize : content.length,
           initialHash,
           isReadOnly,
-          readOnlyReason: isReadOnly ? 'No write permission for current user' : undefined,
+          requiresSudo,
+          isReadOnlyFs,
+          readOnlyReason,
         };
         setFiles(prev => [...prev, newTab]);
         setActiveFileId(newTab.id);
@@ -1244,7 +1308,28 @@ export default function CodeEditor() {
       setLoading(false);
       setLoadingAction(null);
     }
-  }, [activeConnId, files, addRecentFile]);
+  }, [activeConnId, files, addRecentFile, isRoot, hasSudo, isSudoAuthenticated, privIsLoading, refreshPrivilege, executeWithSudoElevation]);
+
+  // Automatically unlock open system files once sudo privilege state finishes loading
+  useEffect(() => {
+    if (!(isRoot || hasSudo)) return;
+    setFiles(prev => {
+      let changed = false;
+      const next = prev.map(f => {
+        if (f.isReadOnly && !f.isReadOnlyFs && !/^\/(proc|sys)(\/|$)/.test(f.remotePath)) {
+          changed = true;
+          return {
+            ...f,
+            isReadOnly: false,
+            requiresSudo: !isRoot,
+            readOnlyReason: undefined,
+          };
+        }
+        return f;
+      });
+      return changed ? next : prev;
+    });
+  }, [isRoot, hasSudo]);
 
   // Handle external pending file requests (e.g. from Finder)
   useEffect(() => {
@@ -1254,40 +1339,65 @@ export default function CodeEditor() {
     }
   }, [pendingFilePath, openPathInEditor, clearPendingFile]);
 
-  // Helper to reliably save remote files with elevated sudo temp-file fallback
-  const saveFileWithElevatedFallback = useCallback(async (connId: string, remotePath: string, content: string) => {
-    const isProtectedSystemPath = /^\/(etc|var|usr|lib|boot|opt|root)(\/|$)/.test(remotePath);
+  // Helper to reliably save remote files via SFTP with seamless sudo elevation
+  const saveFileWithElevatedFallback = useCallback(async (
+    connId: string,
+    remotePath: string,
+    content: string,
+    options?: { requiresSudo?: boolean; allowPrompt?: boolean; expectedHash?: string }
+  ): Promise<boolean> => {
+    const fileName = remotePath.split('/').pop() || remotePath;
+    const allowPrompt = options?.allowPrompt !== false;
 
-    // If not a system path, try direct SFTP write first
-    if (!isProtectedSystemPath) {
-      try {
-        await sftpWriteTextFile(connId, remotePath, content);
-        return;
-      } catch (err: any) {
-        console.warn('Direct SFTP write failed, attempting elevated temp-file write:', err);
+    const writeWithTimeout = () =>
+      Promise.race([
+        sftpWriteTextFile(connId, remotePath, content, options?.expectedHash),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Save operation timed out after 15 seconds. Please check server connection.')), 15000)
+        ),
+      ]);
+
+    // If this system file needs sudo and sudo password isn't unlocked yet, prompt before timing out
+    if (options?.requiresSudo && !isRoot && !isSudoAuthenticated && hasSudo) {
+      if (!allowPrompt) {
+        return false;
       }
+      const res = await executeWithSudoElevation(
+        `Save '${fileName}' with Sudo`,
+        async () => {
+          await writeWithTimeout();
+          return true;
+        },
+        'Code Editor'
+      );
+      return res === true;
     }
 
-    // Elevated write via temporary file in /tmp/ (safe for any file size, no command-line length limits)
-    const tempFile = `/tmp/.sshdesktop_edit_${Date.now()}_${Math.random().toString(36).substring(2, 8)}.tmp`;
-    await sftpWriteTextFile(connId, tempFile, content);
-
-    const escapedTemp = tempFile.replace(/'/g, "'\\''");
-    const escapedDest = remotePath.replace(/'/g, "'\\''");
-    const elevatedCmd = `sudo cp -f '${escapedTemp}' '${escapedDest}' && sudo chmod 644 '${escapedDest}' && rm -f '${escapedTemp}' 2>/dev/null || true`;
-
-    const res = await sshExec(connId, elevatedCmd);
-    if (res.exit_code !== 0) {
-      await sshExec(connId, `rm -f '${escapedTemp}' 2>/dev/null || true`).catch(() => {});
-      throw new Error(res.stderr || res.stdout || 'Permission denied: Sudo privileges required to write to this file');
+    try {
+      await writeWithTimeout();
+      return true;
+    } catch (err: any) {
+      const errMsg = String(err?.message || err);
+      if (allowPrompt && hasSudo && !isRoot && isPermissionDenied(errMsg)) {
+        const retried = await executeWithSudoElevation(
+          `Save '${fileName}' with Sudo`,
+          async () => {
+            await writeWithTimeout();
+            return true;
+          },
+          'Code Editor'
+        );
+        return retried === true;
+      }
+      throw err;
     }
-  }, []);
+  }, [executeWithSudoElevation, hasSudo, isRoot, isSudoAuthenticated]);
 
   // Save active file
   const handleSave = useCallback(async () => {
     if (!activeFile || activeFile.isMedia) return;
     if (activeFile.isReadOnly) {
-      showEditorToast(`Cannot save: '${activeFile.name}' is read-only (no write permission)`);
+      showEditorToast(`Cannot save: '${activeFile.name}' is read-only (${activeFile.readOnlyReason || 'no write permission'})`);
       return;
     }
     setLoading(true);
@@ -1316,20 +1426,26 @@ export default function CodeEditor() {
         }
       }
 
-      // Guard with 15s timeout to prevent infinite loading spinners
-      await Promise.race([
-        saveFileWithElevatedFallback(activeConnId, activeFile.remotePath, activeFile.content),
-        new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('Save operation timed out after 15 seconds. Please check server connection.')), 15000)
-        ),
-      ]);
+      const saved = await saveFileWithElevatedFallback(activeConnId, activeFile.remotePath, activeFile.content, {
+        requiresSudo: activeFile.requiresSudo,
+        allowPrompt: true,
+      });
+
+      if (!saved) {
+        showEditorToast(`Save cancelled: Sudo authentication is required to write '${activeFile.name}'`);
+        return;
+      }
 
       const nextHash = await computeContentSha256Hex(activeFile.content);
       setFiles(prev =>
         prev.map(f => (f.id === activeFile.id ? { ...f, isModified: false, initialHash: nextHash ?? f.initialHash } : f))
       );
       setSavedSuccess(true);
-      showEditorToast(`Saved ${activeFile.name} successfully`);
+      showEditorToast(
+        activeFile.requiresSudo
+          ? `Saved ${activeFile.name} with sudo privileges`
+          : `Saved ${activeFile.name} successfully`
+      );
       setTimeout(() => setSavedSuccess(false), 2500);
     } catch (err: any) {
       const errMsg = String(err?.message || err);
@@ -1370,13 +1486,13 @@ export default function CodeEditor() {
 
     for (const f of modified) {
       try {
-        await Promise.race([
-          saveFileWithElevatedFallback(activeConnId, f.remotePath, f.content),
-          new Promise((_, reject) =>
-            setTimeout(() => reject(new Error(`Save timed out for ${f.name}`)), 15000)
-          ),
-        ]);
-        successfullySavedIds.add(f.id);
+        const saved = await saveFileWithElevatedFallback(activeConnId, f.remotePath, f.content, {
+          requiresSudo: f.requiresSudo,
+          allowPrompt: true,
+        });
+        if (saved) {
+          successfullySavedIds.add(f.id);
+        }
       } catch (err: any) {
         const errMsg = String(err?.message || err);
         if (isPermissionDenied(errMsg) && !firstPermErr) {
@@ -1405,26 +1521,57 @@ export default function CodeEditor() {
     handleSaveAllRef.current = handleSaveAll;
   }, [handleSaveAll]);
 
-  // Helper to re-verify if file permissions have changed
+  // Helper to re-verify if file permissions or sudo privileges have changed
   const handleRecheckPermissions = useCallback(async (tabId: string) => {
     const target = filesRef.current.find(f => f.id === tabId);
     if (!target || !target.remotePath) return;
+    const priv = await refreshPrivilege().catch(() => null);
+    const effectiveIsRoot = Boolean(priv?.is_root ?? isRoot);
+    const effectiveHasSudo = Boolean(priv?.has_sudo ?? hasSudo);
+
     const escaped = target.remotePath.replace(/'/g, "'\\''");
-    const checkRes = await sshExec(activeConnId, `[ -w '${escaped}' ] && echo '1' || echo '0'`).catch(() => null);
-    const isWritable = (checkRes?.stdout || '').trim() === '1';
+    const checkRes = await sshExec(
+      activeConnId,
+      `printf "WRITE=%s\nROFS=%s\n" "$([ -w '${escaped}' ] && echo '1' || echo '0')" "$(findmnt -no OPTIONS -T '${escaped}' 2>/dev/null | grep -qE '(^|,)ro(,|$)' && echo '1' || echo '0')"`
+    ).catch(() => null);
+    const out = (checkRes?.stdout || '').trim();
+    const directWritable = out.match(/WRITE=(\d+)/)?.[1] === '1';
+    const isReadOnlyFs = out.match(/ROFS=(\d+)/)?.[1] === '1';
+    const isKernelPseudoFs = /^\/(proc|sys)(\/|$)/.test(target.remotePath);
+    const canSudoEdit = !directWritable && (effectiveIsRoot || effectiveHasSudo) && !isReadOnlyFs && !isKernelPseudoFs;
+    const isWritable = !isReadOnlyFs && (directWritable || canSudoEdit);
+    const requiresSudo = !directWritable && canSudoEdit && !effectiveIsRoot;
+
     setFiles(prev => prev.map(f => f.id === tabId ? {
       ...f,
       isReadOnly: !isWritable,
-      readOnlyReason: !isWritable ? 'No write permission for current user' : undefined,
+      requiresSudo,
+      isReadOnlyFs,
+      readOnlyReason: !isWritable
+        ? (isReadOnlyFs ? 'Filesystem is mounted read-only' : 'No write permission for current user (sudo privileges required)')
+        : undefined,
     } : f));
-    showEditorToast(isWritable ? `Write permission confirmed for ${target.name}` : `${target.name} is still read-only`);
-  }, [activeConnId, showEditorToast]);
+    showEditorToast(
+      requiresSudo
+        ? `Sudo write access enabled for ${target.name}`
+        : isWritable
+        ? `Write permission confirmed for ${target.name}`
+        : `${target.name} is still read-only`
+    );
+  }, [activeConnId, hasSudo, isRoot, refreshPrivilege, showEditorToast]);
 
   // Enterprise Auto-Save All Files Controller
   const triggerAutoSaveAll = useCallback(async (customFiles?: FileTab[]) => {
     if (isAutoSavingRef.current) return;
     const targetFiles = customFiles || filesRef.current;
-    const dirtyFiles = targetFiles.filter(f => f.isModified && !f.isMedia && !f.isReadOnly && f.remotePath);
+    // Skip files requiring sudo until sudo session password has been unlocked so typing never spams prompts
+    const dirtyFiles = targetFiles.filter(f =>
+      f.isModified &&
+      !f.isMedia &&
+      !f.isReadOnly &&
+      Boolean(f.remotePath) &&
+      !(f.requiresSudo && !isRoot && !isSudoAuthenticated)
+    );
     if (dirtyFiles.length === 0) return;
 
     isAutoSavingRef.current = true;
@@ -1435,14 +1582,19 @@ export default function CodeEditor() {
 
     for (const f of dirtyFiles) {
       try {
-        await saveFileWithElevatedFallback(activeConnId, f.remotePath, f.content);
-        const nextHash = await computeContentSha256Hex(f.content);
-        savedIds.add(f.id);
-        if (nextHash) hashUpdates.set(f.id, nextHash);
+        const saved = await saveFileWithElevatedFallback(activeConnId, f.remotePath, f.content, {
+          requiresSudo: f.requiresSudo,
+          allowPrompt: false,
+        });
+        if (saved) {
+          const nextHash = await computeContentSha256Hex(f.content);
+          savedIds.add(f.id);
+          if (nextHash) hashUpdates.set(f.id, nextHash);
+        }
       } catch (err: any) {
         console.warn(`[AutoSave] Could not auto-save ${f.name}:`, err);
         const errMsg = String(err?.message || err);
-        if (isPermissionDenied(errMsg)) {
+        if (isPermissionDenied(errMsg) && !(hasSudo || isRoot)) {
           setFiles(prev => prev.map(file => file.id === f.id ? {
             ...file,
             isReadOnly: true,
@@ -1473,7 +1625,7 @@ export default function CodeEditor() {
     }
 
     isAutoSavingRef.current = false;
-  }, [activeConnId, saveFileWithElevatedFallback]);
+  }, [activeConnId, hasSudo, isRoot, isSudoAuthenticated, saveFileWithElevatedFallback]);
 
   // Debounced auto-save schedule after typing
   const scheduleAutoSave = useCallback(() => {
@@ -1536,8 +1688,13 @@ export default function CodeEditor() {
   const handleConfirmSaveAndClose = async () => {
     if (!closeConfirmTab) return;
     try {
-      await saveFileWithElevatedFallback(activeConnId, closeConfirmTab.remotePath, closeConfirmTab.content);
-      performCloseTab(closeConfirmTab.id);
+      const saved = await saveFileWithElevatedFallback(activeConnId, closeConfirmTab.remotePath, closeConfirmTab.content, {
+        requiresSudo: closeConfirmTab.requiresSudo,
+        allowPrompt: true,
+      });
+      if (saved) {
+        performCloseTab(closeConfirmTab.id);
+      }
     } catch (err: any) {
       const errMsg = String(err?.message || err);
       const isPerm = isPermissionDenied(errMsg);
@@ -1808,6 +1965,18 @@ export default function CodeEditor() {
   };
 
   // ─── File & Folder Creation (Shows Errors Inside Modal) ──────────
+  const runWithSudoRetry = useCallback(async <T,>(actionName: string, op: () => Promise<T>): Promise<T | null> => {
+    try {
+      return await op();
+    } catch (err: any) {
+      const msg = String(err?.message || err);
+      if (hasSudo && !isRoot && !isSudoAuthenticated && isPermissionDenied(msg)) {
+        return await executeWithSudoElevation(actionName, op, 'Code Editor');
+      }
+      throw err;
+    }
+  }, [executeWithSudoElevation, hasSudo, isRoot, isSudoAuthenticated]);
+
   const openCreateDialog = (type: 'file' | 'folder', targetDir?: string) => {
     const dest = targetDir || selectedFolder || projectRoot;
     setCreateTargetFolder(dest);
@@ -1828,9 +1997,11 @@ export default function CodeEditor() {
 
     try {
       if (showCreateModal === 'folder') {
-        await sftpMkdir(activeConnId, fullPath);
+        const res = await runWithSudoRetry(`Create Folder '${cleanName}'`, () => sftpMkdir(activeConnId, fullPath));
+        if (res === null) return;
       } else {
-        await sftpWriteTextFile(activeConnId, fullPath, '');
+        const res = await runWithSudoRetry(`Create File '${cleanName}'`, () => sftpWriteTextFile(activeConnId, fullPath, ''));
+        if (res === null) return;
         await openPathInEditor(fullPath);
       }
       setShowCreateModal(null);
@@ -1856,7 +2027,8 @@ export default function CodeEditor() {
     setRenameModalError(null);
 
     try {
-      await sftpRename(activeConnId, oldPath, newPath);
+      const res = await runWithSudoRetry(`Rename '${showRenameModal.name}'`, () => sftpRename(activeConnId, oldPath, newPath));
+      if (res === null) return;
       setFiles(prev => prev.map(f => f.remotePath === oldPath ? { ...f, name: renameNewName.trim(), remotePath: newPath } : f));
 
       // Update openFolderPathsRef if renamed item was an open folder
@@ -1898,7 +2070,8 @@ export default function CodeEditor() {
 
     try {
       for (const targetPath of showDeleteModal.items) {
-        await sftpDelete(activeConnId, targetPath);
+        const res = await runWithSudoRetry(`Delete '${targetPath.split('/').pop() || targetPath}'`, () => sftpDelete(activeConnId, targetPath));
+        if (res === null) return;
         // Clean up open folders ref
         const delNorm = targetPath.replace(/\/+$/, '');
         openFolderPathsRef.current.delete(delNorm);
@@ -2034,19 +2207,16 @@ export default function CodeEditor() {
         const escapedSrc = src.replace(/'/g, "'\\''");
         const escapedDest = targetFullPath.replace(/'/g, "'\\''");
 
-        const cmd = clipboardItems.mode === 'copy'
-          ? `cp -r '${escapedSrc}' '${escapedDest}' 2>&1`
-          : `mv '${escapedSrc}' '${escapedDest}' 2>&1`;
-
-        let res = await sshExec(activeConnId, cmd);
-        if (res.exit_code !== 0) {
-          // Elevated fallback with sudo
-          const sudoCmd = clipboardItems.mode === 'copy'
-            ? `sudo cp -r '${escapedSrc}' '${escapedDest}' 2>&1`
-            : `sudo mv '${escapedSrc}' '${escapedDest}' 2>&1`;
-          res = await sshExec(activeConnId, sudoCmd);
+        if (clipboardItems.mode === 'cut') {
+          const moved = await runWithSudoRetry(`Move '${srcFileName}'`, () => sftpRename(activeConnId, src, targetFullPath));
+          if (moved === null) return;
+        } else {
+          let res = await sshExec(activeConnId, `cp -r '${escapedSrc}' '${escapedDest}' 2>&1`);
           if (res.exit_code !== 0) {
-            throw new Error(res.stderr || res.stdout || `Failed to ${clipboardItems.mode} ${srcFileName}`);
+            res = await sshExec(activeConnId, `sudo -n cp -r '${escapedSrc}' '${escapedDest}' 2>&1`);
+            if (res.exit_code !== 0) {
+              throw new Error(res.stderr || res.stdout || `Failed to copy ${srcFileName}`);
+            }
           }
         }
         count++;
@@ -3189,6 +3359,10 @@ export default function CodeEditor() {
                   <span title="Read-Only: No write permission" className="flex items-center shrink-0">
                     <Lock className="w-3.5 h-3.5 text-amber-400" />
                   </span>
+                ) : file.requiresSudo ? (
+                  <span title="System File: Editable via Sudo Privileges" className="flex items-center shrink-0">
+                    <ShieldCheck className="w-3.5 h-3.5 text-indigo-400" />
+                  </span>
                 ) : file.isMedia ? (
                   <Eye className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                 ) : (
@@ -3284,17 +3458,23 @@ export default function CodeEditor() {
                       ? 'bg-blue-600 hover:bg-blue-500 text-white font-semibold cursor-pointer shadow-blue-500/20 shadow-md'
                       : 'bg-white/5 text-gray-400 hover:text-gray-200 hover:bg-white/10 opacity-70 cursor-default'
                   }`}
-                  title={activeFile.isModified ? "Save File (Ctrl+S)" : "File is saved"}
+                  title={
+                    activeFile.isModified
+                      ? (activeFile.requiresSudo ? "Save File with Sudo (Ctrl+S)" : "Save File (Ctrl+S)")
+                      : "File is saved"
+                  }
                 >
                   {loading && loadingAction?.includes('Saving') ? (
                     <RefreshCw className="w-3.5 h-3.5 animate-spin text-white" />
                   ) : savedSuccess ? (
                     <Check className="w-3.5 h-3.5 text-white" />
+                  ) : activeFile.requiresSudo ? (
+                    <ShieldCheck className="w-3.5 h-3.5" />
                   ) : (
                     <Save className="w-3.5 h-3.5" />
                   )}
                   <span className="hidden sm:inline">
-                    {savedSuccess ? 'Saved' : 'Save'}
+                    {savedSuccess ? 'Saved' : activeFile.requiresSudo ? 'Save (Sudo)' : 'Save'}
                   </span>
                 </button>
               )
@@ -3333,11 +3513,39 @@ export default function CodeEditor() {
               ))}
             </div>
 
-            {activeFile.isReadOnly && (
+            {activeFile.isReadOnly ? (
               <div className="flex items-center space-x-1 px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/25 text-amber-300 text-[10px] font-sans font-medium shrink-0 ml-2">
                 <Lock className="w-3 h-3 text-amber-400" />
                 <span>Read-Only File</span>
               </div>
+            ) : activeFile.requiresSudo ? (
+              <div className="flex items-center space-x-1 px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 text-[10px] font-sans font-medium shrink-0 ml-2">
+                <ShieldCheck className="w-3 h-3 text-indigo-400" />
+                <span>Sudo Write Enabled</span>
+              </div>
+            ) : null}
+          </div>
+        )}
+
+        {/* Sudo Elevated Editing Notice Banner */}
+        {activeFile && !activeFile.isMedia && !activeFile.isReadOnly && activeFile.requiresSudo && (
+          <div className="bg-indigo-500/10 border-b border-indigo-500/20 px-3.5 py-1 text-[11px] text-indigo-200 flex items-center justify-between z-20 shrink-0 select-none">
+            <div className="flex items-center space-x-2 truncate">
+              <ShieldCheck className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+              <span className="font-semibold text-indigo-200">Sudo Mode:</span>
+              <span className="text-indigo-200/80 truncate">
+                Editing system file &apos;{activeFile.name}&apos;. Changes preserve permissions and save with <code className="font-mono text-indigo-300">sudo</code>.
+              </span>
+            </div>
+            {!isSudoAuthenticated && (
+              <button
+                onClick={() => requestSudoElevation(`Unlock Sudo for '${activeFile.name}'`, () => showEditorToast('Sudo session unlocked — Auto-Save enabled'), 'Code Editor')}
+                className="px-2 py-0.5 rounded text-[10px] bg-indigo-500/25 hover:bg-indigo-500/40 text-indigo-100 border border-indigo-400/30 transition-colors flex items-center space-x-1 shrink-0 ml-2 cursor-pointer"
+                title="Pre-authenticate sudo password for seamless saving and auto-save"
+              >
+                <ShieldAlert className="w-3 h-3" />
+                <span>Unlock Sudo</span>
+              </button>
             )}
           </div>
         )}
@@ -3838,6 +4046,15 @@ export default function CodeEditor() {
                 >
                   <Lock className="w-2.5 h-2.5" />
                   <span>Read-Only</span>
+                </button>
+              ) : activeFile.requiresSudo ? (
+                <button
+                  onClick={() => handleRecheckPermissions(activeFile.id)}
+                  className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold text-indigo-300 bg-indigo-500/15 border border-indigo-500/30 hover:bg-indigo-500/25 transition-all cursor-pointer"
+                  title="System file editable with sudo privileges. Click to re-check permissions."
+                >
+                  <ShieldCheck className="w-2.5 h-2.5 text-indigo-400" />
+                  <span>Writable (Sudo)</span>
                 </button>
               ) : (
                 <span

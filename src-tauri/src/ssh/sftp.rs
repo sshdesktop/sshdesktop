@@ -157,23 +157,21 @@ pub async fn sftp_list_dir(
 
     if let Some(handle) = handle_opt {
         if let Ok(sftp) = crate::ssh::session::open_sftp(&handle).await {
-            let dir_entries = tokio::time::timeout(
+            if let Ok(Ok(dir_entries)) = tokio::time::timeout(
                 std::time::Duration::from_secs(30),
                 sftp.read_dir(clean_path)
-            ).await
-                .map_err(|_| format!("SFTP directory listing timed out for '{}'.", clean_path))?
-                .map_err(|e| format!("SFTP could not list '{}': {}", clean_path, e))?;
-            const MAX_DIR_ENTRIES: usize = 10000;
-            let mut entries = Vec::new();
-            for entry in dir_entries {
-                let file_name = entry.file_name();
-                if file_name == "." || file_name == ".." {
-                    continue;
-                }
-                if entries.len() >= MAX_DIR_ENTRIES {
-                    return Err(format!("Directory contains more than {} entries; narrow the directory before listing.", MAX_DIR_ENTRIES));
-                }
-                let is_dir = entry.metadata().is_dir();
+            ).await {
+                const MAX_DIR_ENTRIES: usize = 10000;
+                let mut entries = Vec::new();
+                for entry in dir_entries {
+                    let file_name = entry.file_name();
+                    if file_name == "." || file_name == ".." {
+                        continue;
+                    }
+                    if entries.len() >= MAX_DIR_ENTRIES {
+                        return Err(format!("Directory contains more than {} entries; narrow the directory before listing.", MAX_DIR_ENTRIES));
+                    }
+                    let is_dir = entry.metadata().is_dir();
                     let is_symlink = entry.metadata().is_symlink();
                     let size = entry.metadata().size.unwrap_or(0);
                     let modified = entry.metadata().mtime.unwrap_or(0) as i64;
@@ -195,7 +193,9 @@ pub async fn sftp_list_dir(
                         modified,
                     });
                 }
-            return Ok(entries);
+                return Ok(entries);
+            }
+            // Fall through to shell / sudo fallback if SFTP read_dir failed (e.g. root-owned 0700 directory)
         }
     }
 
@@ -467,6 +467,12 @@ pub async fn sftp_read_text_file(
             }
             return Ok(priv_out);
         }
+        let err_detail = if !priv_out.trim().is_empty() {
+            priv_out.trim().to_string()
+        } else {
+            stdout.trim().to_string()
+        };
+        return Err(format!("Failed to read file '{}': {}", path, err_detail));
     }
     Err(format!("Failed to read file '{}': {}", path, stdout.trim()))
 }
@@ -589,7 +595,7 @@ pub async fn sftp_write_bytes(
                             return Ok(());
                         }
                         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), sftp.remove_file(&tmp_path)).await;
-                        return Err(format!("SFTP could not atomically publish uploaded file: {}", e));
+                        log::debug!("SFTP rename failed for '{}' ({}), falling through to shell/sudo write path", clean_path, e);
                     },
                     Err(_) => {
                         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), sftp.remove_file(&tmp_path)).await;
@@ -1195,7 +1201,22 @@ pub async fn sftp_read_file_base64(
         }
         return Ok(clean_b64);
     }
-    Err(format!("Failed to read binary file '{}'", path))
+    let (priv_out, priv_code) = crate::ssh::exec::run_cmd_priv(&state, &conn_id, &cmd).await;
+    if priv_code == 0 {
+        const MAX_BASE64_BYTES: usize = 64 * 1024 * 1024;
+        if priv_out.len() > MAX_BASE64_BYTES {
+            return Err("Encoded remote file exceeds the 48 MiB transfer limit.".into());
+        }
+        let clean_b64: String = priv_out.chars().filter(|c| !c.is_whitespace()).collect();
+        if clean_b64.len() > MAX_BASE64_BYTES || clean_b64.len() % 4 != 0
+            || !clean_b64.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        {
+            return Err("Remote file transfer returned invalid or oversized base64 data.".into());
+        }
+        return Ok(clean_b64);
+    }
+    let err_detail = if !priv_out.trim().is_empty() { priv_out.trim() } else { stdout.trim() };
+    Err(format!("Failed to read binary file '{}': {}", path, err_detail))
 }
 
 #[tauri::command]
