@@ -144,19 +144,39 @@ pub async fn service_action(
     // Validate action
     let safe_action = match action.as_str() {
         "start" | "stop" | "restart" | "reload" | "enable" | "disable"
-        | "mask" | "unmask" => action.as_str(),
+        | "mask" | "unmask" | "daemon-reload" | "kill" | "terminate" => action.as_str(),
         _ => return Err("Invalid service action.".into()),
     };
+
+    if safe_action == "daemon-reload" {
+        let (stdout, code) = run_cmd_priv(
+            &state,
+            &conn_id,
+            "systemctl daemon-reload 2>&1",
+        ).await;
+        if code == -1 {
+            return Err("No active SSH connection.".into());
+        }
+        if code != 0 {
+            return Err(format!("systemctl daemon-reload failed: {}", stdout.trim()));
+        }
+        return Ok("systemctl daemon-reload completed".into());
+    }
 
     if !valid_service_name(&name) {
         return Err("Invalid service name.".into());
     }
     let service_arg = shell_quote(&name);
+    let cmd_str = match safe_action {
+        "kill" => format!("systemctl kill -s SIGKILL {} 2>&1", service_arg),
+        "terminate" => format!("systemctl kill -s SIGTERM {} 2>&1", service_arg),
+        _ => format!("systemctl {} {} 2>&1", safe_action, service_arg),
+    };
 
     let (stdout, code) = run_cmd_priv(
         &state,
         &conn_id,
-        &format!("systemctl {} {} 2>&1", safe_action, service_arg),
+        &cmd_str,
     ).await;
 
     if code == -1 {

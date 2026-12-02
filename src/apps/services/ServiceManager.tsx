@@ -7,7 +7,7 @@ import {
   ChevronsUp, ChevronsDown, ArrowDownToLine, Pause, Download, Trash2,
   Plus, Shield, Skull, Ban, CheckCircle2, MoreHorizontal
 } from 'lucide-react';
-import { serviceList, serviceAction, serviceLogs, serviceStatus, sshExec } from '../../lib/tauri-bridge';
+import { serviceList, serviceAction, serviceLogs, serviceStatus, sshExec, sftpDelete } from '../../lib/tauri-bridge';
 import { useConnectionStore, useEditorStore } from '../../lib/store';
 import { useWindowManager } from '../../lib/hooks/useWindowManager';
 import { useUserPrivilege } from '../../lib/permissions';
@@ -16,12 +16,7 @@ import PermissionAlertModal from '../../components/PermissionAlertModal';
 import EditServiceModal from './modals/EditServiceModal';
 import CreateServiceModal from './modals/CreateServiceModal';
 import { PortalContextMenu } from '../../components/PortalContextMenu';
-import { 
-  sq, 
-  buildKillServiceCommand, 
-  buildMaskServiceCommand, 
-  buildDeleteServiceCommand 
-} from './service-utils';
+import { sq, normalizeServiceName } from './service-utils';
 import { notifySuccess, notifyError } from '../../components/alert-utils';
 
 interface ServiceItem {
@@ -68,7 +63,7 @@ export default function ServiceManager() {
   const [editingService, setEditingService] = useState<string | null>(null);
   const [showCreateModal, setShowCreateModal] = useState<boolean>(false);
   const [killServiceTarget, setKillServiceTarget] = useState<ServiceItem | null>(null);
-  const [deleteServiceTarget, setDeleteServiceTarget] = useState<ServiceItem | null>(null);
+  const [deleteServiceTarget, setDeleteServiceTarget] = useState<(ServiceItem & { unitFilePath?: string }) | null>(null);
   const [isDeletingService, setIsDeletingService] = useState(false);
   const [isReloadingDaemon, setIsReloadingDaemon] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -89,7 +84,7 @@ export default function ServiceManager() {
   const [restrictedAction, setRestrictedAction] = useState<string | null>(null);
 
   const activeConnId = useConnectionStore(s => s.activeConnectionId) || 'default';
-  const { hasSudo, isRoot, username, isSudoAuthenticated, requestSudoElevation } = useUserPrivilege();
+  const { hasSudo, isRoot, username, isSudoAuthenticated, requestSudoElevation, executeWithSudoElevation } = useUserPrivilege();
   const { openApp } = useWindowManager();
   const { runTerminalCommand } = useEditorStore();
 
@@ -174,21 +169,10 @@ export default function ServiceManager() {
     }
     setIsReloadingDaemon(true);
     try {
-      const res = await sshExec(activeConnId, 'sudo systemctl daemon-reload');
-      if (res.exit_code === 0) {
-        setActionNotice({ text: 'systemctl daemon-reload completed successfully', isError: false });
-        setTimeout(() => setActionNotice(null), 3000);
-        await loadServices();
-      } else {
-        const errMsg = res.stderr || res.stdout;
-        if (errMsg.toLowerCase().includes('interactive authentication') || errMsg.toLowerCase().includes('sudo password required') || errMsg.toLowerCase().includes('permission denied')) {
-          requestSudoElevation('systemctl daemon-reload', () => {
-            handleDaemonReload();
-          }, 'Service Manager');
-        } else {
-          setActionNotice({ text: `daemon-reload failed: ${errMsg}`, isError: true });
-        }
-      }
+      await serviceAction(activeConnId, 'systemd', 'daemon-reload');
+      setActionNotice({ text: 'systemctl daemon-reload completed successfully', isError: false });
+      setTimeout(() => setActionNotice(null), 3000);
+      await loadServices();
     } catch (err: any) {
       const errMsg = err?.message || String(err);
       if (errMsg.toLowerCase().includes('interactive authentication') || errMsg.toLowerCase().includes('sudo password required') || errMsg.toLowerCase().includes('permission denied')) {
@@ -196,7 +180,7 @@ export default function ServiceManager() {
           handleDaemonReload();
         }, 'Service Manager');
       } else {
-        setActionNotice({ text: `daemon-reload error: ${errMsg}`, isError: true });
+        setActionNotice({ text: `daemon-reload failed: ${errMsg}`, isError: true });
       }
     } finally {
       setIsReloadingDaemon(false);
@@ -211,20 +195,29 @@ export default function ServiceManager() {
     }
     const isMasked = service.subState === 'masked';
     const action = isMasked ? 'unmask' : 'mask';
+    if (!isRoot && !isSudoAuthenticated) {
+      setContextMenu(null);
+      requestSudoElevation(`${action.toUpperCase()} service '${service.name}'`, () => {
+        handleMaskToggle(service);
+      }, 'Service Manager');
+      return;
+    }
     setActionInProgress(`${service.name}-${action}`);
     setContextMenu(null);
     try {
-      const cmd = buildMaskServiceCommand(service.name, !isMasked);
-      const res = await sshExec(activeConnId, cmd);
-      if (res.exit_code === 0) {
-        setActionNotice({ text: `Service '${service.name}' ${action}ed successfully.`, isError: false });
-        setTimeout(() => setActionNotice(null), 3500);
-        await loadServices();
-      } else {
-        setActionNotice({ text: `Failed to ${action} ${service.name}: ${res.stderr || res.stdout}`, isError: true });
-      }
+      await serviceAction(activeConnId, service.name, action);
+      setActionNotice({ text: `Service '${service.name}' ${action}ed successfully.`, isError: false });
+      setTimeout(() => setActionNotice(null), 3500);
+      await loadServices();
     } catch (err: any) {
-      setActionNotice({ text: `Error: ${err?.message || err}`, isError: true });
+      const errMsg = err?.message || String(err);
+      if (/interactive authentication|sudo password required|permission denied/i.test(errMsg)) {
+        requestSudoElevation(`${action.toUpperCase()} service '${service.name}'`, () => {
+          handleMaskToggle(service);
+        }, 'Service Manager');
+      } else {
+        setActionNotice({ text: `Failed to ${action} ${service.name}: ${errMsg}`, isError: true });
+      }
     } finally {
       setActionInProgress(null);
     }
@@ -236,18 +229,20 @@ export default function ServiceManager() {
       setKillServiceTarget(null);
       return;
     }
+    if (!isRoot && !isSudoAuthenticated) {
+      setKillServiceTarget(null);
+      requestSudoElevation(`Send ${signal} to '${service.name}'`, () => {
+        handleKillService(service, signal);
+      }, 'Service Manager');
+      return;
+    }
     setActionInProgress(`${service.name}-kill`);
     setKillServiceTarget(null);
     try {
-      const cmd = buildKillServiceCommand(service.name, signal);
-      const res = await sshExec(activeConnId, cmd);
-      if (res.exit_code === 0) {
-        setActionNotice({ text: `Sent ${signal} to service '${service.name}'.`, isError: false });
-        setTimeout(() => setActionNotice(null), 3500);
-        await loadServices();
-      } else {
-        setActionNotice({ text: `Failed to kill ${service.name}: ${res.stderr || res.stdout}`, isError: true });
-      }
+      await serviceAction(activeConnId, service.name, signal === 'SIGTERM' ? 'terminate' : 'kill');
+      setActionNotice({ text: `Sent ${signal} to service '${service.name}'.`, isError: false });
+      setTimeout(() => setActionNotice(null), 3500);
+      await loadServices();
     } catch (err: any) {
       setActionNotice({ text: `Error: ${err?.message || err}`, isError: true });
     } finally {
@@ -255,26 +250,89 @@ export default function ServiceManager() {
     }
   };
 
-  const handleDeleteService = async (service: ServiceItem) => {
+  const requestDeleteService = useCallback(async (service: ServiceItem, knownFilePath?: string) => {
+    setContextMenu(null);
     if (!hasSudo && !isRoot) {
-      setRestrictedAction(`Delete service unit '${service.name}'`);
+      setRestrictedAction(`Remove service unit '${service.name}'`);
+      return;
+    }
+    setDeleteServiceTarget({ ...service, unitFilePath: knownFilePath });
+    if (!knownFilePath) {
+      try {
+        const res = await sshExec(
+          activeConnId,
+          `systemctl show -p FragmentPath --value ${sq(service.name)} 2>/dev/null || true`
+        );
+        const resolved = (res.stdout || '').trim();
+        if (resolved) {
+          setDeleteServiceTarget(curr => (curr && curr.name === service.name ? { ...curr, unitFilePath: resolved } : curr));
+        }
+      } catch {}
+    }
+  }, [activeConnId, hasSudo, isRoot]);
+
+  const handleDeleteService = async (service: ServiceItem & { unitFilePath?: string }) => {
+    if (!hasSudo && !isRoot) {
+      setRestrictedAction(`Remove service unit '${service.name}'`);
       setDeleteServiceTarget(null);
       return;
     }
     setIsDeletingService(true);
-    try {
-      const cmd = buildDeleteServiceCommand(service.name);
-      const res = await sshExec(activeConnId, cmd);
-      if (res.exit_code === 0) {
-        setActionNotice({ text: `Service '${service.name}' removed and daemon reloaded.`, isError: false });
-        setTimeout(() => setActionNotice(null), 3500);
-        setDeleteServiceTarget(null);
-        await loadServices();
-      } else {
-        setActionNotice({ text: `Failed to delete ${service.name}: ${res.stderr || res.stdout}`, isError: true });
+
+    const deleteOperation = async () => {
+      const cleanName = normalizeServiceName(service.name);
+      let unitPath = service.unitFilePath?.trim();
+      if (!unitPath) {
+        const res = await sshExec(
+          activeConnId,
+          `P=$(systemctl show -p FragmentPath --value ${sq(service.name)} 2>/dev/null); if [ -n "$P" ]; then echo "$P"; elif [ -f ${sq(`/etc/systemd/system/${cleanName}`)} ]; then echo ${sq(`/etc/systemd/system/${cleanName}`)}; else echo ${sq(`/etc/systemd/system/${cleanName}`)}; fi`
+        ).catch(() => null);
+        unitPath = (res?.stdout || '').trim() || `/etc/systemd/system/${cleanName}`;
       }
+
+      // 1. Stop and disable gracefully (ignore if already stopped/disabled)
+      await serviceAction(activeConnId, service.name, 'stop').catch(() => {});
+      await serviceAction(activeConnId, service.name, 'disable').catch(() => {});
+
+      // 2. Delete the unit file via sftpDelete (elevates with run_cmd_priv / sudo -S if needed)
+      await sftpDelete(activeConnId, unitPath);
+
+      // 3. Reload systemd daemon & reset failed states
+      await serviceAction(activeConnId, 'systemd', 'daemon-reload');
+      await sshExec(activeConnId, `systemctl reset-failed ${sq(cleanName)} 2>/dev/null || true`).catch(() => {});
+      return true;
+    };
+
+    try {
+      let deleted: boolean | null = null;
+      if (!isRoot && !isSudoAuthenticated && hasSudo) {
+        deleted = await executeWithSudoElevation(`Remove service '${service.name}'`, deleteOperation, 'Service Manager');
+      } else {
+        try {
+          deleted = await deleteOperation();
+        } catch (err: any) {
+          const msg = String(err?.message || err);
+          if (hasSudo && !isRoot && /interactive authentication|sudo password required|permission denied/i.test(msg)) {
+            deleted = await executeWithSudoElevation(`Remove service '${service.name}'`, deleteOperation, 'Service Manager');
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      if (!deleted) {
+        setActionNotice({ text: 'Service removal cancelled: sudo authentication required.', isError: true });
+        return;
+      }
+
+      setActionNotice({ text: `Service '${service.name}' removed and daemon reloaded.`, isError: false });
+      setTimeout(() => setActionNotice(null), 3500);
+      setDeleteServiceTarget(null);
+      if (editingService === service.name) setEditingService(null);
+      if (inspectService?.name === service.name) setInspectService(null);
+      await loadServices();
     } catch (err: any) {
-      setActionNotice({ text: `Error: ${err?.message || err}`, isError: true });
+      setActionNotice({ text: `Failed to remove ${service.name}: ${err?.message || err}`, isError: true });
     } finally {
       setIsDeletingService(false);
     }
@@ -596,7 +654,7 @@ export default function ServiceManager() {
           {/* Create New Service Button */}
           <button
             onClick={() => setShowCreateModal(true)}
-            className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium shadow-md transition-all active:scale-95 cursor-pointer"
+            className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-blue-600 via-indigo-600 to-purple-600 hover:brightness-110 text-white text-xs font-semibold shadow-md shadow-indigo-600/25 transition-all active:scale-95 cursor-pointer"
             title="Create New Systemd Service Unit"
           >
             <Plus className="w-3.5 h-3.5" />
@@ -861,10 +919,19 @@ export default function ServiceManager() {
                           {/* Force Kill Button */}
                           <button
                             onClick={(e) => { e.stopPropagation(); setKillServiceTarget(service); }}
-                            className="p-1 rounded-lg hover:bg-rose-500/20 text-gray-400 hover:text-rose-400 transition-colors cursor-pointer"
+                            className="p-1 rounded-lg hover:bg-amber-500/20 text-gray-400 hover:text-amber-400 transition-colors cursor-pointer"
                             title="Force Terminate Service (SIGKILL)"
                           >
                             <Skull className="w-3.5 h-3.5" />
+                          </button>
+
+                          {/* Remove / Delete Service Unit Button */}
+                          <button
+                            onClick={(e) => { e.stopPropagation(); requestDeleteService(service); }}
+                            className="p-1 rounded-lg hover:bg-rose-500/20 text-gray-400 hover:text-rose-400 transition-colors cursor-pointer"
+                            title="Remove Service Unit..."
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
                           </button>
                         </td>
                       </tr>
@@ -967,6 +1034,13 @@ export default function ServiceManager() {
                         title="Restart"
                       >
                         <RotateCw className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        onClick={(e) => { e.stopPropagation(); requestDeleteService(service); }}
+                        className="p-1 rounded-lg hover:bg-rose-500/20 text-gray-400 hover:text-rose-400 cursor-pointer"
+                        title="Remove Service"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
                       </button>
                     </div>
                   </div>
@@ -1356,10 +1430,17 @@ export default function ServiceManager() {
                 )}
                 <button
                   onClick={() => setKillServiceTarget(inspectService)}
-                  className="p-1.5 bg-rose-600/20 hover:bg-rose-600/40 text-rose-300 rounded-xl text-xs transition-colors cursor-pointer"
+                  className="p-1.5 bg-amber-600/20 hover:bg-amber-600/40 text-amber-300 rounded-xl text-xs transition-colors cursor-pointer"
                   title="Force Kill (SIGKILL)"
                 >
                   <Skull className="w-4 h-4" />
+                </button>
+                <button
+                  onClick={() => requestDeleteService(inspectService)}
+                  className="p-1.5 bg-rose-600/20 hover:bg-rose-600/40 text-rose-300 rounded-xl text-xs transition-colors cursor-pointer"
+                  title="Remove Service Unit..."
+                >
+                  <Trash2 className="w-4 h-4" />
                 </button>
               </div>
             </div>
@@ -1367,7 +1448,7 @@ export default function ServiceManager() {
         </div>
       )}
 
-      {/* Edit Service Unit File Modal */}
+      {/* Edit Service Unit File Modal (Inside Service Manager) */}
       {editingService && (
         <EditServiceModal
           serviceName={editingService}
@@ -1377,6 +1458,16 @@ export default function ServiceManager() {
             await handleAction(name, 'restart');
           }}
           onReloadServices={loadServices}
+          onRequestDelete={(name, unitPath) => {
+            const match = services.find(s => s.name === name) || {
+              name,
+              description: '',
+              status: 'inactive' as const,
+              subState: 'dead',
+              enabled: false,
+            };
+            requestDeleteService(match, unitPath);
+          }}
         />
       )}
 
@@ -1450,21 +1541,32 @@ export default function ServiceManager() {
           onClick={() => setDeleteServiceTarget(null)}
         >
           <div 
-            className="bg-[#181825] border border-rose-500/30 rounded-3xl w-full max-w-md p-6 shadow-2xl space-y-4 text-gray-200"
+            className="bg-[#181825] border border-rose-500/35 rounded-3xl w-full max-w-md p-6 shadow-2xl space-y-4 text-gray-200"
             onClick={e => e.stopPropagation()}
           >
             <div className="flex items-center space-x-3 border-b border-white/10 pb-3">
-              <div className="p-2 rounded-xl bg-rose-500/20 text-rose-400">
+              <div className="p-2.5 rounded-xl bg-rose-500/20 border border-rose-500/30 text-rose-400">
                 <Trash2 className="w-5 h-5" />
               </div>
               <div>
-                <h3 className="text-base font-semibold text-white">Delete Service Unit</h3>
-                <p className="text-xs text-gray-400">Remove from /etc/systemd/system</p>
+                <h3 className="text-base font-semibold text-white">Remove Service Unit</h3>
+                <p className="text-xs text-gray-400 font-mono truncate max-w-[280px]">
+                  {deleteServiceTarget.unitFilePath || `/etc/systemd/system/${normalizeServiceName(deleteServiceTarget.name)}`}
+                </p>
               </div>
             </div>
 
+            {deleteServiceTarget.unitFilePath && /^\/(usr\/)?lib\/systemd\/system\//.test(deleteServiceTarget.unitFilePath) && (
+              <div className="p-2.5 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-200 text-[11px] flex items-start space-x-2">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <span>
+                  This is a system/package-managed unit file. If you only want to disable it instead of deleting the file, use <strong>Disable</strong> or <strong>Mask</strong>.
+                </span>
+              </div>
+            )}
+
             <p className="text-xs text-gray-300 leading-relaxed">
-              Are you sure you want to permanently delete <code className="text-white font-mono">{deleteServiceTarget.name}</code>? This will stop the service, disable boot autostart, delete its unit file, and reload the systemd daemon.
+              Are you sure you want to permanently remove <code className="text-white font-mono">{deleteServiceTarget.name}</code>? This will stop the service, disable boot autostart, remove the unit file, and run <code className="text-cyan-300 font-mono">systemctl daemon-reload</code>.
             </p>
 
             <div className="flex items-center justify-end space-x-2 pt-2 border-t border-white/10">
@@ -1480,10 +1582,10 @@ export default function ServiceManager() {
                 type="button"
                 onClick={() => handleDeleteService(deleteServiceTarget)}
                 disabled={isDeletingService}
-                className="px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold shadow-md transition-all cursor-pointer flex items-center space-x-1.5"
+                className="px-5 py-2 rounded-xl bg-gradient-to-r from-rose-600 to-red-600 hover:brightness-110 text-white text-xs font-semibold shadow-md transition-all cursor-pointer flex items-center space-x-1.5"
               >
                 {isDeletingService ? <RotateCw className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
-                <span>{isDeletingService ? 'Deleting...' : 'Delete Unit'}</span>
+                <span>{isDeletingService ? 'Removing...' : 'Remove Service'}</span>
               </button>
             </div>
           </div>
@@ -1622,14 +1724,11 @@ export default function ServiceManager() {
           </div>
 
           <div
-            onClick={() => {
-              setDeleteServiceTarget(contextMenu.service);
-              setContextMenu(null);
-            }}
+            onClick={() => requestDeleteService(contextMenu.service)}
             className="px-3.5 py-1.5 hover:bg-rose-600 hover:text-white flex items-center space-x-2 cursor-pointer text-rose-400"
           >
             <Trash2 className="w-3.5 h-3.5" />
-            <span>Delete Service Unit...</span>
+            <span>Remove Service Unit...</span>
           </div>
         </PortalContextMenu>
       )}

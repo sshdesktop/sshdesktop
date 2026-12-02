@@ -4224,11 +4224,23 @@ curl -4s --connect-timeout 2 https://api.ipify.org 2>/dev/null || curl -4s --con
     case 'service_action': {
       if (!entry) return '';
       const { action, name, serviceName } = args || {};
-      const allowedActions = ['start', 'stop', 'restart', 'reload', 'enable', 'disable', 'mask', 'unmask'];
+      const allowedActions = ['start', 'stop', 'restart', 'reload', 'enable', 'disable', 'mask', 'unmask', 'daemon-reload', 'kill', 'terminate'];
       const safeAction = String(action || '').toLowerCase().trim();
       if (!allowedActions.includes(safeAction)) throw new Error('Invalid service action');
+      if (safeAction === 'daemon-reload') {
+        const res = await runRemotePrivExec(entry, 'systemctl daemon-reload 2>&1');
+        if (res.exit_code !== 0) {
+          throw new Error(`systemctl daemon-reload failed: ${(res.stderr || res.stdout || '').trim()}`);
+        }
+        return res.stdout || res.stderr || 'Success';
+      }
       const target = validateSafeToken(name || serviceName, /^[A-Za-z0-9@._:-]+$/, 'service name');
-      const res = await runRemotePrivExec(entry, `systemctl ${safeAction} ${shellQuote(target)} 2>&1`);
+      const cmdStr = safeAction === 'kill'
+        ? `systemctl kill -s SIGKILL ${shellQuote(target)} 2>&1`
+        : safeAction === 'terminate'
+        ? `systemctl kill -s SIGTERM ${shellQuote(target)} 2>&1`
+        : `systemctl ${safeAction} ${shellQuote(target)} 2>&1`;
+      const res = await runRemotePrivExec(entry, cmdStr);
       if (res.exit_code !== 0) {
         throw new Error(`systemctl ${safeAction} ${target} failed: ${(res.stderr || res.stdout || '').trim()}`);
       }
