@@ -8,6 +8,7 @@ export interface PortalModalProps {
   children: React.ReactNode;
   backdropClassName?: string;
   className?: string;
+  contentClassName?: string;
   zIndex?: number;
   /**
    * If true, forces the modal to portal directly to document.body desktop-wide,
@@ -40,6 +41,7 @@ export const PortalModal: React.FC<PortalModalProps> = ({
   children,
   backdropClassName = 'bg-black/60 backdrop-blur-sm',
   className = '',
+  contentClassName,
   zIndex,
   globalDesktop = false,
 }) => {
@@ -97,8 +99,10 @@ export const PortalModal: React.FC<PortalModalProps> = ({
     >
       <div 
         className={`${
-          isWindow 
-            ? 'max-h-[96%] max-w-[96%] w-auto' 
+          contentClassName
+            ? contentClassName
+            : isWindow
+            ? 'max-h-[96%] max-w-[96%] w-auto'
             : 'max-h-[94vh] max-w-[96vw]'
         } overflow-y-auto flex flex-col pointer-events-auto scrollbar-thin [&>*]:!max-w-full`}
         onMouseDown={(e) => {

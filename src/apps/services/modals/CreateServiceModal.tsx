@@ -195,8 +195,12 @@ export default function CreateServiceModal({
   };
 
   return (
-    <PortalModal isOpen={isOpen} onClose={onClose}>
-      <div className="bg-[#181a28] border border-white/20 rounded-3xl w-full max-w-5xl max-h-[92vh] flex flex-col shadow-2xl overflow-hidden text-[#cdd6f4]">
+    <PortalModal
+      isOpen={isOpen}
+      onClose={onClose}
+      contentClassName="w-[980px] max-w-[94%] h-[660px] max-h-[92%]"
+    >
+      <div className="bg-[#181a28] border border-white/20 rounded-3xl w-full h-full flex flex-col shadow-2xl overflow-hidden text-[#cdd6f4]">
         {/* Colorful Gradient Title Bar */}
         <div className="bg-gradient-to-r from-[#13172b] via-[#171832] to-[#1f1635] border-b border-white/[0.08] px-5 py-3.5 flex items-center justify-between shrink-0">
           <div className="flex items-center space-x-3">
@@ -261,7 +265,7 @@ export default function CreateServiceModal({
         {/* Main Body */}
         <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
           {/* Left Form: Builder Inputs + Quick Suggestions */}
-          <div className="w-full md:w-1/2 p-5 overflow-y-auto space-y-3.5 border-b md:border-b-0 md:border-r border-white/[0.08] scrollbar-thin text-xs">
+          <div className="w-full md:w-1/2 max-h-[50%] md:max-h-full p-5 overflow-y-auto space-y-3.5 border-b md:border-b-0 md:border-r border-white/[0.08] scrollbar-thin text-xs">
             {errorMessage && (
               <div className="p-3 rounded-2xl bg-rose-500/15 border border-rose-500/30 text-rose-300 flex items-start space-x-2">
                 <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
@@ -456,7 +460,7 @@ export default function CreateServiceModal({
           </div>
 
           {/* Right Preview: Live Monaco Editor + Directive Suggestions */}
-          <div className="w-full md:w-1/2 flex flex-col bg-[#0f111a]">
+          <div className="w-full md:w-1/2 flex-1 md:flex-none min-h-[260px] md:min-h-0 flex flex-col bg-[#0f111a]">
             <div className="bg-[#141624] px-4 py-2 border-b border-white/[0.06] flex items-center justify-between text-xs text-gray-400">
               <span className="font-mono flex items-center space-x-1.5">
                 <FileCode className="w-3.5 h-3.5 text-cyan-400" />
@@ -524,15 +528,25 @@ export default function CreateServiceModal({
               </div>
             )}
 
-            <div className="flex-1 min-h-[220px]">
+            <div className="flex-1 min-h-[260px] w-full relative">
               <Editor
                 height="100%"
+                width="100%"
                 language="ini"
                 theme="vs-dark"
                 value={unitCode}
+                loading={
+                  <div className="w-full h-full flex items-center justify-center text-cyan-300 text-xs font-sans">
+                    Initializing unit preview editor...
+                  </div>
+                }
+                onMount={(editor) => {
+                  requestAnimationFrame(() => editor.layout());
+                  setTimeout(() => editor.layout(), 60);
+                }}
                 onChange={(val) => {
                   setIsCustomCode(true);
-                  setUnitCode(val || '');
+                  setUnitCode(val ?? '');
                 }}
                 options={{
                   fontSize: 12,

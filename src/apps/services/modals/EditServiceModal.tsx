@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import Editor from '@monaco-editor/react';
 import {
   FileCode, Save, RotateCw, Check, X, AlertTriangle, Undo2, Sparkles,
@@ -70,6 +70,9 @@ export default function EditServiceModal({
   const [saveSuccess, setSaveSuccess] = useState<boolean>(false);
   const [isMaximized, setIsMaximized] = useState<boolean>(false);
 
+  const editorRef = useRef<any>(null);
+  const editorContainerRef = useRef<HTMLDivElement>(null);
+
   const isDirty = code !== originalCode;
   const parsedUnit = useMemo(() => parseSystemdUnit(code), [code]);
   const isVendorSystemUnit = /^\/(usr\/)?lib\/systemd\/system\//.test(filePath);
@@ -119,8 +122,9 @@ export default function EditServiceModal({
         if (match) {
           const detectedPath = match[1].trim();
           let content = match[2];
-          if (content.trim() === '__SSHDESKTOP_READ_FALLBACK__') {
-            content = await sftpReadTextFile(activeConnId, detectedPath).catch(() => '');
+          if (content.trim() === '__SSHDESKTOP_READ_FALLBACK__' || !content.trim()) {
+            const fallbackContent = await sftpReadTextFile(activeConnId, detectedPath).catch(() => '');
+            content = fallbackContent || (content.trim() === '__SSHDESKTOP_READ_FALLBACK__' ? '' : content);
           }
           if (!isMounted) return;
           setFilePath(detectedPath);
@@ -303,13 +307,42 @@ export default function EditServiceModal({
     s => suggestionFilter === 'all' || s.category === suggestionFilter
   );
 
+  // Force Monaco layout recalculation when switching to Unit Code tab, maximizing, or resizing
+  useEffect(() => {
+    if (editorMode !== 'code' || isLoading) return;
+    const triggerLayout = () => {
+      requestAnimationFrame(() => {
+        editorRef.current?.layout();
+      });
+    };
+    triggerLayout();
+    const timer = setTimeout(triggerLayout, 80);
+
+    const container = editorContainerRef.current;
+    if (!container || typeof ResizeObserver === 'undefined') {
+      return () => clearTimeout(timer);
+    }
+    const observer = new ResizeObserver(() => triggerLayout());
+    observer.observe(container);
+    return () => {
+      clearTimeout(timer);
+      observer.disconnect();
+    };
+  }, [editorMode, isMaximized, isLoading, statusMessage, validationNotice]);
+
   return (
-    <PortalModal isOpen={Boolean(serviceName)} onClose={onClose}>
+    <PortalModal
+      isOpen={Boolean(serviceName)}
+      onClose={onClose}
+      contentClassName={
+        isMaximized
+          ? 'w-[96%] h-[96%] max-w-[96%] max-h-[96%]'
+          : 'w-[980px] max-w-[94%] h-[660px] max-h-[92%]'
+      }
+    >
       <div
-        className={`bg-[#181a28] border border-white/20 rounded-2xl w-full flex flex-col shadow-2xl overflow-hidden text-[#cdd6f4] relative transition-all duration-150 ${
-          isMaximized
-            ? 'h-full max-h-full max-w-full rounded-none'
-            : 'max-w-5xl h-full max-h-[calc(100%-0.5rem)] sm:max-h-[calc(100%-1rem)]'
+        className={`bg-[#181a28] border border-white/20 w-full h-full flex flex-col shadow-2xl overflow-hidden text-[#cdd6f4] relative transition-all duration-150 ${
+          isMaximized ? 'rounded-xl' : 'rounded-2xl'
         }`}
       >
         {/* Colorful Gradient Title Bar */}
@@ -515,7 +548,7 @@ export default function EditServiceModal({
         )}
 
         {/* Main Workspace: Visual Sections Form OR Monaco Unit Code */}
-        <div className="flex-1 min-h-0 min-w-0 bg-[#0d0f18] relative overflow-hidden">
+        <div className="flex-1 min-h-[280px] min-w-0 bg-[#0d0f18] relative overflow-hidden flex flex-col">
           {isLoading ? (
             <div className="w-full h-full flex flex-col items-center justify-center space-y-3 text-gray-400">
               <RotateCw className="w-6 h-6 animate-spin text-cyan-400" />
@@ -722,13 +755,24 @@ export default function EditServiceModal({
               </div>
             </div>
           ) : (
-            <div className="w-full h-full font-mono text-xs select-text">
+            <div ref={editorContainerRef} className="flex-1 min-h-[280px] w-full h-full font-mono text-xs select-text relative">
               <Editor
                 height="100%"
+                width="100%"
                 language="ini"
                 theme="vs-dark"
                 value={code}
-                onChange={(val) => setCode(val || '')}
+                loading={
+                  <div className="w-full h-full flex items-center justify-center text-cyan-300 text-xs font-sans">
+                    Initializing unit code editor...
+                  </div>
+                }
+                onMount={(editor) => {
+                  editorRef.current = editor;
+                  requestAnimationFrame(() => editor.layout());
+                  setTimeout(() => editor.layout(), 60);
+                }}
+                onChange={(val) => setCode(val ?? '')}
                 options={{
                   fontSize: 12,
                   fontFamily: "'JetBrains Mono', 'Fira Code', 'Menlo', 'Monaco', monospace",

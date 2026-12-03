@@ -79,12 +79,15 @@ WantedBy=multi-user.target
   assert.ok(updated.indexOf('MemoryMax=1G') < updated.indexOf('[Install]'));
 });
 
-test('EditServiceModal stays strictly inside Service Manager and does not open Code Editor', () => {
+test('EditServiceModal stays strictly inside Service Manager and fixes Monaco Unit Code sizing', () => {
   const editSrc = fs.readFileSync(path.resolve('src/apps/services/modals/EditServiceModal.tsx'), 'utf8');
   assert.doesNotMatch(editSrc, /openFileInEditor|openApp\(['"]editor['"]\)|Open in Code Editor/, 'EditServiceModal must NOT redirect to Code Editor');
   assert.match(editSrc, /sftpWriteTextFile/, 'EditServiceModal must save via elevated sftpWriteTextFile');
   assert.match(editSrc, /serviceAction\(.*daemon-reload/, 'EditServiceModal must reload daemon via privileged serviceAction');
   assert.match(editSrc, /onRequestDelete/, 'EditServiceModal must expose service removal trigger');
+  assert.match(editSrc, /contentClassName=/, 'EditServiceModal must pass explicit dimensions via PortalModal contentClassName so Monaco does not collapse to 0px');
+  assert.match(editSrc, /min-h-\[280px\]/, 'EditServiceModal Monaco container must enforce a minimum height');
+  assert.match(editSrc, /ResizeObserver/, 'EditServiceModal must call editor.layout() via ResizeObserver on tab switch / resize');
 });
 
 test('ServiceManager exposes Remove Service actions and uses privileged serviceAction APIs', () => {
