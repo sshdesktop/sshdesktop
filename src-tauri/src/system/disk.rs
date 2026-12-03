@@ -387,25 +387,17 @@ pub async fn disk_mount(
     Ok(format!("Successfully mounted '{}' to '{}'", device, clean_mp))
 }
 
-#[tauri::command]
-pub async fn disk_unmount(
-    state: tauri::State<'_, AppState>,
-    conn_id: String,
-    target: String,
+fn build_disk_unmount_script(
+    clean_target: &str,
     force: bool,
     lazy: bool,
     remove_from_fstab: bool,
-) -> Result<String, String> {
-    let clean_target = target.trim();
-    if !(valid_absolute_path(clean_target) || valid_device_path(clean_target)) {
-        return Err("Unmount target must be an absolute path or valid device identifier.".into());
-    }
-
+) -> String {
     let target_arg = shell_quote(clean_target);
-    let safety_check = format!(
-        r#"TARGET={}
+    let mut umount_cmd = format!(
+        r#"TARGET={target}
 if [ -b "$TARGET" ]; then
-    if [ "{}" = "true" ] || [ "{}" = "true" ]; then
+    if [ "{force}" = "true" ] || [ "{lazy}" = "true" ]; then
         echo "Refusing force/lazy unmount by block-device path; use the exact mountpoint after verifying it is non-critical." >&2
         exit 41
     fi
@@ -419,27 +411,50 @@ case "$MOUNT" in
         exit 40
         ;;
 esac
-"#,
-        target_arg,
-        force,
-        lazy
+umount"#,
+        target = target_arg,
+        force = force,
+        lazy = lazy
     );
-    let mut umount_cmd = format!("{}; umount", safety_check);
     if force {
         umount_cmd.push_str(" -f");
     }
     if lazy {
         umount_cmd.push_str(" -l");
     }
-    umount_cmd.push_str(&format!(" {}", target_arg));
+    umount_cmd.push_str(&format!(" -- {}", target_arg));
 
     if remove_from_fstab {
         let fstab_target_arg = shell_quote(&fstab_escape(clean_target));
         umount_cmd.push_str(&format!(
-            " && (tmp=$(mktemp /etc/fstab.XXXXXX) && trap 'rm -f \"$tmp\"' EXIT && awk -v target={} '$1 != target && $2 != target' /etc/fstab > \"$tmp\" && chmod --reference=/etc/fstab \"$tmp\" && chown --reference=/etc/fstab \"$tmp\" && mv -f -- \"$tmp\" /etc/fstab)",
+            " && if [ -f /etc/fstab ]; then (tmp=$(mktemp /etc/fstab.XXXXXX) && trap 'rm -f \"$tmp\"' EXIT && TARGET_FSTAB={} awk '$1 != ENVIRON[\"TARGET_FSTAB\"] && $2 != ENVIRON[\"TARGET_FSTAB\"]' /etc/fstab > \"$tmp\" && chmod --reference=/etc/fstab \"$tmp\" && chown --reference=/etc/fstab \"$tmp\" && mv -f -- \"$tmp\" /etc/fstab); fi",
             fstab_target_arg
         ));
     }
+
+    umount_cmd
+}
+
+#[tauri::command]
+pub async fn disk_unmount(
+    state: tauri::State<'_, AppState>,
+    conn_id: String,
+    target: String,
+    force: bool,
+    lazy: bool,
+    remove_from_fstab: bool,
+) -> Result<String, String> {
+    let trimmed = target.trim();
+    let clean_target = if !trimmed.is_empty() && trimmed.chars().all(|c| c == '/') {
+        "/"
+    } else {
+        trimmed.trim_end_matches('/')
+    };
+    if !(valid_absolute_path(clean_target) || valid_device_path(clean_target)) {
+        return Err("Unmount target must be an absolute path or valid device identifier.".into());
+    }
+
+    let umount_cmd = build_disk_unmount_script(clean_target, force, lazy, remove_from_fstab);
 
     let (stdout, code) = run_sudo(&state, &conn_id, &umount_cmd).await;
     if code != 0 {
@@ -1530,5 +1545,25 @@ mod tests {
         assert!(!valid_absolute_path("relative/path"));
         assert!(!valid_absolute_path("/mnt/bad\nline"));
         assert_eq!(fstab_escape("/mnt/my data#1"), "/mnt/my\\040data\\0431");
+    }
+
+    #[test]
+    fn disk_unmount_script_has_valid_sh_syntax() {
+        let script = build_disk_unmount_script("/mnt/nvme1n1p1", true, true, true);
+        assert!(
+            !script.lines().any(|line| {
+                let trimmed = line.trim_start();
+                trimmed.starts_with(';') && !trimmed.starts_with(";;")
+            }),
+            "Generated unmount script must never start a line with ';':\n{}",
+            script
+        );
+        assert!(script.contains("esac\numount -f -l -- '/mnt/nvme1n1p1'"));
+        assert!(script.contains("if [ -f /etc/fstab ]; then"));
+        assert!(script.contains("TARGET_FSTAB='/mnt/nvme1n1p1' awk"));
+
+        let simple = build_disk_unmount_script("/mnt/data", false, false, false);
+        assert!(simple.contains("esac\numount -- '/mnt/data'"));
+        assert!(!simple.contains("/etc/fstab"));
     }
 }
