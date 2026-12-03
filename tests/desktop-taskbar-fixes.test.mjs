@@ -156,8 +156,8 @@ test('Window layout & Dock: eliminates left-side gap in maximized/fullscreen win
   assert.equal(leftVisibleArea.left, layout.DEFAULT_DOCK_WIDTH);
 
   const dockSrc = fs.readFileSync(path.join(ROOT, 'src/shell/Dock.tsx'), 'utf8');
-  assert.match(dockSrc, /isLeftDock\s*=\s*dockPosition\s*===\s*'left'/);
-  assert.match(dockSrc, /isLeftDock\s*\?\s*'left-2'\s*:\s*'bottom-2'/);
+  assert.match(dockSrc, /left:\s*\{[\s\S]*containerClass:\s*'left-2'/);
+  assert.match(dockSrc, /bottom:\s*\{[\s\S]*containerClass:\s*'bottom-2'/);
 
   const winSrc = fs.readFileSync(path.join(ROOT, 'src/shell/Window.tsx'), 'utf8');
   const wmSrc = fs.readFileSync(path.join(ROOT, 'src/shell/WindowManager.tsx'), 'utf8');
@@ -165,4 +165,84 @@ test('Window layout & Dock: eliminates left-side gap in maximized/fullscreen win
   assert.match(winSrc, /rndAny\.offsetFromParent\s*=\s*\{\s*left:\s*0,\s*top:\s*0\s*\}/);
   assert.match(winSrc, /rndRef\.current\.updatePosition\(currentPos\)/);
   assert.match(winSrc, /isMaximized[\s\S]*rounded-none border-x-0 border-b-0/);
+});
+
+test('4-Edge Start Bar (Dock): supports left, bottom, right, and top positions across geometry, auto-hide, settings, and context menus', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sshdesktop-dock4-test-'));
+  const layoutOut = path.join(tempDir, 'layout.mjs');
+  const dockOut = path.join(tempDir, 'dock.mjs');
+  const settingsOut = path.join(tempDir, 'settings.mjs');
+
+  await Promise.all([
+    build({
+      entryPoints: [path.join(ROOT, 'src/shell/window-layout-utils.ts')],
+      bundle: true,
+      format: 'esm',
+      platform: 'browser',
+      outfile: layoutOut,
+    }),
+    build({
+      entryPoints: [path.join(ROOT, 'src/shell/dock-utils.ts')],
+      bundle: true,
+      format: 'esm',
+      platform: 'browser',
+      outfile: dockOut,
+    }),
+    build({
+      entryPoints: [path.join(ROOT, 'src/apps/settings/settings-utils.ts')],
+      bundle: true,
+      format: 'esm',
+      platform: 'browser',
+      outfile: settingsOut,
+    }),
+  ]);
+
+  const layout = await import(pathToFileURL(layoutOut).href);
+  const dockUtils = await import(pathToFileURL(dockOut).href);
+  const settingsUtils = await import(pathToFileURL(settingsOut).href);
+
+  // 1. Right dock geometry leaves left=0, top=32, width=1920-68
+  const rightArea = layout.calculateUsableDesktopArea(
+    { w: 1920, h: 1080 },
+    { dockPosition: 'right', autoHideDock: false }
+  );
+  assert.equal(rightArea.left, 0);
+  assert.equal(rightArea.top, layout.DEFAULT_TOPBAR_HEIGHT);
+  assert.equal(rightArea.width, 1920 - layout.DEFAULT_DOCK_WIDTH);
+  assert.equal(rightArea.height, 1080 - layout.DEFAULT_TOPBAR_HEIGHT);
+
+  // 2. Top dock geometry shifts top below Taskbar + Dock (32 + 76 = 108)
+  const topArea = layout.calculateUsableDesktopArea(
+    { w: 1920, h: 1080 },
+    { dockPosition: 'top', autoHideDock: false }
+  );
+  assert.equal(topArea.left, 0);
+  assert.equal(topArea.top, layout.DEFAULT_TOPBAR_HEIGHT + layout.DEFAULT_DOCK_HEIGHT);
+  assert.equal(topArea.width, 1920);
+  assert.equal(topArea.height, 1080 - layout.DEFAULT_TOPBAR_HEIGHT - layout.DEFAULT_DOCK_HEIGHT);
+
+  // 3. Auto-hide hysteresis across all 4 edges
+  assert.equal(dockUtils.clampEdgeAutoHideBoundary(5, 500, 1920, 1080, 'left', false, 32, 14, 110), true);
+  assert.equal(dockUtils.clampEdgeAutoHideBoundary(150, 500, 1920, 1080, 'left', true, 32, 14, 110), false);
+  assert.equal(dockUtils.clampEdgeAutoHideBoundary(1915, 500, 1920, 1080, 'right', false, 32, 14, 110), true);
+  assert.equal(dockUtils.clampEdgeAutoHideBoundary(1850, 500, 1920, 1080, 'right', true, 32, 14, 110), true);
+  assert.equal(dockUtils.clampEdgeAutoHideBoundary(960, 40, 1920, 1080, 'top', false, 32, 14, 110), true);
+  assert.equal(dockUtils.clampEdgeAutoHideBoundary(960, 200, 1920, 1080, 'top', true, 32, 14, 110), false);
+  assert.equal(dockUtils.clampEdgeAutoHideBoundary(960, 1072, 1920, 1080, 'bottom', false, 32, 14, 110), true);
+
+  // 4. Backup settings validator preserves all 4 dockPosition values
+  for (const pos of ['left', 'bottom', 'right', 'top']) {
+    const validated = settingsUtils.validateSettingsBackupPayload({ settings: { dockPosition: pos } });
+    assert.equal(validated.valid, true);
+    assert.equal(validated.cleanData.settings.dockPosition, pos);
+  }
+
+  // 5. UI components expose all 4 edges cleanly
+  const dockSrc = fs.readFileSync(path.join(ROOT, 'src/shell/Dock.tsx'), 'utf8');
+  const settingsUiSrc = fs.readFileSync(path.join(ROOT, 'src/apps/settings/AppSettings.tsx'), 'utf8');
+  const ctxMenuSrc = fs.readFileSync(path.join(ROOT, 'src/shell/desktop/DesktopContextMenu.tsx'), 'utf8');
+  assert.match(dockSrc, /DOCK_EDGE_CONFIG/);
+  assert.match(dockSrc, /Start Bar Position/);
+  assert.match(settingsUiSrc, /Start Bar \(Dock\) Screen Position/);
+  assert.match(ctxMenuSrc, /Start Bar Position/);
 });

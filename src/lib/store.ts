@@ -991,7 +991,7 @@ interface SettingsState {
   theme: 'dark' | 'light' | 'auto';
   accentColor: string;
   terminalFontSize: number;
-  dockPosition: 'bottom' | 'left';
+  dockPosition: 'bottom' | 'left' | 'right' | 'top';
   showHiddenFiles: boolean;
   pollingInterval: number;
   wallpaper: string;
@@ -1106,6 +1106,9 @@ export const useSettingsStore = create<SettingsState>()(
       }),
       updateSettings: (newSettings) => set((state) => {
         const next = { ...state, ...newSettings };
+        if (!['bottom', 'left', 'right', 'top'].includes(next.dockPosition)) {
+          next.dockPosition = 'bottom';
+        }
         const safePinned = next.pinnedApps ? validatePinnedDockApps(next.pinnedApps).pinned : state.pinnedApps;
         next.pinnedApps = safePinned;
         settingsSave({
@@ -1134,7 +1137,9 @@ export const useSettingsStore = create<SettingsState>()(
               theme: (saved.theme as any) || state.theme,
               accentColor: saved.accent_color || state.accentColor,
               terminalFontSize: saved.terminal_font_size || state.terminalFontSize,
-              dockPosition: (saved.dock_position as any) || state.dockPosition,
+              dockPosition: (['bottom', 'left', 'right', 'top'].includes(saved.dock_position)
+                ? saved.dock_position
+                : state.dockPosition) as any,
               showHiddenFiles: saved.show_hidden_files !== undefined ? saved.show_hidden_files : state.showHiddenFiles,
               pollingInterval: saved.polling_interval_ms ? Math.round(saved.polling_interval_ms / 1000) : state.pollingInterval,
               wallpaper: saved.wallpaper || state.wallpaper,

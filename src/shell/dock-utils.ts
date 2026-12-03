@@ -245,6 +245,47 @@ export function clampAutoHideBoundary(
 }
 
 /**
+ * Evaluates auto-hide Start Bar (Dock) visibility with hysteresis for all 4 screen edges:
+ * 'bottom', 'left', 'right', and 'top' (anchored cleanly below the top taskbar).
+ */
+export function clampEdgeAutoHideBoundary(
+  mouseX: number,
+  mouseY: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  dockPosition: 'bottom' | 'left' | 'right' | 'top',
+  isCurrentlyVisible: boolean,
+  topBarHeight = 32,
+  triggerDistance = 14,
+  exitDistance = 110
+): boolean {
+  if (
+    !Number.isFinite(mouseX) ||
+    !Number.isFinite(mouseY) ||
+    !Number.isFinite(viewportWidth) ||
+    !Number.isFinite(viewportHeight) ||
+    viewportWidth <= 0 ||
+    viewportHeight <= 0
+  ) {
+    return false;
+  }
+
+  let distFromEdge = 0;
+  if (dockPosition === 'bottom') {
+    distFromEdge = viewportHeight - mouseY;
+  } else if (dockPosition === 'top') {
+    distFromEdge = mouseY - topBarHeight;
+  } else if (dockPosition === 'left') {
+    distFromEdge = mouseX;
+  } else if (dockPosition === 'right') {
+    distFromEdge = viewportWidth - mouseX;
+  }
+
+  const threshold = isCurrentlyVisible ? exitDistance : triggerDistance;
+  return distFromEdge >= 0 && distFromEdge <= threshold;
+}
+
+/**
  * Clamps and formats live CPU / Memory telemetry percentages safely.
  * Replaces NaN or invalid numbers with 0, and bounds between 0 and 100.
  */

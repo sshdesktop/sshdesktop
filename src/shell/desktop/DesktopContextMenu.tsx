@@ -68,7 +68,7 @@ export default function DesktopContextMenu({
   onToggleGridSnap,
   onAutoArrange,
 }: DesktopContextMenuProps) {
-  const { theme, updateSettings, desktopIconSize, autoHideDock } = useSettingsStore();
+  const { theme, updateSettings, desktopIconSize, autoHideDock, dockPosition } = useSettingsStore();
   const { clipboard, setClipboard } = useFileClipboardStore();
   const menuRef = useRef<HTMLDivElement | null>(null);
 
@@ -190,6 +190,29 @@ export default function DesktopContextMenu({
               }`}
             >
               {size}
+            </button>
+          ))}
+        </div>
+
+        {/* Start Bar (Dock) Position Switcher */}
+        <div className={`px-3.5 py-1 mt-1 text-[10px] font-semibold uppercase tracking-wider ${isLight ? 'text-slate-500' : 'text-gray-400'}`}>
+          Start Bar Position
+        </div>
+        <div className={`flex items-center space-x-1 px-2 py-1 mx-1 rounded-lg ${isLight ? 'bg-slate-100' : 'bg-white/[0.04]'}`}>
+          {(['left', 'bottom', 'right', 'top'] as const).map(pos => (
+            <button
+              key={pos}
+              type="button"
+              onClick={() => { updateSettings({ dockPosition: pos }); onClose(); }}
+              className={`flex-1 py-1 rounded text-[10px] font-medium capitalize transition-colors cursor-pointer ${
+                dockPosition === pos
+                  ? 'bg-blue-600 text-white font-bold shadow-sm'
+                  : isLight
+                  ? 'text-slate-600 hover:text-slate-900 hover:bg-slate-200'
+                  : 'text-gray-300 hover:text-white hover:bg-white/10'
+              }`}
+            >
+              {pos}
             </button>
           ))}
         </div>

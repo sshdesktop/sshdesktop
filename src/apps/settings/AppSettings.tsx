@@ -2199,23 +2199,41 @@ export default function AppSettings() {
               </div>
 
               <div className="bg-[#1e1e2e]/90 border border-white/10 rounded-2xl divide-y divide-white/5 shadow-xl backdrop-blur-md overflow-hidden">
-                <div className="p-4 flex items-center justify-between">
+                <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div>
-                    <span className="text-xs font-semibold text-white block">Dock Screen Position</span>
-                    <span className="text-[11px] text-gray-400">Screen edge where application dock is docked</span>
+                    <span className="text-xs font-semibold text-white block">Start Bar (Dock) Screen Position</span>
+                    <span className="text-[11px] text-gray-400">Choose which screen edge hosts the Start Bar & app switcher</span>
                   </div>
-                  <div className="flex bg-[#12121e] p-1 rounded-xl border border-white/10 text-xs">
-                    {(['bottom', 'left'] as const).map(pos => (
-                      <button
-                        key={pos}
-                        onClick={() => updateSettings({ dockPosition: pos })}
-                        className={`px-3 py-1 rounded-lg capitalize transition-all ${
-                          dockPosition === pos ? 'bg-blue-600 text-white font-semibold' : 'text-gray-400 hover:text-white'
-                        }`}
-                      >
-                        {pos}
-                      </button>
-                    ))}
+                  <div className="grid grid-cols-4 gap-1.5 bg-[#12121e] p-1.5 rounded-xl border border-white/10 text-xs">
+                    {([
+                      { id: 'left', label: 'Left', barClass: 'left-1 top-1.5 bottom-1.5 w-1' },
+                      { id: 'bottom', label: 'Bottom', barClass: 'bottom-1 left-1.5 right-1.5 h-1' },
+                      { id: 'right', label: 'Right', barClass: 'right-1 top-1.5 bottom-1.5 w-1' },
+                      { id: 'top', label: 'Top', barClass: 'top-1.5 left-1.5 right-1.5 h-1' },
+                    ] as const).map(pos => {
+                      const active = dockPosition === pos.id;
+                      return (
+                        <button
+                          key={pos.id}
+                          type="button"
+                          onClick={() => updateSettings({ dockPosition: pos.id })}
+                          className={`px-2.5 py-1.5 rounded-lg capitalize transition-all flex flex-col items-center space-y-1 cursor-pointer ${
+                            active
+                              ? 'bg-blue-600 text-white font-semibold shadow-md'
+                              : 'text-gray-400 hover:text-white hover:bg-white/5'
+                          }`}
+                        >
+                          <div className={`w-7 h-4.5 rounded border relative ${
+                            active ? 'border-white/60 bg-white/10' : 'border-white/20 bg-black/30'
+                          }`}>
+                            <span className={`absolute rounded-full ${pos.barClass} ${
+                              active ? 'bg-white' : 'bg-blue-400/70'
+                            }`} />
+                          </div>
+                          <span className="text-[10px] leading-none">{pos.label}</span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 
@@ -2235,7 +2253,9 @@ export default function AppSettings() {
                 <div className="p-4 flex items-center justify-between">
                   <div>
                     <span className="text-xs font-semibold text-white block">Auto-Hide Dock (Start Bar)</span>
-                    <span className="text-[11px] text-gray-400">Automatically hide dock until mouse hovers bottom edge</span>
+                    <span className="text-[11px] text-gray-400">
+                      Automatically hide Start Bar until cursor hovers the {dockPosition} edge
+                    </span>
                   </div>
                   <button
                     onClick={() => updateSettings({ autoHideDock: !autoHideDock })}

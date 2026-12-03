@@ -6,7 +6,7 @@ export interface ServerSettingsPayload {
   theme: string;
   accentColor: string;
   wallpaper: string;
-  dockPosition: 'left' | 'right' | 'bottom';
+  dockPosition: 'left' | 'right' | 'bottom' | 'top';
   autoHideDock: boolean;
   terminalFontSize: number;
   desktopIconSize: 'small' | 'medium' | 'large';
@@ -169,7 +169,9 @@ export function restoreSettingsToStore(payload: Partial<ServerSettingsPayload>):
   if (payload.theme) updates.theme = payload.theme;
   if (payload.accentColor) updates.accentColor = payload.accentColor;
   if (payload.wallpaper) updates.wallpaper = payload.wallpaper;
-  if (payload.dockPosition) updates.dockPosition = payload.dockPosition;
+  if (payload.dockPosition && ['left', 'right', 'bottom', 'top'].includes(payload.dockPosition)) {
+    updates.dockPosition = payload.dockPosition;
+  }
   if (payload.autoHideDock !== undefined) updates.autoHideDock = payload.autoHideDock;
   if (payload.terminalFontSize) updates.terminalFontSize = payload.terminalFontSize;
   if (payload.desktopIconSize) updates.desktopIconSize = payload.desktopIconSize;

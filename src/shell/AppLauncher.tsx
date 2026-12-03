@@ -77,7 +77,7 @@ export default function AppLauncher({ onClose }: { onClose: () => void }) {
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
-      className="fixed inset-0 z-[99999] bg-black/75 backdrop-blur-3xl flex flex-col items-center pt-14 pb-12 px-6 overflow-y-auto select-none"
+      className="fixed inset-0 z-[1000000] bg-black/75 backdrop-blur-3xl flex flex-col items-center pt-14 pb-12 px-6 overflow-y-auto select-none"
       onClick={onClose}
     >
       {/* Top Search Bar & Category Pills */}

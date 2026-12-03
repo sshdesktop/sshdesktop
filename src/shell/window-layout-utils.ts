@@ -17,9 +17,11 @@ export interface UsableDesktopArea {
   bottom: number;
 }
 
+export type DockPosition = 'bottom' | 'left' | 'right' | 'top';
+
 export interface DesktopGeometryConfig {
   topBarHeight?: number;
-  dockPosition?: 'bottom' | 'left';
+  dockPosition?: DockPosition;
   dockHeight?: number;
   dockWidth?: number;
   autoHideDock?: boolean;
@@ -74,24 +76,31 @@ export function calculateUsableDesktopArea(
 ): UsableDesktopArea {
   const topBarH = config.topBarHeight ?? DEFAULT_TOPBAR_HEIGHT;
   const isAutoHide = Boolean(config.autoHideDock);
-  const dockPos = config.dockPosition || 'bottom';
+  const dockPos: DockPosition = config.dockPosition || 'bottom';
 
   let left = 0;
   let top = topBarH;
   let bottomDockReservation = 0;
+  let topDockReservation = 0;
   let leftDockReservation = 0;
+  let rightDockReservation = 0;
 
   if (!isAutoHide) {
     if (dockPos === 'bottom') {
       bottomDockReservation = config.dockHeight ?? DEFAULT_DOCK_HEIGHT;
+    } else if (dockPos === 'top') {
+      topDockReservation = config.dockHeight ?? DEFAULT_DOCK_HEIGHT;
+      top = topBarH + topDockReservation;
     } else if (dockPos === 'left') {
       leftDockReservation = config.dockWidth ?? DEFAULT_DOCK_WIDTH;
       left = leftDockReservation;
+    } else if (dockPos === 'right') {
+      rightDockReservation = config.dockWidth ?? DEFAULT_DOCK_WIDTH;
     }
   }
 
-  const width = Math.max(300, viewport.w - leftDockReservation);
-  const height = Math.max(200, viewport.h - topBarH - bottomDockReservation);
+  const width = Math.max(300, viewport.w - leftDockReservation - rightDockReservation);
+  const height = Math.max(200, viewport.h - topBarH - topDockReservation - bottomDockReservation);
 
   return {
     top,

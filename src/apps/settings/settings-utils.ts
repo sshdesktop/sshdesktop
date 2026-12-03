@@ -8,7 +8,7 @@ export interface DefaultDesktopSettings {
   theme: 'dark' | 'light' | 'auto';
   accentColor: string;
   wallpaper: string;
-  dockPosition: 'bottom' | 'left';
+  dockPosition: 'bottom' | 'left' | 'right' | 'top';
   terminalFontSize: number;
   desktopIconSize: 'small' | 'medium' | 'large';
   showHiddenFiles: boolean;
@@ -194,7 +194,7 @@ export function validateSettingsBackupPayload(data: unknown): SettingsValidation
       theme: typeof s.theme === 'string' ? s.theme : 'dark',
       accentColor: typeof s.accentColor === 'string' ? s.accentColor : '#89B4FA',
       wallpaper: typeof s.wallpaper === 'string' ? s.wallpaper : 'sonoma',
-      dockPosition: ['bottom', 'left'].includes(s.dockPosition) ? s.dockPosition : 'bottom',
+      dockPosition: ['bottom', 'left', 'right', 'top'].includes(s.dockPosition) ? s.dockPosition : 'bottom',
       terminalFontSize: typeof s.terminalFontSize === 'number' && s.terminalFontSize >= 8 && s.terminalFontSize <= 32 ? s.terminalFontSize : 14,
       desktopIconSize: ['small', 'medium', 'large'].includes(s.desktopIconSize) ? s.desktopIconSize : 'medium',
       showHiddenFiles: Boolean(s.showHiddenFiles),

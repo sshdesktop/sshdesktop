@@ -80,6 +80,16 @@ export default function Window({
     return () => window.removeEventListener('resize', handleResize);
   }, [isFixedLayout, win.minimized, win.x, win.y, win.width, win.height, autoHideDock, dockPosition, win.id, updatePosition]);
 
+  // Re-clamp floating window coordinates whenever dock position or auto-hide changes
+  useEffect(() => {
+    if (isFixedLayout || win.minimized) return;
+    const usableArea = calculateUsableDesktopArea(viewport, { autoHideDock, dockPosition });
+    const { x: clampedX, y: clampedY } = clampWindowCoordinates(win.x, win.y, win.width, win.height, usableArea);
+    if (clampedX !== win.x || clampedY !== win.y) {
+      updatePosition(win.id, clampedX, clampedY);
+    }
+  }, [dockPosition, autoHideDock]);
+
   // Listen for Escape to exit full screen
   useEffect(() => {
     if (!win.focused || !isFullScreen) return;
