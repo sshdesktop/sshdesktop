@@ -22,7 +22,8 @@ export default function Dock({
 }) {
   const { openApp, windows, launchingAppId } = useWindowManager();
   const { minimizeWindow, restoreWindow, focusWindow, bringToFront, closeWindow } = useWindowStore();
-  const { autoHideDock, theme, pinnedApps, togglePinApp } = useSettingsStore();
+  const { autoHideDock, dockPosition, theme, pinnedApps, togglePinApp } = useSettingsStore();
+  const isLeftDock = dockPosition === 'left';
   
   const [isHovered, setIsHovered] = useState(false);
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
@@ -52,7 +53,11 @@ export default function Dock({
     }
 
     const handleMouseMove = (e: MouseEvent) => {
-      const nextVisible = clampAutoHideBoundary(e.clientY, window.innerHeight, isHovered, 14, 110);
+      const nextVisible = isLeftDock
+        ? isHovered
+          ? e.clientX <= 110
+          : e.clientX <= 14
+        : clampAutoHideBoundary(e.clientY, window.innerHeight, isHovered, 14, 110);
       if (nextVisible !== isHovered) {
         setIsHovered(nextVisible);
       }
@@ -60,7 +65,7 @@ export default function Dock({
 
     window.addEventListener('mousemove', handleMouseMove);
     return () => window.removeEventListener('mousemove', handleMouseMove);
-  }, [autoHideDock, isHovered]);
+  }, [autoHideDock, isLeftDock, isHovered]);
 
   // Click on dock icon: if focused -> minimize! If minimized/background -> restore & focus! If unopened -> open!
   const handleDockItemClick = (appId: string, appLabel: string) => {
@@ -98,32 +103,49 @@ export default function Dock({
 
   return (
     <>
-      {/* Auto-Hide Hover Trigger Area at bottom edge of screen */}
+      {/* Auto-Hide Hover Trigger Area at bottom or left edge of screen */}
       {autoHideDock && (
-        <div 
+        <div
           onMouseEnter={() => setIsHovered(true)}
-          className="fixed bottom-0 left-0 right-0 h-3 z-[999997] pointer-events-auto"
+          className={
+            isLeftDock
+              ? 'fixed top-8 left-0 bottom-0 w-3 z-[999997] pointer-events-auto'
+              : 'fixed bottom-0 left-0 right-0 h-3 z-[999997] pointer-events-auto'
+          }
         />
       )}
 
-      {/* Dock Container - Centered */}
-      <div 
+      {/* Dock Container - Centered on bottom or left edge */}
+      <div
         onMouseEnter={() => setIsHovered(true)}
         onMouseLeave={() => {
           setHoveredIndex(null);
           if (autoHideDock) setIsHovered(false);
         }}
-        className="fixed bottom-2 z-[999998] pointer-events-auto transition-transform duration-300 ease-out overflow-visible"
-        style={{
-          left: '50%',
-          transform: `translateX(-50%) translateY(${isDockVisible ? '0' : 'calc(100% + 24px)'})`,
-        }}
+        className={`fixed z-[999998] pointer-events-auto transition-transform duration-300 ease-out overflow-visible ${
+          isLeftDock ? 'left-2' : 'bottom-2'
+        }`}
+        style={
+          isLeftDock
+            ? {
+                top: 'calc(50% + 16px)',
+                transform: `translateY(-50%) translateX(${isDockVisible ? '0' : 'calc(-100% - 24px)'})`,
+              }
+            : {
+                left: '50%',
+                transform: `translateX(-50%) translateY(${isDockVisible ? '0' : 'calc(100% + 24px)'})`,
+              }
+        }
       >
         <motion.div
-          initial={{ y: 80, opacity: 0 }}
-          animate={{ y: 0, opacity: 1 }}
+          initial={isLeftDock ? { x: -80, opacity: 0 } : { y: 80, opacity: 0 }}
+          animate={{ x: 0, y: 0, opacity: 1 }}
           transition={{ type: 'spring', damping: 22, stiffness: 280 }}
-          className={`dock-bar backdrop-blur-3xl rounded-[20px] px-2 py-1.5 flex items-end space-x-1 border shadow-2xl transition-all max-w-[calc(100vw-24px)] flex-nowrap overflow-visible ${
+          className={`dock-bar backdrop-blur-3xl rounded-[20px] flex border shadow-2xl transition-all flex-nowrap overflow-visible ${
+            isLeftDock
+              ? 'flex-col items-center space-y-1 py-2 px-1.5 max-h-[calc(100vh-52px)]'
+              : 'items-end space-x-1 px-2 py-1.5 max-w-[calc(100vw-24px)]'
+          } ${
             isLight
               ? 'bg-white/75 border-black/10 text-slate-800 shadow-[0_20px_50px_rgba(0,0,0,0.15)] ring-1 ring-black/5'
               : 'bg-black/40 border-white/20 text-white shadow-[0_25px_50px_rgba(0,0,0,0.6),inset_0_1px_1px_rgba(255,255,255,0.3)] ring-1 ring-black/10'
@@ -132,7 +154,7 @@ export default function Dock({
           {/* 1st: START / Launchpad Button */}
           <div
             onMouseEnter={() => setHoveredIndex(0)}
-            className="flex flex-col items-center justify-end"
+            className={isLeftDock ? 'flex flex-row items-center' : 'flex flex-col items-center justify-end'}
           >
             <DockSquircleItem
               icon={Rocket}
@@ -143,12 +165,17 @@ export default function Dock({
               yOffset={startYOffset}
               onClick={onToggleLauncher}
               isLight={isLight}
+              isLeftDock={isLeftDock}
             />
           </div>
-          
+
           {/* Separator between Start and Software */}
-          <div className={`w-px h-6 mx-0.5 self-center ${isLight ? 'bg-black/10' : 'bg-white/15'}`} />
-          
+          <div
+            className={`${
+              isLeftDock ? 'h-px w-6 my-0.5' : 'w-px h-6 mx-0.5'
+            } self-center ${isLight ? 'bg-black/10' : 'bg-white/15'}`}
+          />
+
           {/* 2nd: Software Applications (Pinned + Unpinned Running) */}
           {resolvedApps.map((app, idx) => {
             const itemIndex = idx + 1;
@@ -159,7 +186,7 @@ export default function Dock({
               <div
                 key={app.id}
                 onMouseEnter={() => setHoveredIndex(itemIndex)}
-                className="flex flex-col items-center justify-end"
+                className={isLeftDock ? 'flex flex-row items-center' : 'flex flex-col items-center justify-end'}
               >
                 <DockSquircleItem
                   icon={app.icon}
@@ -177,24 +204,29 @@ export default function Dock({
                   onContextMenu={(e) => {
                     e.preventDefault();
                     setContextMenu({
-                      x: e.clientX,
-                      y: e.clientY - 140,
+                      x: isLeftDock ? e.clientX + 12 : e.clientX,
+                      y: isLeftDock ? e.clientY : e.clientY - 140,
                       item: app,
                     });
                   }}
                   isLight={isLight}
+                  isLeftDock={isLeftDock}
                 />
               </div>
             );
           })}
 
           {/* Separator */}
-          <div className={`w-px h-6 mx-0.5 self-center ${isLight ? 'bg-black/10' : 'bg-white/15'}`} />
+          <div
+            className={`${
+              isLeftDock ? 'h-px w-6 my-0.5' : 'w-px h-6 mx-0.5'
+            } self-center ${isLight ? 'bg-black/10' : 'bg-white/15'}`}
+          />
 
           {/* System Settings */}
           <div
             onMouseEnter={() => setHoveredIndex(settingsIndex)}
-            className="flex flex-col items-center justify-end"
+            className={isLeftDock ? 'flex flex-row items-center' : 'flex flex-col items-center justify-end'}
           >
             <DockSquircleItem
               icon={Settings}
@@ -212,8 +244,8 @@ export default function Dock({
               onContextMenu={(e) => {
                 e.preventDefault();
                 setContextMenu({
-                  x: e.clientX,
-                  y: e.clientY - 120,
+                  x: isLeftDock ? e.clientX + 12 : e.clientX,
+                  y: isLeftDock ? e.clientY : e.clientY - 120,
                   item: {
                     id: 'settings',
                     label: 'System Settings',
@@ -229,6 +261,7 @@ export default function Dock({
                 });
               }}
               isLight={isLight}
+              isLeftDock={isLeftDock}
             />
           </div>
         </motion.div>
@@ -353,7 +386,8 @@ function DockSquircleItem({
   isLaunching, 
   onClick, 
   onContextMenu,
-  isLight 
+  isLight,
+  isLeftDock = false,
 }: { 
   icon: React.ElementType; 
   label: string; 
@@ -368,20 +402,29 @@ function DockSquircleItem({
   isLaunching?: boolean; 
   onClick: () => void; 
   onContextMenu?: (e: React.MouseEvent) => void;
-  isLight?: boolean; 
+  isLight?: boolean;
+  isLeftDock?: boolean;
 }) {
   return (
-    <div className="relative group flex flex-col items-center justify-end shrink-0 hover:z-30 z-10 origin-bottom">
+    <div
+      className={`relative group flex shrink-0 hover:z-30 z-10 ${
+        isLeftDock ? 'flex-row-reverse items-center origin-left' : 'flex-col items-center justify-end origin-bottom'
+      }`}
+    >
       <motion.button
-        animate={{ scale, y: yOffset }}
+        animate={
+          isLeftDock
+            ? { scale: 1 + (scale - 1) * 0.6, x: -yOffset * 0.45 }
+            : { scale, y: yOffset }
+        }
         transition={{ type: 'spring', stiffness: 450, damping: 25 }}
         whileTap={{ scale: 0.92 }}
         onClick={onClick}
         onContextMenu={onContextMenu}
         aria-label={label}
-        className={`relative p-0.5 rounded-xl flex flex-col items-center justify-center cursor-pointer select-none origin-bottom focus:outline-none ${
-          isLaunching ? 'animate-dock-bounce' : ''
-        }`}
+        className={`relative p-0.5 rounded-xl flex flex-col items-center justify-center cursor-pointer select-none focus:outline-none ${
+          isLeftDock ? 'origin-left' : 'origin-bottom'
+        } ${isLaunching ? 'animate-dock-bounce' : ''}`}
       >
         {/* Authentic macOS Squircle Tile */}
         <div 
@@ -401,7 +444,9 @@ function DockSquircleItem({
         )}
 
         {/* Tooltip */}
-        <span className={`absolute -top-10 backdrop-blur-xl text-xs font-medium px-2.5 py-1 rounded-lg opacity-0 group-hover:opacity-100 whitespace-nowrap pointer-events-none transition-opacity duration-150 shadow-2xl font-sans z-50 ${
+        <span className={`absolute ${
+          isLeftDock ? 'left-12 top-1/2 -translate-y-1/2' : '-top-10'
+        } backdrop-blur-xl text-xs font-medium px-2.5 py-1 rounded-lg opacity-0 group-hover:opacity-100 whitespace-nowrap pointer-events-none transition-opacity duration-150 shadow-2xl font-sans z-50 ${
           isLight 
             ? 'bg-white/95 text-slate-900 border border-black/10 shadow-lg' 
             : 'bg-[#1e1e2e]/95 text-white border border-white/15'
@@ -410,8 +455,12 @@ function DockSquircleItem({
         </span>
       </motion.button>
 
-      {/* Indicator Dot Tray (Fixed at dock bottom shelf, doesn't jump on hover) */}
-      <div className="h-1.5 flex items-center justify-center mt-0.5 pointer-events-none">
+      {/* Indicator Dot Tray (Fixed at dock shelf, doesn't jump on hover) */}
+      <div
+        className={`${
+          isLeftDock ? 'w-1.5 mr-0.5' : 'h-1.5 mt-0.5'
+        } flex items-center justify-center pointer-events-none`}
+      >
         {isActive && (
           <motion.span
             initial={{ scale: 0 }}

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useMemo } from 'react';
 import { Rnd } from 'react-rnd';
 import { useWindowStore, useSettingsStore } from '../lib/store';
 import { WindowState } from '../lib/types';
@@ -15,7 +15,15 @@ import {
 } from './window-layout-utils';
 import { WindowContext } from './WindowContext';
 
-export default function Window({ window: win, children }: { window: WindowState; children: React.ReactNode }) {
+export default function Window({
+  window: win,
+  isServerActive = true,
+  children,
+}: {
+  window: WindowState;
+  isServerActive?: boolean;
+  children: React.ReactNode;
+}) {
   const { 
     focusWindow, closeWindow, minimizeWindow, maximizeWindow, 
     snapWindow, toggleFullscreen, updatePosition, updateSize, bringToFront,
@@ -29,6 +37,7 @@ export default function Window({ window: win, children }: { window: WindowState;
   const [showSnapMenu, setShowSnapMenu] = useState(false);
   const snapMenuTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dragStartPos = useRef<{ x: number; y: number } | null>(null);
+  const rndRef = useRef<Rnd | null>(null);
 
   // Modal portal container for window-scoped dialogs
   const [modalContainer, setModalContainer] = useState<HTMLDivElement | null>(null);
@@ -104,6 +113,26 @@ export default function Window({ window: win, children }: { window: WindowState;
     currentPos = { x: maxBounds.x, y: maxBounds.y };
   }
 
+  // Prevent react-rnd offsetFromParent drift (e.g. if mounted while hidden via display:none
+  // or minimized, or when toggling maximize/fullscreen across viewport/dock updates).
+  useLayoutEffect(() => {
+    if (!isServerActive || win.minimized || !rndRef.current) return;
+    const rndAny = rndRef.current as any;
+    rndAny.offsetFromParent = { left: 0, top: 0 };
+    rndRef.current.updatePosition(currentPos);
+    rndRef.current.updateSize(currentSize);
+  }, [
+    isServerActive,
+    win.minimized,
+    isFullScreen,
+    isMaximized,
+    win.snapState,
+    currentPos.x,
+    currentPos.y,
+    currentSize.width,
+    currentSize.height,
+  ]);
+
   const [snapPreview, setSnapPreview] = useState<'none' | 'maximize' | 'left' | 'right' | 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right'>('none');
 
   useEffect(() => {
@@ -146,6 +175,7 @@ export default function Window({ window: win, children }: { window: WindowState;
       )}
 
       <Rnd
+        ref={rndRef}
         data-window="true"
         size={currentSize}
         position={currentPos}
@@ -249,6 +279,9 @@ export default function Window({ window: win, children }: { window: WindowState;
         }}
         className={`absolute window-shell select-none ${win.minimized ? 'pointer-events-none' : 'pointer-events-auto'}`}
         style={{ 
+          top: 0,
+          left: 0,
+          margin: 0,
           zIndex: isFullScreen ? 1000001 : Math.max(win.zIndex || 100, 100),
           display: win.minimized ? 'none' : 'block'
         }}
@@ -263,7 +296,11 @@ export default function Window({ window: win, children }: { window: WindowState;
           transition={{ duration: 0.15, ease: 'easeOut' }}
           style={{ transform: 'translate3d(0, 0, 0)' }}
           className={`window-inner-frame relative w-full h-full flex flex-col min-w-0 min-h-0 backdrop-blur-3xl overflow-hidden transition-all duration-200 border ${
-            isFullScreen ? 'rounded-none border-none' : 'rounded-2xl'
+            isFullScreen
+              ? 'rounded-none border-none'
+              : isMaximized
+              ? 'rounded-none border-x-0 border-b-0'
+              : 'rounded-2xl'
           } ${
             isLight
               ? win.focused

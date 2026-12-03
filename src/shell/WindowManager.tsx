@@ -152,7 +152,7 @@ export default function WindowManager() {
             key={win.id} 
             style={{ display: isCurrentServer ? 'contents' : 'none' }}
           >
-            <Window window={win}>
+            <Window window={win} isServerActive={isCurrentServer}>
               <AppErrorBoundary appId={win.appId}>
                 <Suspense fallback={<AppLoader />}>
                   <AppComp />
