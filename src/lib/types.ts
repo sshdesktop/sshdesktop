@@ -66,6 +66,7 @@ export interface UserPrivilegeInfo {
   is_root: boolean;
   has_sudo: boolean;
   sudo_type: 'root' | 'passwordless' | 'password' | 'none';
+  sudo_verified?: boolean;
   groups: string[];
 }
 

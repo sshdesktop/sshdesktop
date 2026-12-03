@@ -11,7 +11,7 @@ import {
 import { useConnectionStore, useSettingsStore, useWindowStore, useTelemetryStore, useNotificationStore } from '../lib/store';
 import { useWindowManager } from '../lib/hooks/useWindowManager';
 import { useUserPrivilege, triggerSudoAuthModal } from '../lib/permissions';
-import { pickKeyFile } from '../lib/tauri-bridge';
+import { pickKeyFile, sshConfigSaveHost } from '../lib/tauri-bridge';
 import { SshDesktopLogo } from '../components/SshDesktopLogo';
 import { MainWindowControls } from '../components/MainWindowControls';
 import OnboardingGuideModal from '../components/OnboardingGuideModal';
@@ -74,7 +74,16 @@ export default function Taskbar({
   const notifications = useNotificationStore(s => s.notifications);
   const unreadAlertsCount = notifications.filter(n => !n.read).length;
   const { openApp } = useWindowManager();
-  const { isRoot, hasSudo, isSudoAuthenticated, username: loggedInUsername } = useUserPrivilege();
+  const {
+    isRoot,
+    hasSudo,
+    sudoType,
+    isSudoAuthenticated,
+    isDeactivated,
+    deactivateSudo,
+    activateSudo,
+    username: loggedInUsername,
+  } = useUserPrivilege();
 
   const [time, setTime] = useState('');
   const [showAppleMenu, setShowAppleMenu] = useState(false);
@@ -117,6 +126,9 @@ export default function Taskbar({
     privateKeyPath: '',
     keepalive_interval_sec: 15,
     proxy_jump: '',
+    group: 'Servers',
+    tags: '',
+    saveToSshConfig: true,
   });
 
   const cpuUsage = useTelemetryStore(s => s.cpu);
@@ -228,24 +240,37 @@ export default function Taskbar({
     setIsConnecting(true);
     setConnectError(null);
     try {
-      const isFilePath = (str?: string) => str && !str.includes('\n') && (str.includes('/') || str.includes('\\') || str.endsWith('.pem'));
+      const cleanHost = newServerForm.host.trim();
+      const cleanUser = newServerForm.username.trim();
+      const cleanPort = Number(newServerForm.port) || 22;
+      const cleanName = newServerForm.name.trim() || `${cleanUser}@${cleanHost}`;
+      const cleanGroup = newServerForm.group.trim() || 'Servers';
+      const parsedTags = newServerForm.tags
+        .split(',')
+        .map(t => t.trim())
+        .filter(Boolean);
+      const cleanTags = parsedTags.length > 0 ? parsedTags : ['Linux', 'SSH Desktop'];
+      const cleanKeepalive = Number(newServerForm.keepalive_interval_sec) || 15;
+      const cleanProxyJump = newServerForm.proxy_jump.trim() || undefined;
+      const isFilePath = (str?: string) =>
+        Boolean(str && !str.includes('\n') && (str.includes('/') || str.includes('\\') || str.endsWith('.pem')));
       const targetId = `server-${Date.now()}`;
       const effectiveKey = newServerForm.privateKeyPath || uploadedKeyFile?.content;
       const targetConfig: any = {
         id: targetId,
-        name: newServerForm.name.trim() || `${newServerForm.username.trim()}@${newServerForm.host.trim()}`,
-        host: newServerForm.host.trim(),
-        port: Number(newServerForm.port) || 22,
-        username: newServerForm.username.trim(),
+        name: cleanName,
+        host: cleanHost,
+        port: cleanPort,
+        username: cleanUser,
         authMethod,
         password: newServerForm.password?.trim() || undefined,
         privateKeyPath: authMethod === 'key' ? effectiveKey : undefined,
         color: '#89b4fa',
-        group: 'Servers',
-        tags: ['Linux', 'SSH2 direct'],
+        group: cleanGroup,
+        tags: cleanTags,
         created_at: Date.now(),
-        keepalive_interval_sec: Number(newServerForm.keepalive_interval_sec) || 15,
-        proxy_jump: newServerForm.proxy_jump?.trim() || undefined,
+        keepalive_interval_sec: cleanKeepalive,
+        proxy_jump: cleanProxyJump,
       };
       const profileToSave = {
         ...targetConfig,
@@ -253,6 +278,24 @@ export default function Taskbar({
         privateKeyPath: saveNewServerCredentials && authMethod === 'key' ? targetConfig.privateKeyPath : undefined,
       };
       addConnection(profileToSave);
+      if (newServerForm.saveToSshConfig) {
+        try {
+          const alias = cleanName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-|-$/g, '') || cleanHost;
+          await sshConfigSaveHost({
+            host: alias,
+            hostname: cleanHost,
+            user: cleanUser,
+            port: cleanPort,
+            identity_file:
+              authMethod === 'key' && isFilePath(newServerForm.privateKeyPath)
+                ? newServerForm.privateKeyPath.trim()
+                : undefined,
+            identities_only: false,
+          });
+        } catch (cfgErr) {
+          console.warn('Could not sync host to ~/.ssh/config:', cfgErr);
+        }
+      }
       await connect(targetId, targetConfig);
       setShowAddServerModal(false);
       setNewServerForm({
@@ -264,6 +307,9 @@ export default function Taskbar({
         privateKeyPath: '',
         keepalive_interval_sec: 15,
         proxy_jump: '',
+        group: 'Servers',
+        tags: '',
+        saveToSshConfig: true,
       });
       setUploadedKeyFile(null);
     } catch (err: any) {
@@ -476,26 +522,38 @@ export default function Taskbar({
         {activeConnectionId && (
           <button
             onClick={() => {
-              if (!isSudoAuthenticated) {
-                triggerSudoAuthModal({
-                  actionName: 'Unlock Administrator Rights',
-                  appName: 'SSH Desktop Sudo Elevation'
-                });
+              if (isRoot) return;
+              if (isSudoAuthenticated) {
+                deactivateSudo();
+                return;
               }
+              if (sudoType === 'passwordless' && isDeactivated) {
+                activateSudo();
+                return;
+              }
+              triggerSudoAuthModal({
+                actionName: 'Activate Sudo Administrator Rights',
+                appName: 'SSH Desktop Sudo Elevation',
+                onSuccess: () => activateSudo(),
+              });
             }}
             className={`flex items-center space-x-1 px-2 py-0.5 rounded-lg text-[10px] font-sans font-semibold transition-all cursor-pointer border shrink-0 ${
               isRoot
                 ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
                 : isSudoAuthenticated
-                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                : 'bg-amber-500/10 text-amber-300/90 border-amber-500/20 hover:bg-amber-500/20 shadow-sm'
+                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/25'
+                : hasSudo
+                ? 'bg-rose-500/10 text-rose-300 border-rose-500/25 hover:bg-rose-500/20 shadow-sm'
+                : 'bg-white/5 text-gray-400 border-white/10 hover:bg-white/10'
             }`}
             title={
               isRoot
                 ? 'Logged in as Root Administrator'
                 : isSudoAuthenticated
-                ? 'Sudo: Authenticated (Administrator Privileges Active)'
-                : 'Sudo: Click to Authenticate Administrator Privileges'
+                ? 'Sudo: Active — Click to deactivate sudo for this server'
+                : hasSudo
+                ? 'Sudo: Deactive — Click to activate sudo for this server'
+                : 'No Sudo (Standard User) — Click to check or unlock sudo'
             }
           >
             {isRoot ? (
@@ -508,10 +566,15 @@ export default function Taskbar({
                 <ShieldCheck className="w-3 h-3 text-emerald-400" />
                 <span className="hidden sm:inline">Sudo: Active</span>
               </>
+            ) : hasSudo ? (
+              <>
+                <Key className="w-3 h-3 text-rose-400" />
+                <span className="hidden sm:inline">Sudo: Deactive</span>
+              </>
             ) : (
               <>
-                <Key className="w-3 h-3 text-amber-400 animate-pulse" />
-                <span className="hidden sm:inline">Unlock Sudo</span>
+                <Key className="w-3 h-3 text-gray-400" />
+                <span className="hidden sm:inline">No Sudo</span>
               </>
             )}
           </button>
@@ -951,14 +1014,14 @@ export default function Taskbar({
               </div>
             )}
 
-            {/* Tab 2: Connect New Server Form */}
+            {/* Tab 2: Connect New Server Form (aligned with Home page New Server Profile) */}
             {modalTab === 'new' && (
-              <form onSubmit={handleConnectNewServer} className="space-y-3 text-xs overflow-y-auto max-h-[420px] pr-1">
+              <form onSubmit={handleConnectNewServer} className="space-y-3 text-xs overflow-y-auto max-h-[60vh] pr-1">
                 <div>
-                  <label className="text-gray-400 block mb-1 font-medium">Server Name / Label</label>
+                  <label className="text-gray-400 block mb-1 font-medium">Profile Name (optional)</label>
                   <input
                     type="text"
-                    placeholder="e.g. Production Cluster, Database Node"
+                    placeholder="e.g. Production Web 01"
                     value={newServerForm.name}
                     onChange={e => setNewServerForm(f => ({ ...f, name: e.target.value }))}
                     className="w-full bg-[#11111b] border border-white/10 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-blue-500 font-sans"
@@ -967,11 +1030,11 @@ export default function Taskbar({
 
                 <div className="grid grid-cols-3 gap-2">
                   <div className="col-span-2">
-                    <label className="text-gray-400 block mb-1 font-medium">Host IP / Domain</label>
+                    <label className="text-gray-400 block mb-1 font-medium">IP Address / Domain</label>
                     <input
                       type="text"
                       required
-                      placeholder="192.168.1.100 or server.domain.com"
+                      placeholder="192.168.1.50 or api.example.com"
                       value={newServerForm.host}
                       onChange={e => setNewServerForm(f => ({ ...f, host: e.target.value }))}
                       className="w-full bg-[#11111b] border border-white/10 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-blue-500 font-mono"
@@ -980,15 +1043,28 @@ export default function Taskbar({
                   <div>
                     <div className="flex items-center justify-between mb-1">
                       <label className="text-gray-400 font-medium">Port</label>
-                      <div className="flex items-center space-x-1">
-                        <button type="button" onClick={() => setNewServerForm(f => ({ ...f, port: 22 }))} className={`px-1.5 py-0.5 rounded text-[10px] ${newServerForm.port === 22 ? 'bg-blue-600 text-white' : 'bg-white/10 text-gray-400 hover:text-white'}`}>22 (SSH)</button>
-                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setNewServerForm(f => ({ ...f, port: 22 }))}
+                        className={`px-1.5 py-0.5 rounded text-[10px] ${
+                          newServerForm.port === 22
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-white/10 text-gray-400 hover:text-white'
+                        }`}
+                      >
+                        22 (SSH)
+                      </button>
                     </div>
                     <input
                       type="number"
                       value={newServerForm.port || ''}
                       placeholder="22"
-                      onChange={e => setNewServerForm(f => ({ ...f, port: e.target.value === '' ? ('' as any) : (parseInt(e.target.value) || 0) }))}
+                      onChange={e =>
+                        setNewServerForm(f => ({
+                          ...f,
+                          port: e.target.value === '' ? ('' as any) : parseInt(e.target.value, 10) || 0,
+                        }))
+                      }
                       onBlur={() => setNewServerForm(f => ({ ...f, port: Number(f.port) || 22 }))}
                       className="w-full bg-[#11111b] border border-white/10 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-blue-500 font-mono text-center"
                     />
@@ -1000,7 +1076,7 @@ export default function Taskbar({
                   <input
                     type="text"
                     required
-                    placeholder="e.g. root, ubuntu, or admin"
+                    placeholder="e.g. ubuntu, root, or deploy"
                     value={newServerForm.username}
                     onChange={e => setNewServerForm(f => ({ ...f, username: e.target.value }))}
                     className="w-full bg-[#11111b] border border-white/10 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-blue-500 font-mono"
@@ -1033,12 +1109,12 @@ export default function Taskbar({
                       }`}
                     >
                       <Key className="w-3.5 h-3.5" />
-                      <span>SSH Private Key</span>
+                      <span>SSH Key</span>
                     </button>
                   </div>
                 </div>
 
-                {/* Password Field */}
+                {/* Password / Key File Fields */}
                 {authMethod === 'password' ? (
                   <div>
                     <label className="text-gray-400 block mb-1 font-medium">Password</label>
@@ -1060,12 +1136,12 @@ export default function Taskbar({
                     </div>
                   </div>
                 ) : (
-                  /* SSH Key Upload / Drag & Drop */
+                  /* SSH Key Path + Browse / Drag & Drop */
                   <div className="space-y-2">
                     <input
                       type="file"
                       ref={keyFileInputRef}
-                      onChange={(e) => {
+                      onChange={e => {
                         if (e.target.files && e.target.files[0]) {
                           handleKeyFileUpload(e.target.files[0]);
                         }
@@ -1073,10 +1149,30 @@ export default function Taskbar({
                       className="hidden"
                     />
 
+                    <div>
+                      <label className="text-gray-400 block mb-1 font-medium">Key File Path</label>
+                      <div className="flex space-x-2">
+                        <input
+                          type="text"
+                          placeholder="~/.ssh/id_ed25519 or ~/.ssh/id_rsa"
+                          value={newServerForm.privateKeyPath}
+                          onChange={e => setNewServerForm(f => ({ ...f, privateKeyPath: e.target.value }))}
+                          className="w-full bg-[#11111b] border border-white/10 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-blue-500 font-mono text-xs"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleSelectKeyFile}
+                          className="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/10 text-gray-200 font-medium shrink-0 transition-colors"
+                        >
+                          Browse
+                        </button>
+                      </div>
+                    </div>
+
                     {uploadedKeyFile ? (
-                      <div className="p-3 rounded-xl bg-blue-600/15 border border-blue-500/40 flex items-center justify-between">
+                      <div className="p-2.5 rounded-xl bg-blue-600/15 border border-blue-500/40 flex items-center justify-between">
                         <div className="flex items-center space-x-2.5 overflow-hidden">
-                          <FileCode className="w-5 h-5 text-blue-400 shrink-0" />
+                          <FileCode className="w-4 h-4 text-blue-400 shrink-0" />
                           <div className="min-w-0">
                             <div className="font-semibold text-white truncate text-xs">{uploadedKeyFile.name}</div>
                             <div className="text-[10px] text-gray-400">{uploadedKeyFile.size}</div>
@@ -1096,16 +1192,16 @@ export default function Taskbar({
                     ) : (
                       <div
                         onClick={handleSelectKeyFile}
-                        onDragOver={(e) => e.preventDefault()}
-                        onDrop={(e) => {
+                        onDragOver={e => e.preventDefault()}
+                        onDrop={e => {
                           e.preventDefault();
                           if (e.dataTransfer.files && e.dataTransfer.files[0]) {
                             handleKeyFileUpload(e.dataTransfer.files[0]);
                           }
                         }}
-                        className="border-2 border-dashed border-white/20 hover:border-blue-500/60 rounded-xl p-4 flex flex-col items-center justify-center text-center cursor-pointer transition-colors bg-white/[0.02] hover:bg-blue-600/5 space-y-1"
+                        className="border-2 border-dashed border-white/20 hover:border-blue-500/60 rounded-xl p-3 flex flex-col items-center justify-center text-center cursor-pointer transition-colors bg-white/[0.02] hover:bg-blue-600/5 space-y-1"
                       >
-                        <Upload className="w-5 h-5 text-gray-400" />
+                        <Upload className="w-4 h-4 text-gray-400" />
                         <span className="text-xs text-gray-300 font-medium">Click to browse or drop SSH key file</span>
                         <span className="text-[10px] text-gray-500">Supports OpenSSH (.pem)</span>
                       </div>
@@ -1137,16 +1233,82 @@ export default function Taskbar({
                   </div>
                 )}
 
-                <div className="flex items-center space-x-2 pt-1 pb-1">
-                  <input
-                    type="checkbox"
-                    id="save-new-server-creds"
-                    checked={saveNewServerCredentials}
-                    onChange={e => setSaveNewServerCredentials(e.target.checked)}
-                    className="w-3.5 h-3.5 rounded border-white/20 bg-white/10 text-blue-600 focus:ring-0 cursor-pointer"
-                  />
-                  <label htmlFor="save-new-server-creds" className="text-[11px] text-gray-300 cursor-pointer select-none">
-                    Save password / private key in server profile
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="text-gray-400 block mb-1 font-medium">Group / Category</label>
+                    <input
+                      type="text"
+                      placeholder="e.g. Production, AWS"
+                      value={newServerForm.group}
+                      onChange={e => setNewServerForm(f => ({ ...f, group: e.target.value }))}
+                      className="w-full bg-[#11111b] border border-white/10 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-blue-500 font-sans"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-gray-400 block mb-1 font-medium">Tags (comma-separated)</label>
+                    <input
+                      type="text"
+                      placeholder="e.g. nginx, docker"
+                      value={newServerForm.tags}
+                      onChange={e => setNewServerForm(f => ({ ...f, tags: e.target.value }))}
+                      className="w-full bg-[#11111b] border border-white/10 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-blue-500 font-sans"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="col-span-2">
+                    <label className="text-gray-400 block mb-1 font-medium">ProxyJump Bastion (Optional)</label>
+                    <input
+                      type="text"
+                      placeholder="e.g. bastion@10.0.0.1:22"
+                      value={newServerForm.proxy_jump}
+                      onChange={e => setNewServerForm(f => ({ ...f, proxy_jump: e.target.value }))}
+                      className="w-full bg-[#11111b] border border-white/10 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-blue-500 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-gray-400 block mb-1 font-medium">Keepalive (s)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={300}
+                      placeholder="15"
+                      value={newServerForm.keepalive_interval_sec}
+                      onChange={e =>
+                        setNewServerForm(f => ({
+                          ...f,
+                          keepalive_interval_sec: Number(e.target.value) || 0,
+                        }))
+                      }
+                      className="w-full bg-[#11111b] border border-white/10 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-blue-500 font-mono text-center"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-2 pt-1 pb-1">
+                  <label className="flex items-center space-x-2 text-[11px] text-gray-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={newServerForm.saveToSshConfig}
+                      onChange={e => setNewServerForm(f => ({ ...f, saveToSshConfig: e.target.checked }))}
+                      className="w-3.5 h-3.5 rounded border-white/20 bg-white/10 text-blue-600 focus:ring-0 cursor-pointer"
+                    />
+                    <span>Sync to OpenSSH ~/.ssh/config</span>
+                  </label>
+
+                  <label
+                    htmlFor="save-new-server-creds"
+                    className="flex items-center space-x-2 text-[11px] text-gray-300 cursor-pointer select-none"
+                  >
+                    <input
+                      type="checkbox"
+                      id="save-new-server-creds"
+                      checked={saveNewServerCredentials}
+                      onChange={e => setSaveNewServerCredentials(e.target.checked)}
+                      className="w-3.5 h-3.5 rounded border-white/20 bg-white/10 text-blue-600 focus:ring-0 cursor-pointer"
+                    />
+                    <span>Save password / private key in server profile</span>
                   </label>
                 </div>
 

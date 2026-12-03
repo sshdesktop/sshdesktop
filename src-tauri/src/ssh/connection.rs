@@ -150,6 +150,7 @@ pub struct UserPrivilegeInfo {
     pub is_root: bool,
     pub has_sudo: bool,
     pub sudo_type: String, // "root" | "passwordless" | "password" | "none"
+    pub sudo_verified: Option<bool>,
     pub groups: Vec<String>,
 }
 
@@ -1290,6 +1291,7 @@ pub async fn ssh_get_user_privilege(
             is_root: true,
             has_sudo: true,
             sudo_type: "root".to_string(),
+            sudo_verified: Some(true),
             groups,
         };
         set_cached_user_privilege(&conn_id, info.clone());
@@ -1307,6 +1309,7 @@ pub async fn ssh_get_user_privilege(
             is_root: false,
             has_sudo: true,
             sudo_type: "passwordless".to_string(),
+            sudo_verified: Some(true),
             groups,
         };
         set_cached_user_privilege(&conn_id, info.clone());
@@ -1316,32 +1319,46 @@ pub async fn ssh_get_user_privilege(
     // 6. Test password sudo if session has password
     let mut has_sudo = false;
     let mut sudo_type = "none".to_string();
+    let mut sudo_verified = false;
+    let mut explicitly_not_in_sudoers = false;
 
     if let Some(pwd) = &conn.config.password {
         if !pwd.is_empty() {
             let escaped_pwd = pwd.replace('\'', r"'\''");
             let test_pwd_cmd = format!("printf '%s\\n' '{}' | sudo -S -k -p '' true 2>&1", escaped_pwd);
-            let (_pwd_out, pwd_code) = crate::ssh::exec::run_cmd(&state, &conn_id, &test_pwd_cmd).await;
+            let (pwd_out, pwd_code) = crate::ssh::exec::run_cmd(&state, &conn_id, &test_pwd_cmd).await;
             if pwd_code == 0 {
                 has_sudo = true;
                 sudo_type = "password".to_string();
+                sudo_verified = true;
             } else {
-                let test_pwd_cmd2 = "sudo -S -k -p '' true 2>&1";
-                let mut password_input = pwd.as_bytes().to_vec();
-                password_input.push(b'\n');
-                let (_pwd_out2, pwd_code2) = crate::ssh::exec::run_cmd_with_stdin(
-                    &state, &conn_id, test_pwd_cmd2, &password_input
-                ).await;
-                if pwd_code2 == 0 {
-                    has_sudo = true;
-                    sudo_type = "password".to_string();
+                let low = pwd_out.to_lowercase();
+                if low.contains("not in the sudoers file") || low.contains("is not allowed to execute") {
+                    explicitly_not_in_sudoers = true;
+                } else {
+                    let test_pwd_cmd2 = "sudo -S -k -p '' true 2>&1";
+                    let mut password_input = pwd.as_bytes().to_vec();
+                    password_input.push(b'\n');
+                    let (pwd_out2, pwd_code2) = crate::ssh::exec::run_cmd_with_stdin(
+                        &state, &conn_id, test_pwd_cmd2, &password_input
+                    ).await;
+                    if pwd_code2 == 0 {
+                        has_sudo = true;
+                        sudo_type = "password".to_string();
+                        sudo_verified = true;
+                    } else {
+                        let low2 = pwd_out2.to_lowercase();
+                        if low2.contains("not in the sudoers file") || low2.contains("is not allowed to execute") {
+                            explicitly_not_in_sudoers = true;
+                        }
+                    }
                 }
             }
         }
     }
 
     // 7. If not verified via password test yet, check if user belongs to standard sudo/wheel/admin groups
-    if !has_sudo {
+    if !has_sudo && !explicitly_not_in_sudoers {
         let is_in_sudo_group = groups.iter().any(|g| {
             let lower = g.to_lowercase();
             lower == "sudo" || lower == "wheel" || lower == "admin" || lower == "adm" || lower == "staff" || lower == "root"
@@ -1353,7 +1370,7 @@ pub async fn ssh_get_user_privilege(
     }
 
     // 8. If still not verified, check sudo -l rules
-    if !has_sudo {
+    if !has_sudo && !explicitly_not_in_sudoers {
         let l_cmd = if let Some(pwd) = &conn.config.password {
             let escaped_pwd = pwd.replace('\'', r"'\''");
             format!("printf '%s\\n' '{}' | sudo -S -l 2>/dev/null", escaped_pwd)
@@ -1368,9 +1385,8 @@ pub async fn ssh_get_user_privilege(
         }
     }
 
-    // 9. If still not verified, probe if sudo command is installed on remote host
-    // Allows normal users with sudo permission to authenticate in-session without being locked out
-    if !has_sudo {
+    // 9. If still not verified and not explicitly denied in sudoers, probe if sudo binary exists
+    if !has_sudo && !explicitly_not_in_sudoers {
         let (sudo_bin, sudo_code) = crate::ssh::exec::run_cmd(&state, &conn_id, "command -v sudo 2>/dev/null || which sudo 2>/dev/null").await;
         if sudo_code == 0 && !sudo_bin.trim().is_empty() {
             has_sudo = true;
@@ -1386,6 +1402,7 @@ pub async fn ssh_get_user_privilege(
         is_root: false,
         has_sudo,
         sudo_type,
+        sudo_verified: Some(sudo_verified),
         groups,
     };
     set_cached_user_privilege(&conn_id, info.clone());
@@ -1455,10 +1472,12 @@ pub async fn ssh_set_sudo_password(
         is_root: username == "root",
         has_sudo: true,
         sudo_type: "password".to_string(),
+        sudo_verified: Some(true),
         groups: vec![],
     });
     priv_info.has_sudo = true;
     priv_info.sudo_type = "password".to_string();
+    priv_info.sudo_verified = Some(true);
     set_cached_user_privilege(&conn_id, priv_info.clone());
 
     // If remember is requested, persist securely to OS keyring and update stored profile

@@ -3582,13 +3582,17 @@ async function handleInvokeCommand(cmd, args, currentSession = null, clientIp = 
 
       let hasSudo = isRoot;
       let sudoType = isRoot ? 'root' : 'none';
+      let sudoVerified = isRoot;
+      let explicitlyNotInSudoers = false;
 
       if (isRoot) {
         hasSudo = true;
         sudoType = 'root';
+        sudoVerified = true;
       } else if (lines[4] === 'SUDO_OK') {
         hasSudo = true;
         sudoType = 'passwordless';
+        sudoVerified = true;
       } else {
         // Test password sudo if session has password (via in-shell pipe to eliminate EOF race conditions)
         const pwd = entry?.config?.password;
@@ -3599,11 +3603,17 @@ async function handleInvokeCommand(cmd, args, currentSession = null, clientIp = 
           if (pwdRes.exit_code === 0) {
             hasSudo = true;
             sudoType = 'password';
+            sudoVerified = true;
+          } else {
+            const pLower = (pwdRes.stdout + '\n' + pwdRes.stderr).toLowerCase();
+            if (pLower.includes('not in the sudoers file') || pLower.includes('is not allowed to execute')) {
+              explicitlyNotInSudoers = true;
+            }
           }
         }
 
         // If not verified via password test yet, check if member of standard sudo groups
-        if (!hasSudo) {
+        if (!hasSudo && !explicitlyNotInSudoers) {
           const isSudoMember = groups.some(g => {
             const lower = g.toLowerCase();
             return lower === 'sudo' || lower === 'wheel' || lower === 'admin' || lower === 'adm' || lower === 'staff' || lower === 'root';
@@ -3615,7 +3625,7 @@ async function handleInvokeCommand(cmd, args, currentSession = null, clientIp = 
         }
 
         // If still not verified, probe sudoers list rules (e.g. cloud-init /etc/sudoers.d direct user rules)
-        if (!hasSudo) {
+        if (!hasSudo && !explicitlyNotInSudoers) {
           const lCmd = pwd
             ? `printf '%s\\n' '${pwd.replace(/'/g, "'\\''")}' | sudo -S -l 2>/dev/null`
             : `sudo -n -l 2>/dev/null`;
@@ -3624,12 +3634,12 @@ async function handleInvokeCommand(cmd, args, currentSession = null, clientIp = 
           if (lOut.includes('(all') || lOut.includes('may run the following commands') || lOut.includes('all =') || lOut.includes('all=(all)')) {
             hasSudo = true;
             sudoType = pwd ? 'password' : 'passwordless';
+            sudoVerified = !pwd;
           }
         }
 
-        // If still not verified, probe if sudo command is installed on remote host
-        // Allows normal users with sudo permission to authenticate in-session without being locked out
-        if (!hasSudo) {
+        // If still not verified and not explicitly denied in sudoers, probe if sudo command is installed
+        if (!hasSudo && !explicitlyNotInSudoers) {
           const sudoCheck = await runRemoteExec(entry.client, 'command -v sudo 2>/dev/null || which sudo 2>/dev/null', 8000);
           if (sudoCheck.exit_code === 0 && sudoCheck.stdout.trim()) {
             hasSudo = true;
@@ -3646,6 +3656,7 @@ async function handleInvokeCommand(cmd, args, currentSession = null, clientIp = 
         is_root: isRoot,
         has_sudo: hasSudo,
         sudo_type: sudoType,
+        sudo_verified: sudoVerified,
         groups
       };
 
@@ -3689,11 +3700,13 @@ async function handleInvokeCommand(cmd, args, currentSession = null, clientIp = 
           is_root: false,
           has_sudo: true,
           sudo_type: 'password',
+          sudo_verified: true,
           groups: []
         };
       } else {
         entry.privilege.has_sudo = true;
         entry.privilege.sudo_type = 'password';
+        entry.privilege.sudo_verified = true;
       }
 
       appendAuditEvent({ event: 'sudo_authenticated', username, remember: Boolean(remember), status: 'ok' });

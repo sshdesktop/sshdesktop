@@ -17,10 +17,14 @@ export function useUserPrivilege(connectionIdOverride?: string) {
   const { 
     userPrivilege, 
     userPrivileges, 
+    sudoDeactivatedMap,
     activeConnectionId, 
     fetchUserPrivilege, 
     setSudoPassword,
-    connections 
+    deactivateSudo,
+    activateSudo,
+    connections,
+    connectedServers,
   } = useConnectionStore();
   const effectiveConnId = connectionIdOverride || activeConnectionId;
   const activeServer = connections.find(c => c.id === effectiveConnId);
@@ -35,21 +39,29 @@ export function useUserPrivilege(connectionIdOverride?: string) {
   const isStale = Boolean(serverPriv && activeServer?.username && serverPriv.username !== activeServer.username);
   const effectivePriv = isStale ? null : serverPriv;
 
-  // Auto-fetch privilege from remote server if not yet resolved
+  // Auto-fetch privilege from remote server if connected and not yet resolved
   useEffect(() => {
-    if (effectiveConnId && !serverPriv) {
+    if (effectiveConnId && !serverPriv && connectedServers.has(effectiveConnId)) {
       fetchUserPrivilege(effectiveConnId).catch(() => {});
     }
-  }, [effectiveConnId, serverPriv, fetchUserPrivilege]);
+  }, [effectiveConnId, serverPriv, connectedServers, fetchUserPrivilege]);
 
   const username = effectivePriv?.username || fallbackUser;
   const isRoot = effectivePriv?.is_root ?? (username === 'root');
+  const isDeactivated = Boolean(effectiveConnId && sudoDeactivatedMap?.[effectiveConnId]);
   // If user has a password in connection profile, optimistically grant sudo until backend confirms
   const hasSudo = effectivePriv
     ? effectivePriv.has_sudo
     : (isRoot || Boolean(activeServer?.password) || activeServer?.authMethod === 'password');
   const sudoType = effectivePriv?.sudo_type || (isRoot ? 'root' : (activeServer?.password ? 'password' : 'none'));
-  const isSudoAuthenticated = Boolean(isRoot || (hasSudo && (sudoType === 'passwordless' || Boolean(activeServer?.password))));
+  const sudoVerifiedForServer = effectivePriv
+    ? (typeof effectivePriv.sudo_verified === 'boolean'
+        ? effectivePriv.sudo_verified
+        : (sudoType === 'passwordless' || Boolean(activeServer?.password)))
+    : (isRoot || Boolean(activeServer?.password));
+  const isSudoAuthenticated = Boolean(
+    isRoot || (!isDeactivated && hasSudo && (sudoType === 'passwordless' || sudoVerifiedForServer))
+  );
   const homeDir = effectivePriv?.home_dir || (username === 'root' ? '/root' : `/home/${username}`);
   const uid = effectivePriv?.uid ?? (username === 'root' ? 0 : 1000);
   const isLoading = !effectivePriv && Boolean(effectiveConnId);
@@ -68,18 +80,33 @@ export function useUserPrivilege(connectionIdOverride?: string) {
     throw new Error('No active SSH server connection to authenticate sudo.');
   }, [effectiveConnId, setSudoPassword]);
 
+  const handleDeactivateSudo = useCallback(() => {
+    if (effectiveConnId) {
+      deactivateSudo(effectiveConnId);
+    }
+  }, [effectiveConnId, deactivateSudo]);
+
+  const handleActivateSudo = useCallback(() => {
+    if (effectiveConnId) {
+      activateSudo(effectiveConnId);
+    }
+  }, [effectiveConnId, activateSudo]);
+
   return {
     userPrivilege: serverPriv,
     isRoot,
     hasSudo,
     sudoType,
     isSudoAuthenticated,
+    isDeactivated,
     username,
     homeDir,
     uid,
     isLoading,
     refreshPrivilege,
     authenticateSudo,
+    deactivateSudo: handleDeactivateSudo,
+    activateSudo: handleActivateSudo,
     requestSudoElevation: (actionName: string, onSuccess?: () => void, appName?: string, onCancel?: () => void) => {
       triggerSudoAuthModal({ actionName, appName, onSuccess, onCancel });
     },

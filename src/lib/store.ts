@@ -31,6 +31,7 @@ interface ConnectionState {
   activeConnectionId: string | null;
   userPrivilege: UserPrivilegeInfo | null;
   userPrivileges: Record<string, UserPrivilegeInfo>;
+  sudoDeactivatedMap: Record<string, boolean>;
   connectedServers: Map<string, { id: string; name: string; host: string; status: string }>;
   isDisconnected: boolean;
   disconnectReason: string | null;
@@ -41,6 +42,8 @@ interface ConnectionState {
   setUserPrivilege: (priv: UserPrivilegeInfo | null, connId?: string) => void;
   fetchUserPrivilege: (connId?: string) => Promise<UserPrivilegeInfo>;
   setSudoPassword: (password: string, remember?: boolean, connId?: string) => Promise<UserPrivilegeInfo>;
+  deactivateSudo: (connId?: string) => void;
+  activateSudo: (connId?: string) => void;
   addConnection: (conn: SavedConnection) => void;
   updateConnection: (id: string, updates: Partial<SavedConnection>) => void;
   removeConnection: (id: string) => void;
@@ -68,6 +71,7 @@ export const useConnectionStore = create<ConnectionState>()(
       activeConnectionId: null,
       userPrivilege: null,
       userPrivileges: {},
+      sudoDeactivatedMap: {},
       connectedServers: new Map(),
       isDisconnected: false,
       disconnectReason: null,
@@ -111,12 +115,16 @@ export const useConnectionStore = create<ConnectionState>()(
             is_root: uname === 'root',
             has_sudo: uname === 'root',
             sudo_type: uname === 'root' ? 'root' : 'none',
+            sudo_verified: uname === 'root',
             groups: [uname],
           };
-          set(state => ({
-            userPrivileges: { ...state.userPrivileges, [id]: fallback },
-            userPrivilege: state.activeConnectionId === id ? fallback : state.userPrivilege,
-          }));
+          // Only cache fallback if this server is actually connected; avoid poisoning cache mid-switch
+          if (get().connectedServers.has(id)) {
+            set(state => ({
+              userPrivileges: { ...state.userPrivileges, [id]: fallback },
+              userPrivilege: state.activeConnectionId === id ? fallback : state.userPrivilege,
+            }));
+          }
           return fallback;
         }
       },
@@ -124,11 +132,29 @@ export const useConnectionStore = create<ConnectionState>()(
         const id = connId || get().activeConnectionId || 'default';
         const priv = await sshSetSudoPassword(id, password, remember);
         set(state => ({
-          userPrivileges: { ...state.userPrivileges, [id]: priv },
-          userPrivilege: state.activeConnectionId === id ? priv : state.userPrivilege,
+          userPrivileges: { ...state.userPrivileges, [id]: { ...priv, sudo_verified: true } },
+          userPrivilege: state.activeConnectionId === id ? { ...priv, sudo_verified: true } : state.userPrivilege,
+          sudoDeactivatedMap: { ...state.sudoDeactivatedMap, [id]: false },
           connections: state.connections.map(c => c.id === id ? { ...c, password } : c)
         }));
         return priv;
+      },
+      deactivateSudo: (connId?: string) => {
+        const id = connId || get().activeConnectionId;
+        if (!id) return;
+        set(state => ({
+          sudoDeactivatedMap: { ...state.sudoDeactivatedMap, [id]: true },
+        }));
+      },
+      activateSudo: (connId?: string) => {
+        const id = connId || get().activeConnectionId;
+        if (!id) return;
+        set(state => ({
+          sudoDeactivatedMap: { ...state.sudoDeactivatedMap, [id]: false },
+        }));
+        if (get().connectedServers.has(id)) {
+          get().fetchUserPrivilege(id).catch(() => {});
+        }
       },
       addConnection: (conn) => {
         const fullConn: SavedConnection = {
@@ -211,11 +237,13 @@ export const useConnectionStore = create<ConnectionState>()(
           disconnectReason: null,
           disconnectedServerId: null,
         });
-        get().fetchUserPrivilege(id).then(priv => {
-          if (priv?.home_dir) {
-            ensureServerDirectories(id, priv.home_dir);
-          }
-        }).catch(() => {});
+        if (get().connectedServers.has(id)) {
+          get().fetchUserPrivilege(id).then(priv => {
+            if (priv?.home_dir) {
+              ensureServerDirectories(id, priv.home_dir);
+            }
+          }).catch(() => {});
+        }
       },
       dismissDisconnectAlert: (serverId) => {
         const targetId = serverId || get().disconnectedServerId || get().activeConnectionId;
@@ -341,9 +369,10 @@ export const useConnectionStore = create<ConnectionState>()(
             : [...state.connections, target]
         }));
 
-        // Invalidate stale user privilege cache for this server id
+        // Invalidate stale user privilege cache and reset deactivated override on fresh connect
         set(state => ({
           userPrivileges: { ...state.userPrivileges, [id]: undefined as any },
+          sudoDeactivatedMap: { ...state.sudoDeactivatedMap, [id]: false },
           userPrivilege: state.activeConnectionId === id ? null : state.userPrivilege,
         }));
 
@@ -405,6 +434,8 @@ export const useConnectionStore = create<ConnectionState>()(
         newMap.delete(id);
         const nextPrivs = { ...get().userPrivileges };
         delete nextPrivs[id];
+        const nextDeactivated = { ...get().sudoDeactivatedMap };
+        delete nextDeactivated[id];
         const remaining = Array.from(newMap.keys());
         const nextActiveId = get().activeConnectionId === id ? (remaining[0] || null) : get().activeConnectionId;
         const nextPriv = nextActiveId ? nextPrivs[nextActiveId] || null : null;
@@ -412,6 +443,7 @@ export const useConnectionStore = create<ConnectionState>()(
         set({
           connectedServers: newMap,
           userPrivileges: nextPrivs,
+          sudoDeactivatedMap: nextDeactivated,
           activeConnectionId: nextActiveId,
           userPrivilege: nextPriv,
           isDisconnected: false,
@@ -432,6 +464,8 @@ export const useConnectionStore = create<ConnectionState>()(
         newMap.delete(id);
         const nextPrivs = { ...get().userPrivileges };
         delete nextPrivs[id];
+        const nextDeactivated = { ...get().sudoDeactivatedMap };
+        delete nextDeactivated[id];
 
         const remainingConnected = Array.from(newMap.keys());
         const nextActiveId = remainingConnected.length > 0 ? remainingConnected[0] : null;
@@ -444,6 +478,7 @@ export const useConnectionStore = create<ConnectionState>()(
         set({
           connectedServers: newMap,
           userPrivileges: nextPrivs,
+          sudoDeactivatedMap: nextDeactivated,
           activeConnectionId: nextActiveId,
           userPrivilege: nextPriv,
           isDisconnected: false,

@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { 
   Server, Terminal, Shield, Key, Folder, ExternalLink, 
   ChevronRight, ChevronLeft, Check, Sparkles, Activity, 
@@ -64,10 +65,13 @@ export default function OnboardingGuideModal({
 
   const progressPercent = Math.round(((currentStep + 1) / totalSteps) * 100);
 
-  return (
-    <div className="fixed inset-0 z-[999999] flex items-center justify-center p-4 sm:p-6 bg-black/75 backdrop-blur-md animate-in fade-in duration-200 select-none font-sans">
+  const modalContent = (
+    <div
+      onClick={handleFinish}
+      className="fixed inset-0 z-[9999999] flex items-center justify-center p-4 sm:p-6 bg-black/75 backdrop-blur-md animate-in fade-in duration-200 select-none font-sans overflow-y-auto"
+    >
       <div 
-        className="bg-[#141628]/95 backdrop-blur-2xl border border-white/20 rounded-3xl w-full max-w-2xl shadow-[0_25px_80px_rgba(0,0,0,0.8)] overflow-hidden flex flex-col text-white max-h-[90vh]"
+        className="bg-[#141628]/95 backdrop-blur-2xl border border-white/20 rounded-3xl w-full max-w-2xl shadow-[0_25px_80px_rgba(0,0,0,0.8)] overflow-hidden flex flex-col text-white max-h-[90vh] my-auto"
         onClick={e => e.stopPropagation()}
       >
         {/* Modal Top Bar */}
@@ -557,4 +561,9 @@ export default function OnboardingGuideModal({
       </div>
     </div>
   );
+
+  if (typeof document !== 'undefined') {
+    return createPortal(modalContent, document.body);
+  }
+  return modalContent;
 }
