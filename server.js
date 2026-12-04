@@ -3476,14 +3476,49 @@ async function handleInvokeCommand(cmd, args, currentSession = null, clientIp = 
     case 'ssh_test_connection': {
       const { config } = args || {};
       if (!config) return false;
+
+      let connectConfig;
+      try {
+        connectConfig = buildSshClientConfig(config, 'test');
+      } catch {
+        return false;
+      }
+
+      const proxyJump = config.proxy_jump || config.proxyJump;
+      const hasProxy = Boolean(proxyJump && String(proxyJump).trim());
+      const hasCreds = Boolean(
+        (config.password && String(config.password).length > 0) ||
+        (config.private_key_path && String(config.private_key_path).trim()) ||
+        (config.privateKeyPath && String(config.privateKeyPath).trim()) ||
+        (config.private_key && String(config.private_key).trim())
+      );
+      const tcpOnly = Boolean(config.tcp_only || config.tcpOnly || !hasCreds);
+
+      if (tcpOnly && !hasProxy) {
+        return new Promise((resolve) => {
+          let settled = false;
+          const finish = (ok) => {
+            if (settled) return;
+            settled = true;
+            try { sock.destroy(); } catch {}
+            resolve(ok);
+          };
+          const sock = net.createConnection({
+            host: connectConfig.host,
+            port: connectConfig.port,
+          });
+          sock.setTimeout(4500);
+          sock.once('connect', () => finish(true));
+          sock.once('timeout', () => finish(false));
+          sock.once('error', () => finish(false));
+        });
+      }
+
       const client = new Client();
       return new Promise(async (resolve, reject) => {
         let bastionClient = null;
-        let connectConfig;
         try {
-          connectConfig = buildSshClientConfig(config, 'test');
-          const proxyJump = config.proxy_jump || config.proxyJump;
-          if (proxyJump && String(proxyJump).trim()) {
+          if (hasProxy) {
             const jumpResult = await createSshStreamViaProxyJump(
               String(proxyJump).trim(),
               connectConfig.host,

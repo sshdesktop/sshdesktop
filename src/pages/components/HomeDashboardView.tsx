@@ -25,11 +25,13 @@ interface HomeDashboardViewProps {
   onOpenAboutModal: () => void;
   onOpenOnboardingTour?: () => void;
   probeStatuses: Record<string, ProbeStatus>;
-  onProbeHost: (conn: SavedConnection) => Promise<void>;
+  onProbeHost: (conn: SavedConnection) => Promise<'online' | 'offline' | void>;
   onProbeAll: () => Promise<void>;
   isProbingAll: boolean;
   agentKeyCount: number;
   localKeyCount: number;
+  connectError?: string | null;
+  onClearConnectError?: () => void;
 }
 
 export default function HomeDashboardView({
@@ -49,6 +51,8 @@ export default function HomeDashboardView({
   isProbingAll,
   agentKeyCount,
   localKeyCount,
+  connectError,
+  onClearConnectError,
 }: HomeDashboardViewProps) {
   // Search & Filtering
   const [searchQuery, setSearchQuery] = useState('');
@@ -87,6 +91,7 @@ export default function HomeDashboardView({
   // Metric computations
   const totalServers = connections.length;
   const onlineCount = Object.values(probeStatuses).filter(p => p.status === 'online').length;
+  const offlineCount = Object.values(probeStatuses).filter(p => p.status === 'offline').length;
   const bastionCount = connections.filter(c => Boolean(c.proxy_jump || (c as any).proxyJump)).length;
   const prodCount = connections.filter(c => {
     const g = (c.group || '').toLowerCase();
@@ -134,6 +139,7 @@ export default function HomeDashboardView({
 
   // Handle Connect click on card or row
   const handleInitiateConnect = (conn: SavedConnection) => {
+    onClearConnectError?.();
     const isPasswordAuth = conn.authMethod === 'password';
     const hasPassword = Boolean(conn.password);
 
@@ -154,11 +160,12 @@ export default function HomeDashboardView({
     e.preventDefault();
     if (!passwordModalConn) return;
     setIsSubmittingPassword(true);
+    onClearConnectError?.();
     try {
       await onConnect(passwordModalConn, inputPassword);
       setPasswordModalConn(null);
     } catch {
-      // Error is handled in ConnectionScreen toast
+      // Handled by ConnectionScreen error banner & alert toast
     } finally {
       setIsSubmittingPassword(false);
     }
@@ -265,6 +272,32 @@ export default function HomeDashboardView({
             </div>
           </div>
 
+          {/* Connection Failure / Deactive Server Alert Banner */}
+          {connectError && (
+            <div
+              role="alert"
+              className="bg-rose-500/15 border border-rose-500/40 rounded-2xl p-3.5 flex items-start justify-between gap-3 text-xs text-rose-200 shadow-lg animate-in fade-in duration-150"
+            >
+              <div className="flex items-start space-x-2.5 min-w-0">
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <div className="space-y-0.5 min-w-0">
+                  <div className="font-bold text-rose-300">Server Connection Failed</div>
+                  <div className="text-rose-200/90 break-words font-mono text-[11px]">{connectError}</div>
+                </div>
+              </div>
+              {onClearConnectError && (
+                <button
+                  type="button"
+                  onClick={onClearConnectError}
+                  className="p-1 rounded-lg hover:bg-white/10 text-rose-300 hover:text-white transition-colors shrink-0 cursor-pointer"
+                  title="Dismiss alert"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          )}
+
           {/* Telemetry Metric Cards */}
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
             {/* Metric 1: Total Servers */}
@@ -287,8 +320,16 @@ export default function HomeDashboardView({
             <div className="bg-[#141624]/85 backdrop-blur-xl border border-white/10 rounded-2xl p-3.5 flex items-center justify-between shadow-lg">
               <div className="space-y-0.5">
                 <span className="text-[11px] font-medium text-white/60 uppercase tracking-wider">Health Status</span>
-                <div className="text-xl font-bold text-emerald-400 flex items-baseline space-x-2">
-                  <span>{onlineCount > 0 ? `${onlineCount} Online` : 'Standby'}</span>
+                <div className={`text-xl font-bold flex items-baseline space-x-2 ${
+                  onlineCount > 0 ? 'text-emerald-400' : offlineCount > 0 ? 'text-rose-400' : 'text-emerald-400'
+                }`}>
+                  <span>
+                    {onlineCount > 0
+                      ? `${onlineCount} Online`
+                      : offlineCount > 0
+                      ? `${offlineCount} Offline`
+                      : 'Standby'}
+                  </span>
                 </div>
               </div>
               <div className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
@@ -554,7 +595,7 @@ export default function HomeDashboardView({
                           type="button"
                           onClick={() => onProbeHost(conn)}
                           className="shrink-0 flex items-center space-x-1 px-1.5 py-0.5 rounded text-[10px] bg-white/5 hover:bg-white/10 transition-colors cursor-pointer"
-                          title="Click to test port 22 reachability"
+                          title={probe?.message || 'Click to test port 22 reachability'}
                         >
                           {probe?.status === 'testing' ? (
                             <>
@@ -664,7 +705,7 @@ export default function HomeDashboardView({
                             type="button"
                             onClick={() => onProbeHost(conn)}
                             className="flex items-center space-x-1.5 cursor-pointer"
-                            title="Click to test reachability"
+                            title={probe?.message || 'Click to test reachability'}
                           >
                             {probe?.status === 'testing' ? (
                               <RefreshCw className="w-3 h-3 text-blue-400 animate-spin" />
@@ -786,6 +827,13 @@ export default function HomeDashboardView({
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            {connectError && (
+              <div className="p-2.5 bg-rose-500/15 border border-rose-500/40 rounded-xl text-xs text-rose-200 flex items-start space-x-2">
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <span className="break-words font-mono text-[11px]">{connectError}</span>
+              </div>
+            )}
 
             <form onSubmit={handlePasswordModalSubmit} className="space-y-3">
               <div className="relative">

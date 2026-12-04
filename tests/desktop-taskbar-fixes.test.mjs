@@ -246,3 +246,31 @@ test('4-Edge Start Bar (Dock): supports left, bottom, right, and top positions a
   assert.match(settingsUiSrc, /Start Bar \(Dock\) Screen Position/);
   assert.match(ctxMenuSrc, /Start Bar Position/);
 });
+
+test('Port-22 Reachability Probe & Deactive Server Connect Alerts: probes TCP port cleanly and surfaces connect errors', () => {
+  const connRust = fs.readFileSync(path.join(ROOT, 'src-tauri/src/ssh/connection.rs'), 'utf8');
+  const serverJs = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
+  const connScreen = fs.readFileSync(path.join(ROOT, 'src/pages/ConnectionScreen.tsx'), 'utf8');
+  const homeDash = fs.readFileSync(path.join(ROOT, 'src/pages/components/HomeDashboardView.tsx'), 'utf8');
+  const taskbarSrc = fs.readFileSync(path.join(ROOT, 'src/shell/Taskbar.tsx'), 'utf8');
+
+  // Rust & Node TCP reachability probe when probing port 22 without auth creds
+  assert.match(connRust, /pub tcp_only:\s*Option<bool>/);
+  assert.match(connRust, /async fn probe_tcp_reachability/);
+  assert.match(connRust, /TcpStream::connect\(\(host,\s*port\)\)/);
+  assert.match(serverJs, /const tcpOnly = Boolean\(config\.tcp_only \|\| config\.tcpOnly \|\| !hasCreds\)/);
+  assert.match(serverJs, /net\.createConnection\(\{[\s\S]*host:\s*connectConfig\.host/);
+
+  // ConnectionScreen passes tcp_only: true on health probes & calls notifyError on connect failure
+  assert.match(connScreen, /handleProbeSingleHost[\s\S]*tcp_only:\s*true/);
+  assert.match(connScreen, /reportConnectionError/);
+  assert.match(connScreen, /connectError=\{errorMsg\}/);
+
+  // HomeDashboardView renders prominent error alert banner & password modal error
+  assert.match(homeDash, /role="alert"[\s\S]*Server Connection Failed[\s\S]*\{connectError\}/);
+  assert.match(homeDash, /offlineCount > 0\s*\?\s*`\$\{offlineCount\} Offline`/);
+
+  // Taskbar alerts user instead of swallowing error when next server is deactive/offline
+  assert.match(taskbarSrc, /notifyError\(msg, `Cannot Connect \(\$\{c\.name \|\| c\.host\}\)`/);
+  assert.match(taskbarSrc, /notifyError\(msg, `Server Unreachable/);
+});

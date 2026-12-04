@@ -120,6 +120,8 @@ pub struct ConnectionConfig {
     pub keepalive_interval_sec: Option<u32>,
     #[serde(default)]
     pub proxy_jump: Option<String>,
+    #[serde(default)]
+    pub tcp_only: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -922,6 +924,7 @@ impl From<crate::store::connections::SavedConnection> for ConnectionConfig {
             tags: s.tags,
             keepalive_interval_sec: s.keepalive_interval_sec,
             proxy_jump: s.proxy_jump,
+            tcp_only: None,
         }
     }
 }
@@ -1072,11 +1075,56 @@ pub async fn ssh_list_connections(state: tauri::State<'_, AppState>) -> Result<V
     Ok(list)
 }
 
+async fn probe_tcp_reachability(host: &str, port: u16) -> Result<bool, String> {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        tokio::net::TcpStream::connect((host, port)),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => {
+            drop(stream);
+            Ok(true)
+        }
+        Ok(Err(e)) => {
+            log::debug!("SSH Desktop: TCP reachability probe failed for {}:{}: {}", host, port, e);
+            Ok(false)
+        }
+        Err(_) => {
+            log::debug!("SSH Desktop: TCP reachability probe timed out for {}:{}", host, port);
+            Ok(false)
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn ssh_test_connection(mut config: ConnectionConfig) -> Result<bool, String> {
     validate_ssh_target(&config.host, config.port, &config.username)?;
     if config.host.is_empty() || config.port == 0 {
         return Err("Invalid host or port configuration".into());
+    }
+
+    let has_proxy = config
+        .proxy_jump
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_creds = config
+        .password
+        .as_deref()
+        .map(|s| !s.is_empty())
+        .unwrap_or(false)
+        || config
+            .private_key_path
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+
+    // Pre-flight port reachability probes test TCP connectivity directly without
+    // requiring SSH credentials (prevents active password/passphrase hosts from
+    // showing Offline when probing port 22).
+    if (config.tcp_only == Some(true) || !has_creds) && !has_proxy {
+        return probe_tcp_reachability(&config.host, config.port).await;
     }
 
     struct ProbeKeyGuard(Option<String>);

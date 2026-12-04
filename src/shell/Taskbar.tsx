@@ -15,6 +15,7 @@ import { pickKeyFile, sshConfigSaveHost } from '../lib/tauri-bridge';
 import { SshDesktopLogo } from '../components/SshDesktopLogo';
 import { MainWindowControls } from '../components/MainWindowControls';
 import OnboardingGuideModal from '../components/OnboardingGuideModal';
+import { notifyError } from '../components/alert-utils';
 import { clampTelemetryMetric } from './dock-utils';
 import { checkForUpdates, UpdateCheckResult } from '../lib/update-checker';
 
@@ -313,7 +314,9 @@ export default function Taskbar({
       });
       setUploadedKeyFile(null);
     } catch (err: any) {
-      setConnectError(err?.message || 'Failed to connect to server');
+      const msg = typeof err === 'string' ? err : err?.message || 'Failed to connect to server';
+      setConnectError(msg);
+      notifyError(msg, 'Connection Failed', 'SSH');
     } finally {
       setIsConnecting(false);
     }
@@ -347,7 +350,9 @@ export default function Taskbar({
       await connect(connId, target);
       setShowAddServerModal(false);
     } catch (err: any) {
-      setConnectError(err?.message || 'Failed to connect to saved server');
+      const msg = typeof err === 'string' ? err : err?.message || 'Failed to connect to saved server';
+      setConnectError(msg);
+      notifyError(msg, `Server Unreachable (${target.name || target.host})`, 'SSH');
     } finally {
       setIsConnecting(false);
     }
@@ -374,7 +379,9 @@ export default function Taskbar({
       setPromptConn(null);
       setShowAddServerModal(false);
     } catch (err: any) {
-      setConnectError(err?.message || 'Authentication failed');
+      const msg = typeof err === 'string' ? err : err?.message || 'Authentication failed';
+      setConnectError(msg);
+      notifyError(msg, `Connection Failed (${promptConn.name || promptConn.host})`, 'SSH');
     } finally {
       setIsConnecting(false);
     }
@@ -469,14 +476,21 @@ export default function Taskbar({
                   key={c.id}
                   onClick={async () => {
                     if (c.id === activeConnectionId) return;
-                    setActive(c.id);
                     if (!connectedServers?.has(c.id)) {
                       try {
                         await connect(c.id, c);
-                      } catch (e) {
-                        console.warn('Switch server connect notice:', e);
+                      } catch (err: any) {
+                        const msg = typeof err === 'string'
+                          ? err
+                          : err?.message || `Server '${c.name || c.host}' is inactive or unreachable.`;
+                        notifyError(msg, `Cannot Connect (${c.name || c.host})`, 'SSH');
+                        setConnectError(msg);
+                        setModalTab('saved');
+                        setShowAddServerModal(true);
+                        return;
                       }
                     }
+                    setActive(c.id);
                   }}
                   className={`flex items-center space-x-1.5 px-2.5 py-1 rounded-lg text-xs font-sans transition-all cursor-pointer select-none group shrink-0 ${
                     isActive

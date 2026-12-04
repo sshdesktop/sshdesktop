@@ -20,6 +20,7 @@ import {
 import { WALLPAPERS } from '../shell/Desktop';
 import { SshDesktopLogo } from '../components/SshDesktopLogo';
 import { MainWindowControls } from '../components/MainWindowControls';
+import { notifyError, notifyInfo } from '../components/alert-utils';
 import HomeDashboardView, { type ProbeStatus } from './components/HomeDashboardView';
 import OnboardingGuideModal from '../components/OnboardingGuideModal';
 import type { SavedConnection } from '../lib/types';
@@ -126,8 +127,17 @@ export default function ConnectionScreen() {
   const [probeStatuses, setProbeStatuses] = useState<Record<string, ProbeStatus>>({});
   const [isProbingAll, setIsProbingAll] = useState(false);
 
-  // Probe single host for dashboard
-  const handleProbeSingleHost = async (conn: SavedConnection) => {
+  // Probe single host for dashboard (port-22 TCP reachability without requiring auth creds)
+  const handleProbeSingleHost = async (conn: SavedConnection): Promise<'online' | 'offline'> => {
+    const cleanHost = (conn.host || '').trim();
+    const targetPort = Number(conn.port) || 22;
+    if (!cleanHost) {
+      setProbeStatuses(prev => ({
+        ...prev,
+        [conn.id]: { status: 'offline', message: 'Missing host address' }
+      }));
+      return 'offline';
+    }
     setProbeStatuses(prev => ({
       ...prev,
       [conn.id]: { status: 'testing' }
@@ -135,9 +145,14 @@ export default function ConnectionScreen() {
     const startTime = performance.now();
     try {
       const ok = await sshTestConnection({
-        host: conn.host,
-        port: Number(conn.port) || 22,
-        username: conn.username || 'root'
+        host: cleanHost,
+        port: targetPort,
+        username: conn.username || 'root',
+        proxy_jump: conn.proxy_jump || (conn as any).proxyJump,
+        password: conn.password || undefined,
+        private_key_path: conn.privateKeyPath || (conn as any).private_key_path || undefined,
+        tcp_only: true,
+        tcpOnly: true,
       });
       const latency = Math.round(performance.now() - startTime);
       setProbeStatuses(prev => ({
@@ -145,15 +160,17 @@ export default function ConnectionScreen() {
         [conn.id]: {
           status: ok ? 'online' : 'offline',
           latency,
-          message: ok ? `Port ${conn.port || 22} reachable (${latency}ms)` : `Port ${conn.port || 22} unreachable`
+          message: ok ? `Port ${targetPort} reachable (${latency}ms)` : `Port ${targetPort} unreachable`
         }
       }));
+      return ok ? 'online' : 'offline';
     } catch (err: any) {
       const latency = Math.round(performance.now() - startTime);
       setProbeStatuses(prev => ({
         ...prev,
         [conn.id]: { status: 'offline', latency, message: err?.message || 'Connection timed out' }
       }));
+      return 'offline';
     }
   };
 
@@ -161,11 +178,30 @@ export default function ConnectionScreen() {
   const handleProbeAllHosts = async () => {
     if (isProbingAll || connections.length === 0) return;
     setIsProbingAll(true);
-    for (let i = 0; i < connections.length; i += 3) {
-      const batch = connections.slice(i, i + 3);
-      await Promise.allSettled(batch.map(c => handleProbeSingleHost(c)));
+    let online = 0;
+    let offline = 0;
+    for (let i = 0; i < connections.length; i += 4) {
+      const batch = connections.slice(i, i + 4);
+      const results = await Promise.all(batch.map(c => handleProbeSingleHost(c)));
+      for (const r of results) {
+        if (r === 'online') online += 1;
+        else offline += 1;
+      }
     }
     setIsProbingAll(false);
+    if (offline > 0 && online === 0) {
+      notifyError(
+        `All ${offline} configured server(s) did not respond on their SSH port.`,
+        'Health Probe: All Offline',
+        'SSH'
+      );
+    } else {
+      notifyInfo(
+        `Reachability check complete: ${online} online, ${offline} offline.`,
+        'Server Health Probe',
+        'SSH'
+      );
+    }
   };
 
   // Live Apple Clock & Date
@@ -545,16 +581,22 @@ export default function ConnectionScreen() {
         host: targetHost,
         port: Number(port) || 22,
         username: username.trim() || 'root',
+        tcp_only: true,
+        tcpOnly: true,
       });
       const latency = Math.round(performance.now() - startTime);
       if (ok) {
         setProbeResult({ status: 'success', latency, message: `Port ${port || 22} reachable (${latency}ms)` });
       } else {
-        setProbeResult({ status: 'failed', latency, message: `Host unreachable on port ${port || 22}` });
+        const failMsg = `Host ${targetHost} unreachable on port ${port || 22}`;
+        setProbeResult({ status: 'failed', latency, message: failMsg });
+        notifyError(failMsg, 'Port 22 Probe Failed', 'SSH');
       }
     } catch (err: any) {
       const latency = Math.round(performance.now() - startTime);
-      setProbeResult({ status: 'failed', latency, message: err?.message || 'Connection timed out' });
+      const failMsg = err?.message || 'Connection timed out';
+      setProbeResult({ status: 'failed', latency, message: failMsg });
+      notifyError(failMsg, 'Port 22 Probe Failed', 'SSH');
     } finally {
       setIsTestingProbe(false);
     }
@@ -570,24 +612,45 @@ export default function ConnectionScreen() {
     return trimmed;
   };
 
+  // Unified Connection Error Alert helper (shows banner on Home + floating Alert Toast + updates probe badge)
+  const reportConnectionError = (message: string, serverLabel?: string, serverId?: string) => {
+    setErrorMsg(message);
+    notifyError(message, serverLabel ? `Connection Failed: ${serverLabel}` : 'Connection Failed', 'SSH');
+    if (
+      serverId &&
+      /(unreachable|timed out|timeout|refused|down|no route|failed|could not be probed|offline|closed|network)/i.test(message)
+    ) {
+      setProbeStatuses(prev => ({
+        ...prev,
+        [serverId]: { status: 'offline', message },
+      }));
+    }
+  };
+
   // Launch / Connect Handler with Apple-style progress
   const handleLaunch = async (connId?: string, overrideConn?: any, skipHostCheck: boolean = false) => {
     setIsConnecting(true);
     setErrorMsg(null);
     setConnectingStep('Resolving host address & routing network path...');
     setConnectingProgress(20);
+    const stepTimers: ReturnType<typeof setTimeout>[] = [];
+    const clearStepTimers = () => {
+      stepTimers.forEach(t => clearTimeout(t));
+      stepTimers.length = 0;
+    };
 
     try {
       const conn = overrideConn || (connId ? connections.find(c => c.id === connId) : null);
       const targetHost = (overrideConn?.host || conn?.host || host.trim() || '').trim();
       const targetPort = Number(overrideConn?.port || conn?.port || port) || 22;
       const targetUsername = (overrideConn?.username || conn?.username || username.trim() || 'root').trim();
+      const targetLabel = overrideConn?.name || conn?.name || targetHost;
       const effectiveAuthMethod = overrideConn?.authMethod || (overrideConn as any)?.auth_method || conn?.authMethod || (conn as any)?.auth_method || authMethod;
       const effectivePassword = overrideConn?.password || conn?.password || password;
       const effectiveKey = overrideConn?.privateKeyPath || (overrideConn as any)?.private_key_path || conn?.privateKeyPath || (conn as any)?.private_key_path || privateKeyPath || uploadedKey?.content;
 
       if (!targetHost) {
-        setErrorMsg('Please provide a remote Linux server host IP or domain.');
+        reportConnectionError('Please provide a remote Linux server host IP or domain.');
         setShake(true);
         setTimeout(() => setShake(false), 500);
         setIsConnecting(false);
@@ -601,7 +664,11 @@ export default function ConnectionScreen() {
         try {
           const verification = await sshVerifyHostKey(targetHost, targetPort);
           if (verification.status === 'failed' || verification.status === 'error') {
-            setErrorMsg(`Host verification failed: ${verification.message || 'Remote server host key could not be probed or verified.'}`);
+            reportConnectionError(
+              `Server '${targetLabel}' (${targetHost}:${targetPort}) is inactive or unreachable: ${verification.message || 'Remote server host key could not be probed or verified.'}`,
+              targetLabel,
+              connId
+            );
             setShake(true);
             setTimeout(() => setShake(false), 500);
             setIsConnecting(false);
@@ -619,7 +686,11 @@ export default function ConnectionScreen() {
             return;
           }
         } catch (verifyErr: any) {
-          setErrorMsg(`Host verification check failed: ${verifyErr?.message || verifyErr}`);
+          reportConnectionError(
+            `Server '${targetLabel}' (${targetHost}:${targetPort}) verification failed: ${verifyErr?.message || verifyErr}`,
+            targetLabel,
+            connId
+          );
           setShake(true);
           setTimeout(() => setShake(false), 500);
           setIsConnecting(false);
@@ -628,7 +699,7 @@ export default function ConnectionScreen() {
       }
 
       if (effectiveAuthMethod === 'password' && !effectivePassword) {
-        setErrorMsg('Please enter your SSH user password.');
+        reportConnectionError('Please enter your SSH user password.', targetLabel);
         setShake(true);
         setTimeout(() => setShake(false), 500);
         setIsConnecting(false);
@@ -636,27 +707,27 @@ export default function ConnectionScreen() {
       }
 
       if (effectiveAuthMethod === 'key' && !effectiveKey) {
-        setErrorMsg('Please select or specify your SSH private key file.');
+        reportConnectionError('Please select or specify your SSH private key file.', targetLabel);
         setShake(true);
         setTimeout(() => setShake(false), 500);
         setIsConnecting(false);
         return;
       }
 
-      setTimeout(() => {
+      stepTimers.push(setTimeout(() => {
         setConnectingStep('Negotiating SSH2 cryptographic handshake (Curve25519-SHA256)...');
         setConnectingProgress(45);
-      }, 400);
+      }, 400));
 
-      setTimeout(() => {
-        setConnectingStep(`Authenticating as ${targetUsername} (${authMethod === 'key' ? 'Public Key' : 'Password'})...`);
+      stepTimers.push(setTimeout(() => {
+        setConnectingStep(`Authenticating as ${targetUsername} (${effectiveAuthMethod === 'key' ? 'Public Key' : 'Password'})...`);
         setConnectingProgress(70);
-      }, 800);
+      }, 800));
 
-      setTimeout(() => {
+      stepTimers.push(setTimeout(() => {
         setConnectingStep('Allocating remote pseudo-terminal & SFTP filesystem channels...');
         setConnectingProgress(90);
-      }, 1200);
+      }, 1200));
 
       const targetId = connId || `server-${Date.now()}`;
       const targetConfig: any = {
@@ -718,11 +789,19 @@ export default function ConnectionScreen() {
       }
 
       await connect(targetId, targetConfig);
+      clearStepTimers();
       setConnectingProgress(100);
       setConnectingStep('Welcome to SSH Desktop. Launching desktop...');
     } catch (err: any) {
-      const msg = typeof err === 'string' ? err : err?.message || (typeof err === 'object' ? JSON.stringify(err) : String(err));
-      setErrorMsg(msg || 'Authentication failed: Please verify host address, port, and credentials.');
+      clearStepTimers();
+      const rawMsg = typeof err === 'string' ? err : err?.message || (typeof err === 'object' ? JSON.stringify(err) : String(err));
+      const conn = overrideConn || (connId ? connections.find(c => c.id === connId) : null);
+      const label = conn?.name || conn?.host || host.trim() || 'Server';
+      reportConnectionError(
+        rawMsg || 'Connection failed: Please verify the server is active and check host address, port, and credentials.',
+        label,
+        connId
+      );
       setShake(true);
       setTimeout(() => setShake(false), 500);
       setIsConnecting(false);
@@ -1263,6 +1342,8 @@ export default function ConnectionScreen() {
         isProbingAll={isProbingAll}
         agentKeyCount={agentStatus?.keys?.length || 0}
         localKeyCount={localKeys.length}
+        connectError={errorMsg}
+        onClearConnectError={() => setErrorMsg(null)}
       />
 
       {/* Bottom Session Controls Bar */}
