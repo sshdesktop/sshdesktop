@@ -7,6 +7,7 @@ import {
   Layers, Network, Monitor, Laptop, HelpCircle
 } from 'lucide-react';
 import SshDesktopLogo from './SshDesktopLogo';
+import { AppleMenuIcon } from './AppleMenuIcon';
 
 interface OnboardingGuideModalProps {
   isOpen: boolean;
@@ -131,7 +132,7 @@ export default function OnboardingGuideModal({
                 </div>
                 <div>
                   <h2 className="text-xl font-extrabold text-white tracking-tight">
-                    Welcome to SSH Desktop 2.0
+                    Welcome to SSH Desktop
                   </h2>
                   <p className="text-xs text-white/70 mt-1">
                     The Next-Generation GUI Workspace for Remote Linux & Cloud Infrastructure
@@ -339,7 +340,7 @@ export default function OnboardingGuideModal({
                   <span>Simultaneous Multi-Server Switching</span>
                 </div>
                 <p className="text-[11px] text-white/70 leading-relaxed">
-                  You can connect to multiple Linux servers simultaneously (e.g. Production API, Staging Database, Dev Worker).
+                  You can connect to multiple Linux servers simultaneously (e.g. Production API, Database Cluster, Worker Node).
                   Switch between them in 1 click from the horizontal server tab bar at the top of your desktop without disconnecting!
                 </p>
               </div>
@@ -485,7 +486,7 @@ export default function OnboardingGuideModal({
               </div>
 
               <div className="text-[11px] text-white/50 text-center">
-                Need to see this guide again? Click the <span className="font-bold text-white"> Apple menu</span> at the top of your screen anytime.
+                Need to see this guide again? Click the <span className="inline-flex items-center gap-1 font-bold text-white"><AppleMenuIcon className="w-3 h-3 inline-block" /> Apple menu</span> at the top of your screen anytime.
               </div>
             </div>
           )}

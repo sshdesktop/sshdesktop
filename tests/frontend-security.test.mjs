@@ -2308,7 +2308,7 @@ test('Settings Studio utility suite: timezone validation, date/time validation, 
 
   // 5. validateSettingsBackupPayload - Configuration schema validation
   const validBundle = {
-    version: '2.4.2',
+    version: '1.0.0',
     settings: { theme: 'light', terminalFontSize: 16, dockPosition: 'left' },
     connections: [{ id: 'srv1', name: 'Production', host: 'prod.example.com', port: 22, username: 'admin' }],
     securityPolicy: { role: 'operator', blockMetadataEgress: true }

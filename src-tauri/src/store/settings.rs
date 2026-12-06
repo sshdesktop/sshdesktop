@@ -49,6 +49,12 @@ pub struct AppSettings {
     pub editor_font_size: u32,
     #[serde(default = "default_dock_position")]
     pub dock_position: String,
+    #[serde(default)]
+    pub auto_hide_dock: bool,
+    #[serde(default)]
+    pub desktop_icon_size: Option<String>,
+    #[serde(default)]
+    pub auto_full_screen: Option<bool>,
     #[serde(default = "default_polling")]
     pub polling_interval_ms: u64,
     #[serde(default = "default_true")]
@@ -95,6 +101,9 @@ impl Default for AppSettings {
             terminal_color_scheme: default_color_scheme(),
             editor_font_size: default_font_size(),
             dock_position: default_dock_position(),
+            auto_hide_dock: false,
+            desktop_icon_size: Some("medium".into()),
+            auto_full_screen: Some(false),
             polling_interval_ms: default_polling(),
             show_hidden_files: true,
             wallpaper: Some("sonoma".into()),

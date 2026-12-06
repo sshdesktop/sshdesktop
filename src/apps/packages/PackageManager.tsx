@@ -260,11 +260,16 @@ export default function PackageManager() {
   const { runTerminalCommand } = useEditorStore();
   const { runCancellable } = useCancellableSshRequest(activeConnId);
 
+  const pkgManagerRef = useRef(pkgManager);
+  pkgManagerRef.current = pkgManager;
+
   // Detect Linux package manager on connection change
   useEffect(() => {
     packageDetectManager(activeConnId).then(pm => {
       if (pm && pm !== 'unknown') {
-        setPkgManager(pm.toLowerCase());
+        const normalized = pm.toLowerCase();
+        pkgManagerRef.current = normalized;
+        setPkgManager(normalized);
       }
     }).catch(() => {});
   }, [activeConnId]);
@@ -273,10 +278,10 @@ export default function PackageManager() {
   const loadPackages = useCallback(async () => {
     setLoading(true);
     try {
-      const batch = await runCancellable(async () => {
+      const batch = await runCancellable(async ({ signal }) => {
         const [allPkgs, upPkgs] = await Promise.all([
-          packageList(activeConnId),
-          packageUpgradable(activeConnId)
+          packageList(activeConnId, { signal }),
+          packageUpgradable(activeConnId, { signal })
         ]);
         return { allPkgs, upPkgs };
       });
@@ -284,7 +289,7 @@ export default function PackageManager() {
       const { allPkgs, upPkgs } = batch;
 
       // Query held packages in background non-destructively
-      const heldCmd = buildListHeldCommand(pkgManager as SupportedPackageManager);
+      const heldCmd = buildListHeldCommand(pkgManagerRef.current as SupportedPackageManager);
       const heldSet = new Set<string>();
       try {
         const heldRes = await sshExec(activeConnId, heldCmd);
@@ -324,7 +329,7 @@ export default function PackageManager() {
     } finally {
       setLoading(false);
     }
-  }, [activeConnId, pkgManager, runCancellable]);
+  }, [activeConnId, runCancellable]);
 
   useEffect(() => {
     loadPackages();

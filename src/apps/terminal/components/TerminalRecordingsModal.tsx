@@ -16,11 +16,14 @@ import {
 } from '../../../lib/tauri-bridge';
 import { PortalModal } from '../../../components/PortalModal';
 import { notifySuccess, notifyError } from '../../../components/alert-utils';
+import { appConfirm } from '../../../lib/app-dialog';
+import { useConnectionStore } from '../../../lib/store';
 
 interface TerminalRecordingsModalProps {
   isOpen: boolean;
   onClose: () => void;
   initialSelectedId?: string | null;
+  connId?: string | null;
 }
 
 interface AsciicastFrame {
@@ -252,7 +255,17 @@ export const TerminalRecordingsModal: React.FC<TerminalRecordingsModalProps> = (
   isOpen,
   onClose,
   initialSelectedId,
+  connId,
 }) => {
+  const storeActiveConnectionId = useConnectionStore((s) => s.activeConnectionId);
+  const connections = useConnectionStore((s) => s.connections);
+  const effectiveConnId = connId || storeActiveConnectionId || undefined;
+  const activeServer = connections.find((c) => c.id === effectiveConnId);
+  const remoteStoragePath = `/home/${activeServer?.username || '$USER'}/.sshdesktop/recordings`;
+  const displayRemotePath = activeServer?.username === 'root'
+    ? '/root/.sshdesktop/recordings'
+    : remoteStoragePath;
+
   const [recordings, setRecordings] = useState<SessionRecordingMeta[]>([]);
   const [loading, setLoading] = useState(false);
   const [search, setSearch] = useState('');
@@ -281,36 +294,49 @@ export const TerminalRecordingsModal: React.FC<TerminalRecordingsModalProps> = (
   const currentTimeRef = useRef<number>(0);
   currentTimeRef.current = currentTime;
 
-  // Fetch recordings list
+  // Fetch recordings list stored on the currently active server only
   const loadRecordings = useCallback(async () => {
+    if (!effectiveConnId) {
+      setRecordings([]);
+      setSelectedRecording(null);
+      return;
+    }
     setLoading(true);
     try {
-      const list = await recordingsList();
+      const list = await recordingsList(effectiveConnId);
       const safeList = Array.isArray(list) ? list : [];
       setRecordings(safeList);
       if (initialSelectedId) {
         const found = safeList.find(r => r.id === initialSelectedId);
-        if (found) setSelectedRecording(found);
-        else if (safeList.length > 0) setSelectedRecording(safeList[0]);
-      } else if (safeList.length > 0 && !selectedRecording) {
-        setSelectedRecording(safeList[0]);
+        setSelectedRecording(found || safeList[0] || null);
+      } else {
+        setSelectedRecording((prev) => {
+          if (prev && safeList.some((r) => r.id === prev.id)) return prev;
+          return safeList[0] || null;
+        });
       }
     } catch (err: any) {
       console.warn('Failed loading recordings:', err);
+      setRecordings([]);
+      setSelectedRecording(null);
     } finally {
       setLoading(false);
     }
-  }, [initialSelectedId]);
+  }, [effectiveConnId, initialSelectedId]);
 
   useEffect(() => {
+    setRecordings([]);
+    setSelectedRecording(null);
+    setParsedCast(null);
+    setRawContent('');
     if (isOpen) {
       loadRecordings();
     }
-  }, [isOpen, loadRecordings]);
+  }, [isOpen, effectiveConnId, loadRecordings]);
 
   // Load cast content when selectedRecording changes
   useEffect(() => {
-    if (!selectedRecording) {
+    if (!selectedRecording || !effectiveConnId) {
       setParsedCast(null);
       setRawContent('');
       return;
@@ -321,7 +347,7 @@ export const TerminalRecordingsModal: React.FC<TerminalRecordingsModalProps> = (
     setCurrentTime(0);
     currentFrameIdxRef.current = 0;
 
-    recordingsGet(selectedRecording.id)
+    recordingsGet(selectedRecording.id, effectiveConnId)
       .then(content => {
         if (cancelled) return;
         setRawContent(content || '');
@@ -340,7 +366,7 @@ export const TerminalRecordingsModal: React.FC<TerminalRecordingsModalProps> = (
     return () => {
       cancelled = true;
     };
-  }, [selectedRecording?.id]);
+  }, [selectedRecording?.id, effectiveConnId]);
 
   // Seek playback to specific timestamp
   const seekToTime = useCallback((targetSec: number) => {
@@ -578,9 +604,13 @@ export const TerminalRecordingsModal: React.FC<TerminalRecordingsModalProps> = (
   };
 
   const handleDelete = async (rec: SessionRecordingMeta) => {
-    if (!confirm(`Are you sure you want to delete session recording "${rec.title}"?`)) return;
+    const confirmed = await appConfirm(
+      `Are you sure you want to delete session recording "${rec.title}"?`,
+      { title: 'Delete Session Recording', confirmText: 'Delete', variant: 'danger' }
+    );
+    if (!confirmed) return;
     try {
-      await recordingsDelete(rec.id);
+      await recordingsDelete(rec.id, effectiveConnId);
       notifySuccess('Session recording deleted', 'Recordings', 'Terminal');
       const nextList = recordings.filter(r => r.id !== rec.id);
       setRecordings(nextList);
@@ -630,8 +660,8 @@ export const TerminalRecordingsModal: React.FC<TerminalRecordingsModalProps> = (
                   </span>
                 )}
               </div>
-              <p className="text-[11px] text-gray-400 mt-0.5">
-                Inspect, review, scrub, and export captured terminal sessions in full fidelity
+              <p className="text-[11px] text-gray-400 mt-0.5 font-mono">
+                Server: <span className="text-purple-300">{activeServer?.name || activeServer?.host || 'Disconnected'}</span> · Stored in <span className="text-gray-300">{displayRemotePath}</span>
               </p>
             </div>
           </div>

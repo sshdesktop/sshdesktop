@@ -265,8 +265,8 @@ test('Website API Manifest: public/api/version.json is valid and covers all 14 p
   assert.ok(fs.existsSync(filePath), 'public/api/version.json must exist');
 
   const content = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-  assert.equal(content.version, '2.4.2');
-  assert.equal(content.tag_name, 'v2.4.2');
+  assert.equal(content.version, '1.0.0');
+  assert.equal(content.tag_name, 'v1.0.0');
   assert.ok(Array.isArray(content.packages), 'packages must be an array');
   assert.equal(content.packages.length, 14, 'packages array must contain all 14 official packages');
   assert.ok(Array.isArray(content.assets), 'assets array must exist');
@@ -278,4 +278,20 @@ test('Website API Manifest: public/api/version.json is valid and covers all 14 p
     assert.ok(pkg.sha256 && pkg.sha256.length === 64, `sha256 64-char hex must exist for ${pkg.name}`);
     assert.ok(pkg.size_bytes > 0, `size_bytes must be > 0 for ${pkg.name}`);
   }
+});
+
+test('Startup update check runs live on app open and mounts SoftwareUpdateModal at root in App.tsx', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+
+  const appSrc = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8');
+  const desktopSrc = fs.readFileSync(path.resolve('src/shell/Desktop.tsx'), 'utf8');
+  const checkerSrc = fs.readFileSync(path.resolve('src/lib/update-checker.ts'), 'utf8');
+
+  assert.match(appSrc, /<SoftwareUpdateModal \/>/);
+  assert.doesNotMatch(desktopSrc, /<SoftwareUpdateModal \/>/);
+  assert.match(appSrc, /checkForUpdates\(false\)/);
+  assert.match(appSrc, /sshdesktop:open-update-modal/);
+  assert.match(checkerSrc, /export function getCachedUpdateResult/);
+  assert.match(checkerSrc, /parsed\.currentVersion !== CURRENT_APP_VERSION/);
 });

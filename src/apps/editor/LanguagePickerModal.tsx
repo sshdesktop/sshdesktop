@@ -51,7 +51,7 @@ export const LanguagePickerModal: React.FC<LanguagePickerModalProps> = ({
     }
   }, [isOpen]);
 
-  // Categories for filter pills
+  // Categories for filter pills (covers every LanguageDefinition['category'])
   const categories = useMemo(() => [
     'All',
     'Popular',
@@ -61,7 +61,9 @@ export const LanguagePickerModal: React.FC<LanguagePickerModalProps> = ({
     'Scripting',
     'Database',
     'Markup',
-  ], []);
+    'Systems',
+    'Other',
+  ].filter(cat => cat === 'All' || cat === 'Popular' || ALL_LANGUAGES.some(l => l.category === cat)), []);
 
   // Filtered languages based on search query and category
   const filteredLanguages = useMemo(() => {
@@ -266,6 +268,13 @@ export const LanguagePickerModal: React.FC<LanguagePickerModalProps> = ({
                   </div>
 
                   <div className="flex items-center space-x-2 shrink-0 ml-2">
+                    <span
+                      className="text-[9px] px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-300 border border-blue-500/20 font-mono flex items-center gap-0.5"
+                      title="IntelliSense keywords, snippets, and buffer symbol completions enabled"
+                    >
+                      <Sparkles className="w-2.5 h-2.5" />
+                      <span>Smart</span>
+                    </span>
                     <span className="text-[9px] px-1.5 py-0.5 rounded bg-white/5 text-gray-400 font-mono">
                       {lang.category}
                     </span>

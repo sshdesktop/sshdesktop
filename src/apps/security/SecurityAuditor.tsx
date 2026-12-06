@@ -673,7 +673,7 @@ export default function SecurityAuditor() {
       content = filtered.map(e => {
         const severity = e.status === 'ok' ? '3' : '7';
         const safeDetails = String(e.details || '').replace(/\|/g, '\\|');
-        return `CEF:0|SSHDesktop|SSHDesktop|2.4.2|${e.event}|${e.event}|${severity}|suser=${e.username} dst=${e.target} outcome=${e.status} cs1=${e.hash} cs1Label=EventHash cs2=${e.prev_hash || 'root'} cs2Label=PrevHash msg=${safeDetails}`;
+        return `CEF:0|SSHDesktop|SSHDesktop|1.0.0|${e.event}|${e.event}|${severity}|suser=${e.username} dst=${e.target} outcome=${e.status} cs1=${e.hash} cs1Label=EventHash cs2=${e.prev_hash || 'root'} cs2Label=PrevHash msg=${safeDetails}`;
       }).join('\n');
     } else if (format === 'syslog') {
       mime = 'text/plain;charset=utf-8';

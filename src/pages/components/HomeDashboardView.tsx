@@ -88,10 +88,11 @@ export default function HomeDashboardView({
     return Array.from(set);
   }, [connections]);
 
-  // Metric computations
+  // Metric computations scoped to active connections
   const totalServers = connections.length;
-  const onlineCount = Object.values(probeStatuses).filter(p => p.status === 'online').length;
-  const offlineCount = Object.values(probeStatuses).filter(p => p.status === 'offline').length;
+  const onlineCount = connections.filter(c => probeStatuses[c.id]?.status === 'online').length;
+  const offlineCount = connections.filter(c => probeStatuses[c.id]?.status === 'offline').length;
+  const testingCount = connections.filter(c => probeStatuses[c.id]?.status === 'testing').length;
   const bastionCount = connections.filter(c => Boolean(c.proxy_jump || (c as any).proxyJump)).length;
   const prodCount = connections.filter(c => {
     const g = (c.group || '').toLowerCase();
@@ -110,16 +111,6 @@ export default function HomeDashboardView({
           const n = (c.name || '').toLowerCase();
           const tags = Array.isArray(c.tags) ? c.tags.join(' ').toLowerCase() : '';
           if (!g.includes('prod') && !n.includes('prod') && !tags.includes('prod')) return false;
-        } else if (selectedGroup === '__staging') {
-          const g = (c.group || '').toLowerCase();
-          const n = (c.name || '').toLowerCase();
-          const tags = Array.isArray(c.tags) ? c.tags.join(' ').toLowerCase() : '';
-          if (!g.includes('stag') && !n.includes('stag') && !tags.includes('stag')) return false;
-        } else if (selectedGroup === '__dev') {
-          const g = (c.group || '').toLowerCase();
-          const n = (c.name || '').toLowerCase();
-          const tags = Array.isArray(c.tags) ? c.tags.join(' ').toLowerCase() : '';
-          if (!g.includes('dev') && !n.includes('dev') && !tags.includes('dev')) return false;
         } else {
           if ((c.group || 'Servers') !== selectedGroup) return false;
         }
@@ -176,12 +167,6 @@ export default function HomeDashboardView({
     const combined = `${conn.group || ''} ${conn.name || ''} ${Array.isArray(conn.tags) ? conn.tags.join(' ') : ''}`.toLowerCase();
     if (combined.includes('prod')) {
       return { label: 'PRODUCTION', bg: 'bg-rose-500/20', text: 'text-rose-400', border: 'border-rose-500/30' };
-    }
-    if (combined.includes('stag')) {
-      return { label: 'STAGING', bg: 'bg-amber-500/20', text: 'text-amber-400', border: 'border-amber-500/30' };
-    }
-    if (combined.includes('dev')) {
-      return { label: 'DEVELOPMENT', bg: 'bg-emerald-500/20', text: 'text-emerald-400', border: 'border-emerald-500/30' };
     }
     if (combined.includes('db') || combined.includes('data')) {
       return { label: 'DATABASE', bg: 'bg-cyan-500/20', text: 'text-cyan-400', border: 'border-cyan-500/30' };
@@ -316,23 +301,27 @@ export default function HomeDashboardView({
               </div>
             </div>
 
-            {/* Metric 2: Live Reachable */}
+            {/* Metric 2: Live Reachable (Online & Offline counts) */}
             <div className="bg-[#141624]/85 backdrop-blur-xl border border-white/10 rounded-2xl p-3.5 flex items-center justify-between shadow-lg">
               <div className="space-y-0.5">
                 <span className="text-[11px] font-medium text-white/60 uppercase tracking-wider">Health Status</span>
-                <div className={`text-xl font-bold flex items-baseline space-x-2 ${
-                  onlineCount > 0 ? 'text-emerald-400' : offlineCount > 0 ? 'text-rose-400' : 'text-emerald-400'
-                }`}>
-                  <span>
-                    {onlineCount > 0
-                      ? `${onlineCount} Online`
-                      : offlineCount > 0
-                      ? `${offlineCount} Offline`
-                      : 'Standby'}
+                <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5 text-sm font-bold">
+                  <span className="inline-flex items-center space-x-1 text-emerald-400">
+                    <span className="w-2 h-2 rounded-full bg-emerald-400" />
+                    <span>{onlineCount} Online</span>
                   </span>
+                  <span className="inline-flex items-center space-x-1 text-rose-400">
+                    <span className="w-2 h-2 rounded-full bg-rose-400" />
+                    <span>{offlineCount} Offline</span>
+                  </span>
+                  {testingCount > 0 && (
+                    <span className="text-[10px] font-normal text-blue-300">
+                      ({testingCount} checking...)
+                    </span>
+                  )}
                 </div>
               </div>
-              <div className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
+              <div className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shrink-0">
                 <Activity className="w-5 h-5" />
               </div>
             </div>
@@ -396,32 +385,6 @@ export default function HomeDashboardView({
                 <span>Production ({prodCount})</span>
               </button>
             )}
-
-            <button
-              type="button"
-              onClick={() => setSelectedGroup('__staging')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all flex items-center space-x-1.5 cursor-pointer ${
-                selectedGroup === '__staging'
-                  ? 'bg-amber-600 text-white shadow-sm'
-                  : 'bg-white/5 text-amber-300/80 hover:text-amber-200 hover:bg-white/10'
-              }`}
-            >
-              <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
-              <span>Staging</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setSelectedGroup('__dev')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all flex items-center space-x-1.5 cursor-pointer ${
-                selectedGroup === '__dev'
-                  ? 'bg-emerald-600 text-white shadow-sm'
-                  : 'bg-white/5 text-emerald-300/80 hover:text-emerald-200 hover:bg-white/10'
-              }`}
-            >
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-              <span>Development</span>
-            </button>
 
             {allGroups.map(grp => (
               <button
@@ -605,7 +568,7 @@ export default function HomeDashboardView({
                           ) : probe?.status === 'online' ? (
                             <>
                               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                              <span className="text-emerald-400 font-semibold">{probe.latency}ms</span>
+                              <span className="text-emerald-400 font-semibold">Online · {probe.latency}ms</span>
                             </>
                           ) : probe?.status === 'offline' ? (
                             <>
@@ -712,7 +675,7 @@ export default function HomeDashboardView({
                             ) : probe?.status === 'online' ? (
                               <>
                                 <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                                <span className="text-[10px] text-emerald-400 font-mono">{probe.latency}ms</span>
+                                <span className="text-[10px] text-emerald-400 font-mono">Online · {probe.latency}ms</span>
                               </>
                             ) : probe?.status === 'offline' ? (
                               <>

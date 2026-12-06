@@ -3,6 +3,7 @@ import { Folder, Archive, FileText, HardDrive, FileCode, Download, Terminal, X, 
 import { RemoteFile, getFileKind } from '../types';
 import { sftpChmod, sftpFolderSize, sftpListDir } from '../../../lib/tauri-bridge';
 import { PortalModal } from '../../../components/PortalModal';
+import { appAlert } from '../../../lib/app-dialog';
 
 interface GetInfoModalProps {
   isOpen?: boolean;
@@ -251,7 +252,7 @@ export const GetInfoModal: React.FC<GetInfoModalProps> = ({
                         onReload();
                         showToast(`Permissions updated to ${p.mode}`);
                       } catch (err: any) {
-                        alert(`Failed to set mode: ${err?.message || err}`);
+                        appAlert(`Failed to set mode: ${err?.message || err}`, { title: 'Permission Error', variant: 'error' });
                       }
                     }}
                     className="px-2 py-1 rounded-lg bg-white/5 hover:bg-blue-600 hover:text-white text-[10px] font-mono text-gray-300 text-center transition-colors border border-white/5"

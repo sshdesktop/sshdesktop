@@ -237,14 +237,19 @@ test('4-Edge Start Bar (Dock): supports left, bottom, right, and top positions a
     assert.equal(validated.cleanData.settings.dockPosition, pos);
   }
 
-  // 5. UI components expose all 4 edges cleanly
+  // 5. UI components expose all 4 edges cleanly and default Start Bar position to bottom
   const dockSrc = fs.readFileSync(path.join(ROOT, 'src/shell/Dock.tsx'), 'utf8');
   const settingsUiSrc = fs.readFileSync(path.join(ROOT, 'src/apps/settings/AppSettings.tsx'), 'utf8');
   const ctxMenuSrc = fs.readFileSync(path.join(ROOT, 'src/shell/desktop/DesktopContextMenu.tsx'), 'utf8');
+  const serverJs = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
   assert.match(dockSrc, /DOCK_EDGE_CONFIG/);
+  assert.match(dockSrc, /DOCK_POSITIONS: readonly DockPosition\[\] = \['bottom', 'left', 'right', 'top'\]/);
   assert.match(dockSrc, /Start Bar Position/);
   assert.match(settingsUiSrc, /Start Bar \(Dock\) Screen Position/);
   assert.match(ctxMenuSrc, /Start Bar Position/);
+  assert.match(ctxMenuSrc, /\['bottom', 'left', 'right', 'top'\]/);
+  assert.match(serverJs, /dock_position:\s*'bottom'/);
+  assert.equal(settingsUtils.getDefaultSettings().dockPosition, 'bottom');
 });
 
 test('Port-22 Reachability Probe & Deactive Server Connect Alerts: probes TCP port cleanly and surfaces connect errors', () => {
@@ -256,21 +261,122 @@ test('Port-22 Reachability Probe & Deactive Server Connect Alerts: probes TCP po
 
   // Rust & Node TCP reachability probe when probing port 22 without auth creds
   assert.match(connRust, /pub tcp_only:\s*Option<bool>/);
+  assert.match(connRust, /#\[serde\(default\)\]\s*pub name:\s*String/);
   assert.match(connRust, /async fn probe_tcp_reachability/);
-  assert.match(connRust, /TcpStream::connect\(\(host,\s*port\)\)/);
+  assert.match(connRust, /TcpStream::connect\(addr\)/);
   assert.match(serverJs, /const tcpOnly = Boolean\(config\.tcp_only \|\| config\.tcpOnly \|\| !hasCreds\)/);
-  assert.match(serverJs, /net\.createConnection\(\{[\s\S]*host:\s*connectConfig\.host/);
+  assert.match(serverJs, /async function probeTcpReachability/);
+  assert.match(serverJs, /probeTcpReachability\(connectConfig\.host,\s*connectConfig\.port\)/);
 
-  // ConnectionScreen passes tcp_only: true on health probes & calls notifyError on connect failure
-  assert.match(connScreen, /handleProbeSingleHost[\s\S]*tcp_only:\s*true/);
+  // ConnectionScreen passes name + tcp_only: true on health probes (without duplicate camelCase tcpOnly alias
+  // that causes Rust serde `duplicate field tcp_only` rejection) & calls notifyError on connect failure
+  assert.match(connScreen, /handleProbeSingleHost[\s\S]*name:\s*conn\.name \|\| cleanHost[\s\S]*tcp_only:\s*true/);
+  assert.match(connScreen, /handleTestProbe[\s\S]*name:\s*selectedConn\?\.name \|\| targetHost[\s\S]*tcp_only:\s*true/);
+  assert.doesNotMatch(connScreen, /\btcpOnly\b/, 'Must not send duplicate tcpOnly alias alongside tcp_only');
   assert.match(connScreen, /reportConnectionError/);
   assert.match(connScreen, /connectError=\{errorMsg\}/);
 
-  // HomeDashboardView renders prominent error alert banner & password modal error
+  // HomeDashboardView renders prominent error alert banner, both Online & Offline counts, & Online badge on active servers
   assert.match(homeDash, /role="alert"[\s\S]*Server Connection Failed[\s\S]*\{connectError\}/);
-  assert.match(homeDash, /offlineCount > 0\s*\?\s*`\$\{offlineCount\} Offline`/);
+  assert.match(homeDash, /\{onlineCount\} Online/);
+  assert.match(homeDash, /\{offlineCount\} Offline/);
+  assert.match(homeDash, /Online · \{probe\.latency\}ms/);
 
   // Taskbar alerts user instead of swallowing error when next server is deactive/offline
   assert.match(taskbarSrc, /notifyError\(msg, `Cannot Connect \(\$\{c\.name \|\| c\.host\}\)`/);
   assert.match(taskbarSrc, /notifyError\(msg, `Server Unreachable/);
+});
+
+test('Start Bar persistence, Dashboard UI polish (no 2.0, SVG Apple menu, no Staging/Dev defaults, auto-probe on open & add/edit)', () => {
+  const storeSrc = fs.readFileSync(path.join(ROOT, 'src/lib/store.ts'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(ROOT, 'src/App.tsx'), 'utf8');
+  const settingsRs = fs.readFileSync(path.join(ROOT, 'src-tauri/src/store/settings.rs'), 'utf8');
+  const connScreen = fs.readFileSync(path.join(ROOT, 'src/pages/ConnectionScreen.tsx'), 'utf8');
+  const homeDash = fs.readFileSync(path.join(ROOT, 'src/pages/components/HomeDashboardView.tsx'), 'utf8');
+  const onboardingSrc = fs.readFileSync(path.join(ROOT, 'src/components/OnboardingGuideModal.tsx'), 'utf8');
+
+  // 1. Start Bar position & auto_hide_dock persist cleanly without pre-auth default overwrites
+  assert.match(storeSrc, /hydrateFromBackend/);
+  assert.match(storeSrc, /auto_hide_dock:\s*Boolean\(state\.autoHideDock\)/);
+  assert.match(appSrc, /hydrateFromBackend\(saved\)/);
+  assert.match(settingsRs, /pub auto_hide_dock:\s*bool/);
+
+  // 2. No 2.0 badge on Server Infrastructure Dashboard header or onboarding welcome
+  assert.doesNotMatch(connScreen, />2\.0<\/span>/);
+  assert.doesNotMatch(onboardingSrc, /Welcome to SSH Desktop 2\.0/);
+
+  // 3. Cross-platform Apple Menu SVG icon instead of macOS-only U+F8FF private-use glyph
+  assert.doesNotMatch(connScreen, /\uF8FF/);
+  assert.doesNotMatch(onboardingSrc, /\uF8FF/);
+  assert.match(connScreen, /<AppleMenuIcon/);
+
+  // 4. Auto-probe on app open and on server add/edit
+  assert.match(connScreen, /probedSignaturesRef/);
+  assert.match(connScreen, /void handleProbeSingleHost\(updatedConn\)/);
+  assert.match(connScreen, /void handleProbeSingleHost\(newConn\)/);
+
+  // 5. No hardcoded Staging / Development filter tabs on Dashboard
+  assert.doesNotMatch(homeDash, /__staging/);
+  assert.doesNotMatch(homeDash, /__dev/);
+
+  // 6. Desktop persists dockPosition/autoHideDock changes back to remote ~/.sshdesktop/settings.json
+  const desktopSrc = fs.readFileSync(path.join(ROOT, 'src/shell/Desktop.tsx'), 'utf8');
+  assert.match(desktopSrc, /saveSettingsToServer\(/);
+  assert.match(desktopSrc, /getSyncSettingsSnapshot/);
+  assert.match(desktopSrc, /lastSyncedSnapshotRef/);
+});
+
+test('probeTcpReachability reaches active IPv4/localhost listener and reports closed port offline', async () => {
+  const net = await import('node:net');
+  process.env.SSHDESKTOP_LIB_ONLY = '1';
+  const { probeTcpReachability } = await import(pathToFileURL(path.join(ROOT, 'server.js')).href);
+
+  const server = net.createServer((sock) => sock.destroy());
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  try {
+    assert.equal(await probeTcpReachability('127.0.0.1', port), true);
+    // Regression check: 'localhost' on IPv4-only listener (AAAA ::1 refuses, A 127.0.0.1 succeeds)
+    assert.equal(await probeTcpReachability('localhost', port), true);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+
+  assert.equal(await probeTcpReachability('127.0.0.1', port), false);
+});
+
+test('probeSshHostKeyNative captures SSH host key natively without requiring ssh-keyscan CLI', async () => {
+  const { default: ssh2Pkg } = await import('ssh2');
+  const SshServer = ssh2Pkg.Server;
+
+  process.env.SSHDESKTOP_LIB_ONLY = '1';
+  const { probeSshHostKeyNative } = await import(pathToFileURL(path.join(ROOT, 'server.js')).href);
+
+  const { private: privateKey } = ssh2Pkg.utils.generateKeyPairSync('ed25519');
+
+  const sshServer = new SshServer({ hostKeys: [privateKey] }, (client) => {
+    client.on('authentication', (ctx) => ctx.reject());
+    client.on('error', () => {});
+  });
+
+  await new Promise((resolve) => sshServer.listen(0, '127.0.0.1', resolve));
+  const { port } = sshServer.address();
+
+  try {
+    const keyInfo = await probeSshHostKeyNative('127.0.0.1', port, 5000);
+    assert.equal(keyInfo.keyType, 'ssh-ed25519');
+    assert.ok(keyInfo.keyB64 && keyInfo.keyB64.length > 20, 'Captured base64 public key must be non-empty');
+
+    const dualStackInfo = await probeSshHostKeyNative('localhost', port, 5000);
+    assert.equal(dualStackInfo.keyType, 'ssh-ed25519');
+    assert.equal(dualStackInfo.keyB64, keyInfo.keyB64);
+  } finally {
+    await new Promise((resolve) => sshServer.close(resolve));
+  }
+
+  // Verify server.js combines DATA_DIR/known_hosts and ~/.ssh/known_hosts cleanly
+  const serverJs = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
+  assert.match(serverJs, /readCombinedKnownHostsContents/);
+  assert.match(serverJs, /probeSshHostKeyNative\(host, port\)/);
 });

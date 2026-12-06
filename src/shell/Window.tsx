@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useMemo } from 'react';
 import { Rnd } from 'react-rnd';
 import { useWindowStore, useSettingsStore } from '../lib/store';
+import { appConfirm } from '../lib/app-dialog';
 import { WindowState } from '../lib/types';
 import { useApiStore } from '../apps/api/apiStore';
 import { motion, AnimatePresence } from 'framer-motion';
@@ -350,13 +351,14 @@ export default function Window({
               type="button"
               onMouseDown={(e) => e.stopPropagation()}
               onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => { 
+              onClick={async (e) => { 
                 e.stopPropagation(); 
                 if (win.appId === 'api') {
                   const dirtyTabs = useApiStore.getState().tabs.filter(t => t.isDirty);
                   if (dirtyTabs.length > 0) {
-                    const ok = window.confirm(
-                      `API Studio has ${dirtyTabs.length} unsaved request tab(s).\n\nAre you sure you want to close API Studio and discard unsaved changes?`
+                    const ok = await appConfirm(
+                      `API Studio has ${dirtyTabs.length} unsaved request tab(s).\n\nAre you sure you want to close API Studio and discard unsaved changes?`,
+                      { title: 'Close API Studio', confirmText: 'Discard & Close', variant: 'warning' }
                     );
                     if (!ok) return;
                   }

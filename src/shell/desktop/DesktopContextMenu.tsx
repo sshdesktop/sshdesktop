@@ -199,7 +199,7 @@ export default function DesktopContextMenu({
           Start Bar Position
         </div>
         <div className={`flex items-center space-x-1 px-2 py-1 mx-1 rounded-lg ${isLight ? 'bg-slate-100' : 'bg-white/[0.04]'}`}>
-          {(['left', 'bottom', 'right', 'top'] as const).map(pos => (
+          {(['bottom', 'left', 'right', 'top'] as const).map(pos => (
             <button
               key={pos}
               type="button"

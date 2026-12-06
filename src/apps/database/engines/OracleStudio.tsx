@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { appAlert, appPrompt } from '../../../lib/app-dialog';
 import {
   Table,
   Play,
@@ -418,7 +419,7 @@ export const OracleStudio: React.FC<OracleStudioProps> = ({ profile, onDisconnec
     if (!selectedTable) return;
     const pkCol = structureCols.find(c => c.isPrimaryKey) || structureCols[0];
     if (!pkCol) {
-      alert('Cannot delete row: no primary key column defined.');
+      appAlert('Cannot delete row: no primary key column defined.');
       return;
     }
     const val = row[pkCol.name];
@@ -427,7 +428,7 @@ export const OracleStudio: React.FC<OracleStudioProps> = ({ profile, onDisconnec
       await dbExecuteQuery(profile.id, `DELETE FROM "${currentSchema}"."${selectedTable}" WHERE "${pkCol.name}" = ${whereVal};`);
       loadTableDataGrid(selectedTable);
     } catch (e: any) {
-      alert(`Delete Error: ${e?.message || e}`);
+      appAlert(`Delete Error: ${e?.message || e}`);
     }
   };
 
@@ -436,7 +437,7 @@ export const OracleStudio: React.FC<OracleStudioProps> = ({ profile, onDisconnec
       await dbExecuteQuery(profile.id, `TRUNCATE TABLE "${currentSchema}"."${tbl}";`);
       loadTableDataGrid(tbl);
     } catch (e: any) {
-      alert(`Truncate Error: ${e?.message || e}`);
+      appAlert(`Truncate Error: ${e?.message || e}`);
     }
   };
 
@@ -446,19 +447,19 @@ export const OracleStudio: React.FC<OracleStudioProps> = ({ profile, onDisconnec
       loadOracleSchema();
       if (selectedTable === tbl) setSelectedTable(null);
     } catch (e: any) {
-      alert(`Drop Error: ${e?.message || e}`);
+      appAlert(`Drop Error: ${e?.message || e}`);
     }
   };
 
   const handleRenameTable = async (tbl: string) => {
-    const newName = prompt(`Enter new name for table "${tbl}":`, tbl);
+    const newName = await appPrompt(`Enter new name for table "${tbl}":`, tbl, { title: 'Rename Table', confirmText: 'Rename' });
     if (!newName || newName === tbl) return;
     try {
       await dbExecuteQuery(profile.id, `RENAME "${tbl}" TO "${newName}";`);
       loadOracleSchema();
       if (selectedTable === tbl) setSelectedTable(newName);
     } catch (e: any) {
-      alert(`Rename Error: ${e?.message || e}`);
+      appAlert(`Rename Error: ${e?.message || e}`);
     }
   };
 
@@ -493,7 +494,7 @@ export const OracleStudio: React.FC<OracleStudioProps> = ({ profile, onDisconnec
     try {
       const ddl = await dbGetObjectDefinition(profile.id, type, name, currentSchema);
       if (!ddl || ddl.trim().length === 0) {
-        alert(`Live DDL unavailable: Oracle connector is not implemented.`);
+        appAlert(`Live DDL unavailable: Oracle connector is not implemented.`);
         return;
       }
 
@@ -513,7 +514,7 @@ export const OracleStudio: React.FC<OracleStudioProps> = ({ profile, onDisconnec
       setActiveTabId(newId);
       setActiveTab('editor');
     } catch (err: any) {
-      alert(`Failed to load definition for ${type} ${name}: ${err?.message || err}`);
+      appAlert(`Failed to load definition for ${type} ${name}: ${err?.message || err}`);
     }
   };
 

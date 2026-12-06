@@ -313,8 +313,9 @@ pub async fn run_cmd(state: &AppState, conn_id: &str, command: &str) -> (String,
                 cmd.arg("-ssh")
                     .arg("-batch")          // never prompt for host key
                     .arg("-P").arg(&port)
-                    .arg("-l").arg(&user)
-                    .arg("-pwfile").arg(password_file.path())
+                    .arg("-l").arg(&user);
+                crate::ssh::connection::apply_plink_trusted_hostkeys(&mut cmd, &host, conn.config.port);
+                cmd.arg("-pwfile").arg(password_file.path())
                     .arg(&host)
                     .arg(command)
                     .stdin(std::process::Stdio::null())
@@ -390,6 +391,7 @@ pub async fn run_cmd(state: &AppState, conn_id: &str, command: &str) -> (String,
                 .arg("-batch")
                 .arg("-P").arg(&port)
                 .arg("-l").arg(&user);
+            crate::ssh::connection::apply_plink_trusted_hostkeys(&mut cmd, &host, conn.config.port);
 
             if let Some(key_path) = selected_key_path {
                 cmd.arg("-i").arg(key_path);
@@ -447,6 +449,7 @@ pub async fn run_cmd(state: &AppState, conn_id: &str, command: &str) -> (String,
     }
     #[cfg(windows)]
     ssh_cmd.creation_flags(0x08000000);
+    crate::ssh::connection::apply_isolated_ssh_config(&mut ssh_cmd, conn.config.proxy_jump.as_deref());
 
     ssh_cmd
         .arg("-p").arg(&port)
@@ -778,8 +781,9 @@ pub async fn run_cmd_with_stdin(
             cmd.arg("-ssh")
                 .arg("-batch")
                 .arg("-P").arg(&port)
-                .arg("-l").arg(&user)
-                .arg("-pwfile").arg(password_file.path())
+                .arg("-l").arg(&user);
+            crate::ssh::connection::apply_plink_trusted_hostkeys(&mut cmd, &host, conn.config.port);
+            cmd.arg("-pwfile").arg(password_file.path())
                 .arg(&host)
                 .arg(command)
                 .stdin(std::process::Stdio::piped())
@@ -822,6 +826,7 @@ pub async fn run_cmd_with_stdin(
             .arg("-batch")
             .arg("-P").arg(&port)
             .arg("-l").arg(&user);
+        crate::ssh::connection::apply_plink_trusted_hostkeys(&mut cmd, &host, conn.config.port);
         if let Some(key_path) = &conn.config.private_key_path {
             if let Some(resolved_key) = crate::ssh::connection::resolve_key_path(key_path) {
                 cmd.arg("-i").arg(resolved_key);
@@ -860,6 +865,7 @@ pub async fn run_cmd_with_stdin(
     ssh_cmd.kill_on_drop(true);
     #[cfg(windows)]
     ssh_cmd.creation_flags(0x08000000);
+    crate::ssh::connection::apply_isolated_ssh_config(&mut ssh_cmd, conn.config.proxy_jump.as_deref());
     ssh_cmd
         .arg("-p").arg(&port)
         .arg("-o").arg("StrictHostKeyChecking=yes")

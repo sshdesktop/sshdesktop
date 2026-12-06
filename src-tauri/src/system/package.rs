@@ -356,7 +356,7 @@ fn build_install_command(pm: &str, raw_name: &str) -> (String, Option<String>) {
     if lower == "kubectl" {
         let install_cmd = match pm {
             "pacman" => "pacman -S --noconfirm kubectl 2>&1",
-            _ => "((command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y kubectl 2>&1) || (command -v dnf >/dev/null && dnf install -y kubectl 2>&1) || (curl -fsSL -o /usr/local/bin/kubectl \"https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt 2>/dev/null || echo 'v1.29.0')/bin/linux/amd64/kubectl\" && chmod +x /usr/local/bin/kubectl 2>&1))",
+            _ => "( (command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y kubectl 2>&1) || (command -v dnf >/dev/null && dnf install -y kubectl 2>&1) || (curl -fsSL -o /usr/local/bin/kubectl \"https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt 2>/dev/null || echo 'v1.29.0')/bin/linux/amd64/kubectl\" && chmod +x /usr/local/bin/kubectl 2>&1) )",
         }.to_string();
         return (install_cmd, None);
     }
@@ -365,7 +365,7 @@ fn build_install_command(pm: &str, raw_name: &str) -> (String, Option<String>) {
     if lower == "helm" {
         let install_cmd = match pm {
             "pacman" => "pacman -S --noconfirm helm 2>&1",
-            _ => "((command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y helm 2>&1) || (command -v dnf >/dev/null && dnf install -y helm 2>&1) || (curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash 2>&1))",
+            _ => "( (command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y helm 2>&1) || (command -v dnf >/dev/null && dnf install -y helm 2>&1) || (curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash 2>&1) )",
         }.to_string();
         return (install_cmd, None);
     }
@@ -374,7 +374,7 @@ fn build_install_command(pm: &str, raw_name: &str) -> (String, Option<String>) {
     if lower == "terraform" {
         let install_cmd = match pm {
             "pacman" => "pacman -S --noconfirm terraform 2>&1",
-            _ => "((command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y terraform 2>&1) || (command -v dnf >/dev/null && dnf install -y terraform 2>&1) || (curl -fsSL https://releases.hashicorp.com/terraform/1.7.5/terraform_1.7.5_linux_amd64.zip -o /tmp/tf.zip && unzip -o /tmp/tf.zip -d /usr/local/bin/ && chmod +x /usr/local/bin/terraform && rm -f /tmp/tf.zip 2>&1))",
+            _ => "( (command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y terraform 2>&1) || (command -v dnf >/dev/null && dnf install -y terraform 2>&1) || (curl -fsSL https://releases.hashicorp.com/terraform/1.7.5/terraform_1.7.5_linux_amd64.zip -o /tmp/tf.zip && unzip -o /tmp/tf.zip -d /usr/local/bin/ && chmod +x /usr/local/bin/terraform && rm -f /tmp/tf.zip 2>&1) )",
         }.to_string();
         return (install_cmd, None);
     }
@@ -383,7 +383,7 @@ fn build_install_command(pm: &str, raw_name: &str) -> (String, Option<String>) {
     if lower == "k9s" {
         let install_cmd = match pm {
             "pacman" => "pacman -S --noconfirm k9s 2>&1",
-            _ => "((command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y k9s 2>&1) || (command -v dnf >/dev/null && dnf install -y k9s 2>&1) || (curl -fsSL https://github.com/derailed/k9s/releases/download/v0.32.4/k9s_Linux_amd64.tar.gz | tar -xz -C /usr/local/bin k9s && chmod +x /usr/local/bin/k9s 2>&1))",
+            _ => "( (command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y k9s 2>&1) || (command -v dnf >/dev/null && dnf install -y k9s 2>&1) || (curl -fsSL https://github.com/derailed/k9s/releases/download/v0.32.4/k9s_Linux_amd64.tar.gz | tar -xz -C /usr/local/bin k9s && chmod +x /usr/local/bin/k9s 2>&1) )",
         }.to_string();
         return (install_cmd, None);
     }
@@ -543,8 +543,9 @@ pub async fn package_install(
     }
     let (install_cmd, post_setup) = build_install_command(&pm, &name);
 
+    // Add inner spaces so "(...)" wrapping a subshell never triggers bash "((" arithmetic syntax.
     let full_cmd = if let Some(post) = post_setup {
-        format!("{} && (systemctl daemon-reload 2>/dev/null || true) && ({})", install_cmd, post)
+        format!("{} && (systemctl daemon-reload 2>/dev/null || true) && ( {} )", install_cmd, post)
     } else {
         format!("{} && (systemctl daemon-reload 2>/dev/null || true)", install_cmd)
     };
@@ -664,17 +665,17 @@ pub async fn package_upgradable(
         "apt" => run_cmd(
             &state,
             &conn_id,
-            "apt list --upgradable 2>/dev/null | tail -n +2",
+            "timeout 40 apt list --upgradable 2>/dev/null | tail -n +2",
         ).await,
         "dnf" => run_cmd(
             &state,
             &conn_id,
-            "dnf list updates 2>/dev/null | tail -n +2",
+            "(dnf -C list updates 2>/dev/null || timeout 20 dnf list updates 2>/dev/null) | tail -n +2",
         ).await,
         "yum" => run_cmd(
             &state,
             &conn_id,
-            "yum list updates 2>/dev/null | tail -n +2",
+            "(yum -C list updates 2>/dev/null || timeout 20 yum list updates 2>/dev/null) | tail -n +2",
         ).await,
         "pacman" => return Ok(vec![]), // pacman has no built-in upgradable-list command.
         _ => return Err(format!("Upgradable package listing is not supported for package manager '{}'.", pm)),

@@ -605,7 +605,7 @@ pub async fn connect_session_full(
         }
     }
 
-    // Priority 4: Password authentication fallback
+    // Priority 4: Password authentication fallback (supports both plain password and keyboard-interactive/PAM)
     if !authenticated {
         if let Some(pwd) = password {
             if !pwd.is_empty() {
@@ -613,6 +613,33 @@ pub async fn connect_session_full(
                     std::time::Duration::from_secs(15),
                     handle.authenticate_password(user, pwd)
                 ).await.map_err(|_| "SSH password authentication timed out")??;
+
+                if !authenticated {
+                    if let Ok(mut kbd_res) = tokio::time::timeout(
+                        std::time::Duration::from_secs(15),
+                        handle.authenticate_keyboard_interactive_start(user, None),
+                    ).await {
+                        for _ in 0..4 {
+                            match kbd_res {
+                                Ok(russh::client::KeyboardInteractiveAuthResponse::Success) => {
+                                    authenticated = true;
+                                    break;
+                                }
+                                Ok(russh::client::KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. }) => {
+                                    let responses = prompts.iter().map(|_| pwd.to_string()).collect::<Vec<_>>();
+                                    match tokio::time::timeout(
+                                        std::time::Duration::from_secs(15),
+                                        handle.authenticate_keyboard_interactive_respond(responses),
+                                    ).await {
+                                        Ok(next) => kbd_res = next,
+                                        Err(_) => break,
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                }
             }
         }
     }

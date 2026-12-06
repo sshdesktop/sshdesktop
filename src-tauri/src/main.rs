@@ -77,7 +77,18 @@ async fn open_browser_window(
         if !matches!(proxy_scheme, "socks5" | "socks5h" | "http" | "https") {
             return Err("Proxy scheme must be socks5, socks5h, http, or https.".into());
         }
-        builder = builder.proxy_url(proxy);
+        builder = builder.proxy_url(proxy.clone());
+        #[cfg(windows)]
+        if let (Some(p_host), Some(p_port)) = (proxy.host_str(), proxy.port()) {
+            // wry overwrites its default args when additional_browser_args is set, so include
+            // --proxy-server plus --proxy-bypass-list=<-loopback> so WebView2 tunnels localhost/127.0.0.1 through SSH.
+            let effective_scheme = if proxy_scheme == "socks5h" { "socks5" } else { proxy_scheme };
+            let browser_args = format!(
+                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --proxy-server={}://{}:{} --proxy-bypass-list=<-loopback>",
+                effective_scheme, p_host, p_port
+            );
+            builder = builder.additional_browser_args(&browser_args);
+        }
     }
 
     // Isolate User Data Folder for native browser windows.

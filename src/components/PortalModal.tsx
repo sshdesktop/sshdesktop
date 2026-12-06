@@ -1,4 +1,4 @@
-import React, { useEffect, useContext } from 'react';
+import React, { useEffect, useContext, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { WindowContext } from '../shell/WindowContext';
 
@@ -46,6 +46,7 @@ export const PortalModal: React.FC<PortalModalProps> = ({
   globalDesktop = false,
 }) => {
   const windowContext = useContext(WindowContext);
+  const mouseDownOnBackdropRef = useRef(false);
 
   // If inside an application window and not explicitly globalDesktop, scope to that window
   const isWindow = Boolean(windowContext && !globalDesktop);
@@ -72,33 +73,38 @@ export const PortalModal: React.FC<PortalModalProps> = ({
   // If window-scoped but container not yet mounted, wait for next tick
   if (!isOpen || !targetContainer) return null;
 
-  const effectiveZIndex = zIndex ?? (isWindow ? 50 : 999999);
+  const effectiveZIndex = zIndex ?? (isWindow ? 50 : 1000040);
 
   return createPortal(
     <div
       role="dialog"
       aria-modal="true"
-      className={`${
+      data-no-drag="true"
+      className={`no-drag ${
         isWindow 
           ? 'absolute inset-0 rounded-[inherit] overflow-hidden' 
           : 'fixed inset-0'
       } ${backdropClassName} flex items-center justify-center p-3 sm:p-4 select-auto pointer-events-auto transition-all duration-150 animate-in fade-in ${className}`}
       style={{ zIndex: effectiveZIndex }}
-      onMouseDown={() => {
-        // Ensure clicking modal backdrop focuses and brings this window to front
-        if (isWindow) {
-          windowContext?.bringToFront?.();
-          windowContext?.focusWindow?.();
+      onMouseDown={(e) => {
+        mouseDownOnBackdropRef.current = e.target === e.currentTarget;
+        // Only focus/bringToFront if window is not already focused so clicking modal buttons never re-renders between mousedown and click
+        if (isWindow && windowContext && !windowContext.isFocused) {
+          windowContext.bringToFront?.();
+          windowContext.focusWindow?.();
         }
       }}
       onClick={(e) => {
-        if (onClose) {
+        const startedOnBackdrop = mouseDownOnBackdropRef.current;
+        mouseDownOnBackdropRef.current = false;
+        if (startedOnBackdrop && e.target === e.currentTarget && onClose) {
           onClose();
         }
       }}
     >
       <div 
-        className={`${
+        data-no-drag="true"
+        className={`no-drag ${
           contentClassName
             ? contentClassName
             : isWindow
@@ -106,9 +112,11 @@ export const PortalModal: React.FC<PortalModalProps> = ({
             : 'max-h-[94vh] max-w-[96vw]'
         } overflow-y-auto flex flex-col pointer-events-auto scrollbar-thin [&>*]:!max-w-full`}
         onMouseDown={(e) => {
-          if (isWindow) {
-            windowContext?.bringToFront?.();
-            windowContext?.focusWindow?.();
+          mouseDownOnBackdropRef.current = false;
+          e.stopPropagation();
+          if (isWindow && windowContext && !windowContext.isFocused) {
+            windowContext.bringToFront?.();
+            windowContext.focusWindow?.();
           }
         }}
         onClick={e => e.stopPropagation()}

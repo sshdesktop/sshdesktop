@@ -627,6 +627,7 @@ pub async fn ssh_start_tunnel(
     cmd.kill_on_drop(true);
         #[cfg(windows)]
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        crate::ssh::connection::apply_isolated_ssh_config(&mut cmd, None);
 
         cmd.arg("-N");
         if is_remote_forward {
@@ -670,6 +671,7 @@ pub async fn ssh_start_tunnel(
             .arg("-N")
             .arg("-P").arg(&ssh_port)
             .arg("-l").arg(&user);
+        crate::ssh::connection::apply_plink_trusted_hostkeys(&mut cmd, &host, conn.config.port);
 
         if is_remote_forward {
             cmd.arg("-R").arg(&forward_arg);
@@ -1148,6 +1150,7 @@ pub async fn ssh_start_socks5(
     cmd.kill_on_drop(true);
         #[cfg(windows)]
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        crate::ssh::connection::apply_isolated_ssh_config(&mut cmd, None);
 
         cmd.arg("-N")
             .arg("-D").arg(format!("127.0.0.1:{}", effective_local_port))
@@ -1187,6 +1190,7 @@ pub async fn ssh_start_socks5(
             .arg("-P").arg(&ssh_port)
             .arg("-l").arg(&user)
             .arg("-D").arg(format!("127.0.0.1:{}", effective_local_port));
+        crate::ssh::connection::apply_plink_trusted_hostkeys(&mut cmd, &host, conn.config.port);
 
         if let Some(password_file) = &password_file {
             cmd.arg("-pwfile").arg(password_file.path());

@@ -14,6 +14,7 @@ import http from 'http';
 import https from 'https';
 import tls from 'tls';
 import net from 'net';
+import dns from 'dns';
 import zlib from 'zlib';
 import crypto from 'crypto';
 import fs from 'fs';
@@ -29,9 +30,9 @@ import { EMBEDDED_FILES } from './embedded-dist.js';
 const currentFile = typeof __filename !== 'undefined' ? __filename : (typeof process !== 'undefined' && process.argv ? process.argv[1] : process.cwd());
 const currentDir = typeof __dirname !== 'undefined' ? __dirname : (currentFile ? path.dirname(currentFile) : process.cwd());
 
-const VERSION = '2.4.2';
+const VERSION = '1.0.0';
 
-// Instant CLI Argument Checks (--version, -v, --help, -h)
+// Instant CLI Argument Checks (--version, -v, --help, -h, --healthcheck)
 // Prevents standalone SEA binaries from starting long-running server during verification
 const cliArgs = process.argv.slice(2);
 if (cliArgs.includes('--version') || cliArgs.includes('-v')) {
@@ -47,6 +48,7 @@ Usage: sshdesktop [options]
 Options:
   -v, --version         Show version number (${VERSION})
   -h, --help            Show this help manual
+  --healthcheck         Verify running server liveness via /api/health
   --host <host>         Frontend bind address (default: 0.0.0.0)
   --backend-host <host> Backend bind address (default: 127.0.0.1)
   --port <port>         Frontend web desktop port (default: 2222)
@@ -54,6 +56,51 @@ Options:
   --data-dir <path>     Directory for secure local storage
 `);
   process.exit(0);
+}
+if (cliArgs.includes('--healthcheck')) {
+  const portFlagIdx = cliArgs.indexOf('--port');
+  const portEqArg = cliArgs.find(a => a.startsWith('--port='));
+  const probePort = parseInt(
+    (portFlagIdx !== -1 && cliArgs[portFlagIdx + 1]) ||
+      (portEqArg ? portEqArg.slice('--port='.length) : '') ||
+      process.env.FRONTEND_PORT ||
+      process.env.PORT ||
+      '2222',
+    10
+  );
+  const healthReq = http.get(
+    {
+      host: '127.0.0.1',
+      port: Number.isInteger(probePort) && probePort > 0 ? probePort : 2222,
+      path: '/api/health',
+      timeout: 4000,
+    },
+    (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        body += chunk;
+      });
+      res.on('end', () => {
+        try {
+          const parsed = JSON.parse(body);
+          if (res.statusCode === 200 && parsed && parsed.status === 'ok') {
+            process.exit(0);
+          }
+        } catch {}
+        process.exit(1);
+      });
+    }
+  );
+  healthReq.on('timeout', () => {
+    healthReq.destroy();
+    process.exit(1);
+  });
+  healthReq.on('error', () => {
+    process.exit(1);
+  });
+} else {
+  // Normal server bootstrap proceeds below
 }
 
 function getCliArg(flag) {
@@ -169,7 +216,6 @@ const TOKENS_FILE = path.join(DATA_DIR, 'tokens.json');
 const TEAM_FILE = path.join(DATA_DIR, 'team.json');
 const APPROVALS_FILE = path.join(DATA_DIR, 'approvals.json');
 const SSO_FILE = path.join(DATA_DIR, 'sso.json');
-const RECORDINGS_DIR = path.join(DATA_DIR, 'recordings');
 const VAULT_FILE = path.join(DATA_DIR, 'vault.enc.json');
 const VAULT_KEY_FILE = path.join(DATA_DIR, 'vault.key');
 const KEYS_DIR = path.join(DATA_DIR, 'keys');
@@ -323,6 +369,34 @@ function evaluateKnownHostsContent(content, host, port, keyType, keyB64) {
     raw_public_key_b64: keyB64,
     message: 'Host key is not yet recorded in known_hosts.',
   };
+}
+
+/**
+ * Returns the first trusted concrete entry for host:port from known_hosts
+ * when no matching entry is marked @revoked.
+ */
+function findTrustedKnownHostEntry(content, host, port) {
+  let matched = null;
+  for (const rawLine of String(content || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const parts = line.split(/\s+/);
+    if (parts[0] === '@revoked' && parts.length >= 4 && knownHostFieldMatches(parts[1], host, port)) {
+      if (matched && matched.key_type === parts[2] && matched.raw_public_key_b64 === parts[3]) {
+        matched = null;
+      }
+      continue;
+    }
+    if (!matched && !parts[0]?.startsWith('@') && parts.length >= 3 && knownHostFieldMatches(parts[0], host, port)) {
+      matched = {
+        status: 'trusted',
+        key_type: parts[1],
+        fingerprint_sha256: formatSshFingerprint(parts[2]),
+        raw_public_key_b64: parts[2],
+      };
+    }
+  }
+  return matched;
 }
 
 function sendTerminalOutput(termId, text) {
@@ -1416,18 +1490,24 @@ async function runRemotePrivExec(entry, command, timeoutMs = 60000, stdinData = 
 const activeSocksServers = new Map(); // connId -> { server, port }
 const activeTunnels = new Map(); // tunnelId -> { server, info: { tunnel_id, conn_id, local_port, remote_host, remote_port, created_at } }
 
-// Helper to accurately detect target Linux distribution package manager
+// Helper to accurately detect target Linux distribution package manager (cached per SSH client)
 async function detectPkgManager(client) {
   if (!client) return 'apt';
+  if (client._sshDesktopPkgManager) return client._sshDesktopPkgManager;
   try {
-    const res = await runRemoteExec(client, "command -v dnf yum apt-get pacman zypper apk 2>/dev/null | head -n 1", 5000);
+    const res = await runRemoteExec(client, "command -v dnf yum apt-get pacman zypper apk 2>/dev/null | head -n 1", 8000);
     const out = (res.stdout || '').trim().toLowerCase();
-    if (out.includes('dnf')) return 'dnf';
-    if (out.includes('yum')) return 'yum';
-    if (out.includes('apt') || out.includes('dpkg')) return 'apt';
-    if (out.includes('pacman')) return 'pacman';
-    if (out.includes('zypper')) return 'zypper';
-    if (out.includes('apk')) return 'apk';
+    let detected = null;
+    if (out.includes('dnf')) detected = 'dnf';
+    else if (out.includes('yum')) detected = 'yum';
+    else if (out.includes('apt') || out.includes('dpkg')) detected = 'apt';
+    else if (out.includes('pacman')) detected = 'pacman';
+    else if (out.includes('zypper')) detected = 'zypper';
+    else if (out.includes('apk')) detected = 'apk';
+    if (detected) {
+      client._sshDesktopPkgManager = detected;
+      return detected;
+    }
   } catch {}
   return 'apt';
 }
@@ -1647,25 +1727,25 @@ function buildInstallCommand(pm, rawName) {
 
   // 15. kubectl (Kubernetes CLI)
   if (lower === 'kubectl') {
-    const installCmd = "((command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y kubectl 2>&1) || (command -v dnf >/dev/null && dnf install -y kubectl 2>&1) || (command -v pacman >/dev/null && pacman -S --noconfirm kubectl 2>&1) || (curl -fsSL -o /usr/local/bin/kubectl \"https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt 2>/dev/null || echo 'v1.29.0')/bin/linux/amd64/kubectl\" && chmod +x /usr/local/bin/kubectl 2>&1))";
+    const installCmd = "( (command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y kubectl 2>&1) || (command -v dnf >/dev/null && dnf install -y kubectl 2>&1) || (command -v pacman >/dev/null && pacman -S --noconfirm kubectl 2>&1) || (curl -fsSL -o /usr/local/bin/kubectl \"https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt 2>/dev/null || echo 'v1.29.0')/bin/linux/amd64/kubectl\" && chmod +x /usr/local/bin/kubectl 2>&1) )";
     return { installCmd, post: null };
   }
 
   // 16. Helm (Kubernetes Package Manager)
   if (lower === 'helm') {
-    const installCmd = "((command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y helm 2>&1) || (command -v dnf >/dev/null && dnf install -y helm 2>&1) || (command -v pacman >/dev/null && pacman -S --noconfirm helm 2>&1) || (curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash 2>&1))";
+    const installCmd = "( (command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y helm 2>&1) || (command -v dnf >/dev/null && dnf install -y helm 2>&1) || (command -v pacman >/dev/null && pacman -S --noconfirm helm 2>&1) || (curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash 2>&1) )";
     return { installCmd, post: null };
   }
 
   // 17. Terraform
   if (lower === 'terraform') {
-    const installCmd = "((command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y terraform 2>&1) || (command -v dnf >/dev/null && dnf install -y terraform 2>&1) || (command -v pacman >/dev/null && pacman -S --noconfirm terraform 2>&1) || (curl -fsSL https://releases.hashicorp.com/terraform/1.7.5/terraform_1.7.5_linux_amd64.zip -o /tmp/tf.zip && unzip -o /tmp/tf.zip -d /usr/local/bin/ && chmod +x /usr/local/bin/terraform && rm -f /tmp/tf.zip 2>&1))";
+    const installCmd = "( (command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y terraform 2>&1) || (command -v dnf >/dev/null && dnf install -y terraform 2>&1) || (command -v pacman >/dev/null && pacman -S --noconfirm terraform 2>&1) || (curl -fsSL https://releases.hashicorp.com/terraform/1.7.5/terraform_1.7.5_linux_amd64.zip -o /tmp/tf.zip && unzip -o /tmp/tf.zip -d /usr/local/bin/ && chmod +x /usr/local/bin/terraform && rm -f /tmp/tf.zip 2>&1) )";
     return { installCmd, post: null };
   }
 
   // 18. k9s
   if (lower === 'k9s') {
-    const installCmd = "((command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y k9s 2>&1) || (command -v dnf >/dev/null && dnf install -y k9s 2>&1) || (command -v pacman >/dev/null && pacman -S --noconfirm k9s 2>&1) || (curl -fsSL https://github.com/derailed/k9s/releases/download/v0.32.4/k9s_Linux_amd64.tar.gz | tar -xz -C /usr/local/bin k9s && chmod +x /usr/local/bin/k9s 2>&1))";
+    const installCmd = "( (command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y k9s 2>&1) || (command -v dnf >/dev/null && dnf install -y k9s 2>&1) || (command -v pacman >/dev/null && pacman -S --noconfirm k9s 2>&1) || (curl -fsSL https://github.com/derailed/k9s/releases/download/v0.32.4/k9s_Linux_amd64.tar.gz | tar -xz -C /usr/local/bin k9s && chmod +x /usr/local/bin/k9s 2>&1) )";
     return { installCmd, post: null };
   }
 
@@ -2084,9 +2164,19 @@ function startSocks5Proxy(sshClient, preferredPort = 1080, socksAuth = null, onD
 // ==========================================
 // SSH Client Configuration & Key Helper
 // ==========================================
+function expandSshKeyPath(rawPath) {
+  if (!rawPath || typeof rawPath !== 'string') return '';
+  const trimmed = rawPath.trim();
+  if (trimmed === '~') return os.homedir();
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.join(os.homedir(), trimmed.slice(2));
+  }
+  return trimmed;
+}
+
 function ensureKeyFile(connId, keyInput) {
   if (!keyInput || typeof keyInput !== 'string') return null;
-  const trimmed = keyInput.trim();
+  const trimmed = expandSshKeyPath(keyInput);
   if (!trimmed) return null;
 
   // 1. If it's already an existing file on disk, return its path
@@ -2316,24 +2406,59 @@ function createSshStreamViaProxyJump(proxyJump, targetHost, targetPort, baseConf
   });
 }
 
-// Verify the SSH wire-format key against OpenSSH known_hosts. Unknown, changed,
+/**
+ * Parses an SSH wire-format host public key blob into `{ keyType, keyB64 }`.
+ */
+function parseSshWireHostKey(keyBlob) {
+  try {
+    const key = Buffer.isBuffer(keyBlob) ? keyBlob : Buffer.from(keyBlob);
+    if (key.length < 4) return null;
+    const typeLength = key.readUInt32BE(0);
+    if (typeLength < 1 || typeLength > 256 || key.length < 4 + typeLength) return null;
+    const keyType = key.subarray(4, 4 + typeLength).toString('ascii');
+    if (!/^[A-Za-z0-9@._+-]+$/.test(keyType)) return null;
+    return {
+      keyType,
+      keyB64: key.toString('base64'),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reads both web-mode DATA_DIR/known_hosts and standard OpenSSH ~/.ssh/known_hosts
+ * so trusted host keys work seamlessly across host verification and ssh_connect.
+ */
+function readCombinedKnownHostsContents() {
+  const paths = [
+    path.join(DATA_DIR, 'known_hosts'),
+    path.join(os.homedir(), '.ssh', 'known_hosts'),
+  ];
+  const chunks = [];
+  for (const khPath of paths) {
+    try {
+      if (fs.existsSync(khPath)) {
+        const text = fs.readFileSync(khPath, 'utf8');
+        if (text && text.trim()) chunks.push(text.trimEnd());
+      }
+    } catch {}
+  }
+  return chunks.join('\n');
+}
+
+// Verify the SSH wire-format key against known_hosts. Unknown, changed,
 // revoked, malformed, and unreadable entries fail closed.
 function verifySshHostKey(host, port, keyBlob) {
   try {
-    const key = Buffer.isBuffer(keyBlob) ? keyBlob : Buffer.from(keyBlob);
-    if (key.length < 4) return false;
-    const typeLength = key.readUInt32BE(0);
-    if (typeLength < 1 || typeLength > 256 || key.length < 4 + typeLength) return false;
-    const keyType = key.subarray(4, 4 + typeLength).toString('ascii');
-    if (!/^[A-Za-z0-9@._+-]+$/.test(keyType)) return false;
-    const keyB64 = key.toString('base64');
-    const knownHostsPath = path.join(os.homedir(), '.ssh', 'known_hosts');
-    if (!fs.existsSync(knownHostsPath)) {
-      setLastHostKeyDiagnostic(host, port, 'not_found', `Host key not found in ${knownHostsPath}.`);
+    const parsed = parseSshWireHostKey(keyBlob);
+    if (!parsed) return false;
+    const contents = readCombinedKnownHostsContents();
+    if (!contents) {
+      setLastHostKeyDiagnostic(host, port, 'not_found', 'Host key not found in known_hosts.');
       return false;
     }
-    const contents = fs.readFileSync(knownHostsPath, 'utf8');
-    const evalResult = evaluateKnownHostsContent(contents, host, port, keyType, keyB64);
+    const evalResult = evaluateKnownHostsContent(contents, host, port, parsed.keyType, parsed.keyB64);
     if (evalResult.status === 'trusted') {
       lastHostKeyDiagnostic = null;
       return true;
@@ -2412,11 +2537,11 @@ function buildSshClientConfig(config, targetId) {
 
   const rawAuth = String(config.auth_method || config.authMethod || config.auth_type || '').toLowerCase().trim();
   const rawKey = config.private_key || config.private_key_path || config.privateKeyPath || config.key_path || config.keyPath;
-  const trimmedKey = typeof rawKey === 'string' ? rawKey.trim() : '';
+  const trimmedKey = expandSshKeyPath(typeof rawKey === 'string' ? rawKey : '');
 
   const hasKey = Boolean(
     trimmedKey &&
-    (fs.existsSync(trimmedKey) || trimmedKey.includes('PRIVATE KEY') || trimmedKey.includes('\n') || trimmedKey.endsWith('.pem') || trimmedKey.endsWith('.ppk'))
+    (fs.existsSync(trimmedKey) || trimmedKey.includes('PRIVATE KEY') || trimmedKey.includes('PuTTY-User-Key-File') || trimmedKey.includes('\n') || trimmedKey.endsWith('.pem') || trimmedKey.endsWith('.key') || trimmedKey.endsWith('.openssh') || trimmedKey.endsWith('.ppk'))
   );
 
   const isPassword = rawAuth === 'password' || (!rawAuth && config.password && !hasKey);
@@ -2426,19 +2551,22 @@ function buildSshClientConfig(config, targetId) {
     connectConfig.password = String(config.password || '');
     connectConfig.tryKeyboard = true;
   } else {
-    // STRICT KEY AUTHENTICATION (PEM/PPK: In-Memory string or On-Disk file)
+    // STRICT KEY AUTHENTICATION (OpenSSH/PEM: In-Memory string or On-Disk file)
     connectConfig.tryKeyboard = false;
     if (trimmedKey) {
+      if (trimmedKey.includes('PuTTY-User-Key-File') || trimmedKey.toLowerCase().endsWith('.ppk')) {
+        throw new Error('PuTTY (.ppk) keys are not supported in Web Mode. Export the key as OpenSSH/PEM (puttygen key.ppk -O private-openssh -o key.pem) or use Desktop Mode.');
+      }
       if (trimmedKey.includes('PRIVATE KEY') || trimmedKey.includes('\n')) {
-        // In-memory PEM string
+        // In-memory PEM / OpenSSH string
         connectConfig.privateKey = Buffer.from(trimmedKey, 'utf8');
       } else if (fs.existsSync(trimmedKey)) {
-        // Saved key file on disk
-        try {
-          connectConfig.privateKey = fs.readFileSync(trimmedKey);
-        } catch (e) {
-          console.warn(`[SSH Desktop] Failed to read private key from ${trimmedKey}:`, e.message);
+        // Saved key file on disk (supports ~/.ssh/id_ed25519, .pem, .key, .openssh, etc.)
+        const keyContent = fs.readFileSync(trimmedKey, 'utf8');
+        if (keyContent.includes('PuTTY-User-Key-File')) {
+          throw new Error('PuTTY (.ppk) keys are not supported in Web Mode. Export the key as OpenSSH/PEM (puttygen key.ppk -O private-openssh -o key.pem) or use Desktop Mode.');
         }
+        connectConfig.privateKey = Buffer.from(keyContent, 'utf8');
       }
     }
 
@@ -2448,6 +2576,214 @@ function buildSshClientConfig(config, targetId) {
   }
 
   return connectConfig;
+}
+
+/**
+ * Connects a TCP socket across all resolved IPv4/IPv6 addresses concurrently so
+ * unreachable dual-stack/AAAA records never stall or falsely mark IPv4 servers offline.
+ */
+async function connectFirstReachableTcpSocket(rawHost, port, timeoutMs = 4500) {
+  const cleanHost = String(rawHost || '').trim().replace(/^\[|\]$/g, '');
+  if (!cleanHost || !Number.isInteger(port) || port < 1 || port > 65535) {
+    return null;
+  }
+
+  let targets;
+  if (net.isIP(cleanHost)) {
+    targets = [{ address: cleanHost, family: net.isIP(cleanHost) }];
+  } else {
+    try {
+      const records = await dns.promises.lookup(cleanHost, { all: true });
+      targets = Array.isArray(records) && records.length > 0
+        ? records.map(r => ({ address: r.address, family: r.family }))
+        : [{ address: cleanHost, family: 0 }];
+    } catch {
+      return null;
+    }
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let remaining = targets.length;
+    const sockets = [];
+
+    const finish = (winningSocket) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(overallTimer);
+      for (const s of sockets) {
+        if (s !== winningSocket) {
+          try { s.destroy(); } catch {}
+        }
+      }
+      resolve(winningSocket || null);
+    };
+
+    const overallTimer = setTimeout(() => finish(null), timeoutMs);
+
+    for (const target of targets) {
+      const opts = { host: target.address, port };
+      if (target.family === 4 || target.family === 6) {
+        opts.family = target.family;
+      }
+      const sock = net.createConnection({ ...opts, pauseOnConnect: true });
+      sockets.push(sock);
+      sock.setTimeout(timeoutMs);
+      let sockDone = false;
+      sock.once('connect', () => {
+        sockDone = true;
+        sock.setTimeout(0);
+        try { sock.setNoDelay(true); } catch {}
+        finish(sock);
+      });
+      const onFail = () => {
+        if (sockDone) return;
+        sockDone = true;
+        try { sock.destroy(); } catch {}
+        remaining -= 1;
+        if (remaining <= 0) finish(null);
+      };
+      sock.once('timeout', onFail);
+      sock.on('error', onFail);
+    }
+  });
+}
+
+async function probeTcpReachability(rawHost, port, timeoutMs = 4500) {
+  const sock = await connectFirstReachableTcpSocket(rawHost, port, timeoutMs);
+  if (!sock) return false;
+  try { sock.destroy(); } catch {}
+  return true;
+}
+
+/**
+ * Probes an SSH server's public host key directly via an in-memory ssh2 KEX handshake
+ * without requiring external `ssh-keyscan` CLI availability.
+ */
+async function probeSshHostKeyNative(rawHost, port, timeoutMs = 15000) {
+  const sock = await connectFirstReachableTcpSocket(rawHost, port, timeoutMs);
+  if (!sock) {
+    throw new Error(`TCP connection to ${rawHost}:${port} timed out or was refused.`);
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let capturedKey = null;
+    const client = new Client();
+
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { client.end(); } catch {}
+      try { sock.destroy(); } catch {}
+      if (capturedKey) {
+        resolve(capturedKey);
+      } else {
+        reject(err || new Error(`SSH handshake did not return a host key from ${rawHost}:${port}.`));
+      }
+    };
+
+    const timer = setTimeout(() => {
+      finish(new Error(`SSH host key handshake timed out after ${timeoutMs}ms.`));
+    }, timeoutMs);
+
+    // Keep persistent error listeners: ssh2 can emit late 'Connection lost before handshake'
+    // errors during socket teardown after hostVerifier/timeout already called finish().
+    client.on('error', (err) => finish(err));
+    client.once('close', () => finish(null));
+    sock.on('error', (err) => finish(err));
+
+    try {
+      client.connect({
+        sock,
+        host: String(rawHost || '').trim(),
+        port,
+        username: 'sshdesktop-probe',
+        readyTimeout: timeoutMs,
+        hostVerifier: (keyBlob) => {
+          const parsed = parseSshWireHostKey(keyBlob);
+          if (parsed) {
+            capturedKey = parsed;
+            // Defer socket teardown one tick so return value cleanly aborts KEX auth
+            setImmediate(() => finish(null));
+          }
+          return false;
+        },
+        algorithms: {
+          kex: [
+            'curve25519-sha256',
+            'curve25519-sha256@libssh.org',
+            'ecdh-sha2-nistp256',
+            'ecdh-sha2-nistp384',
+            'ecdh-sha2-nistp521',
+            'diffie-hellman-group-exchange-sha256',
+            'diffie-hellman-group14-sha256',
+            'diffie-hellman-group14-sha1',
+          ],
+          serverHostKey: [
+            'ssh-ed25519',
+            'ecdsa-sha2-nistp256',
+            'ecdsa-sha2-nistp384',
+            'ecdsa-sha2-nistp521',
+            'rsa-sha2-512',
+            'rsa-sha2-256',
+            'ssh-rsa',
+          ],
+        },
+      });
+    } catch (err) {
+      finish(err);
+    }
+  });
+}
+
+const REMOTE_REC_DIR_SHELL =
+  'REC_HOME="${HOME:-$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6)}"; ' +
+  '[ -n "$REC_HOME" ] || REC_HOME="/home/$(id -un)"; ' +
+  'REC_DIR="${REC_HOME%/}/.sshdesktop/recordings"';
+
+const REMOTE_BASE64_DECODE =
+  '(if base64 -d </dev/null >/dev/null 2>&1; then base64 -d; else base64 -D; fi)';
+
+function wrapBase64(text) {
+  return Buffer.from(String(text), 'utf8')
+    .toString('base64')
+    .replace(/(.{76})/g, '$1\n');
+}
+
+function resolveRecordingEntry(args) {
+  const reqConnId = String(args?.connId || args?.conn_id || '').trim();
+  if (reqConnId && reqConnId !== 'default') {
+    return activeConnections.get(reqConnId) || null;
+  }
+  return getActiveEntry(reqConnId === 'default' ? '' : reqConnId);
+}
+
+async function readRemoteRecordingIndex(client) {
+  const cmd = `${REMOTE_REC_DIR_SHELL}; if [ -f "$REC_DIR/index.json" ]; then cat -- "$REC_DIR/index.json"; else echo "[]"; fi`;
+  const res = await runRemoteExec(client, cmd, 15000);
+  if (res.exit_code !== 0) {
+    throw new Error(res.stderr || 'Failed to read remote recordings index.');
+  }
+  try {
+    const parsed = JSON.parse(String(res.stdout || '[]').trim() || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+async function writeRemoteRecordingIndex(client, indexList) {
+  const b64 = wrapBase64(JSON.stringify(indexList, null, 2));
+  const writeCmd =
+    `${REMOTE_REC_DIR_SHELL}; mkdir -p -- "$REC_DIR" && chmod 700 "$REC_DIR" 2>/dev/null || true; ` +
+    'TMP_IDX="$REC_DIR/.index.json.tmp.$$"; ' +
+    `umask 077 && (${REMOTE_BASE64_DECODE} > "$TMP_IDX" && mv -f -- "$TMP_IDX" "$REC_DIR/index.json") || { rm -f -- "$TMP_IDX"; exit 1; }`;
+  const res = await runRemoteExecWithStdin(client, writeCmd, b64, 15000);
+  if (res.exit_code !== 0) {
+    throw new Error(res.stderr || 'Failed to write remote recordings index.');
+  }
 }
 
 async function handleInvokeCommand(cmd, args, currentSession = null, clientIp = '127.0.0.1') {
@@ -2983,54 +3319,86 @@ async function handleInvokeCommand(cmd, args, currentSession = null, clientIp = 
     }
 
     case 'recordings_list': {
-      const idxPath = path.join(RECORDINGS_DIR, 'index.json');
-      const list = readJsonSafe(idxPath, []);
-      return Array.isArray(list) ? [...list].reverse() : [];
+      const recEntry = resolveRecordingEntry(args);
+      if (!recEntry || !recEntry.client) {
+        return [];
+      }
+      try {
+        const list = await readRemoteRecordingIndex(recEntry.client);
+        return [...list].reverse();
+      } catch (err) {
+        console.warn('SSH Desktop: recordings_list remote read failed:', err.message);
+        return [];
+      }
     }
 
     case 'recordings_save': {
+      const recEntry = resolveRecordingEntry(args);
+      if (!recEntry || !recEntry.client) {
+        throw new Error('No active SSH connection. Connect to a server before saving terminal recordings.');
+      }
       const contentCast = String(args?.content_cast || args?.contentCast || '');
-      if (!contentCast || Buffer.byteLength(contentCast, 'utf8') > 10 * 1024 * 1024) {
+      const castBytes = Buffer.byteLength(contentCast, 'utf8');
+      if (!contentCast || castBytes > 10 * 1024 * 1024) {
         throw new Error('Session recording empty or exceeds 10 MiB limit.');
       }
-      if (!fs.existsSync(RECORDINGS_DIR)) fs.mkdirSync(RECORDINGS_DIR, { recursive: true, mode: 0o700 });
       const id = crypto.randomUUID();
-      const castPath = path.join(RECORDINGS_DIR, `${id}.cast`);
-      fs.writeFileSync(castPath, contentCast, { encoding: 'utf8', mode: 0o600 });
+      const castB64 = wrapBase64(contentCast);
+      const saveCastCmd =
+        `${REMOTE_REC_DIR_SHELL}; mkdir -p -- "$REC_DIR" && chmod 700 "$REC_DIR" 2>/dev/null || true; ` +
+        `CAST_FILE="$REC_DIR/${id}.cast"; TMP_CAST="$REC_DIR/.${id}.cast.tmp.$$"; ` +
+        `umask 077 && (${REMOTE_BASE64_DECODE} > "$TMP_CAST" && mv -f -- "$TMP_CAST" "$CAST_FILE") || { rm -f -- "$TMP_CAST"; exit 1; }; ` +
+        'printf "%s\\n" "$CAST_FILE"';
+      const castRes = await runRemoteExecWithStdin(recEntry.client, saveCastCmd, castB64, 30000);
+      if (castRes.exit_code !== 0) {
+        throw new Error(castRes.stderr || 'Failed to save recording on remote server.');
+      }
+      const storagePath = String(castRes.stdout || '').trim().split(/\r?\n/).pop() || `~/.sshdesktop/recordings/${id}.cast`;
       const meta = {
         id,
         title: String(args?.title || 'SSH Terminal Recording').trim().slice(0, 128),
-        host: String(args?.host || 'unknown').trim().slice(0, 128),
-        bytes: Buffer.byteLength(contentCast, 'utf8'),
+        host: String(args?.host || recEntry.config?.name || recEntry.config?.host || 'unknown').trim().slice(0, 128),
+        bytes: castBytes,
         created_at: new Date().toISOString(),
+        storage_path: storagePath,
       };
-      const idxPath = path.join(RECORDINGS_DIR, 'index.json');
-      const idx = Array.isArray(readJsonSafe(idxPath, [])) ? readJsonSafe(idxPath, []) : [];
+      const idx = await readRemoteRecordingIndex(recEntry.client).catch(() => []);
       idx.push(meta);
-      writeJsonSafe(idxPath, idx.slice(-200));
+      await writeRemoteRecordingIndex(recEntry.client, idx.slice(-200));
       appendAuditEvent({ event: 'recordings_save', username: currentSession?.username || 'user', target: meta.host, bytes: meta.bytes, status: 'ok' });
       return meta;
     }
 
     case 'recordings_get': {
+      const recEntry = resolveRecordingEntry(args);
+      if (!recEntry || !recEntry.client) {
+        throw new Error('No active SSH connection. Connect to the server that owns this recording.');
+      }
       const id = validateSafeToken(String(args?.id || '').trim(), /^[a-zA-Z0-9-]{8,64}$/, 'recording id');
-      const castPath = path.join(RECORDINGS_DIR, `${id}.cast`);
-      if (!fs.existsSync(castPath)) throw new Error('Recording not found.');
-      return fs.readFileSync(castPath, 'utf8');
+      const getCmd = `${REMOTE_REC_DIR_SHELL}; CAST_FILE="$REC_DIR/${id}.cast"; if [ ! -f "$CAST_FILE" ]; then exit 2; fi; cat -- "$CAST_FILE"`;
+      const res = await runRemoteExec(recEntry.client, getCmd, 20000);
+      if (res.exit_code === 2) {
+        throw new Error('Recording not found on connected server.');
+      }
+      if (res.exit_code !== 0) {
+        throw new Error(res.stderr || 'Failed to read recording from remote server.');
+      }
+      return res.stdout;
     }
 
     case 'recordings_delete': {
+      const recEntry = resolveRecordingEntry(args);
+      if (!recEntry || !recEntry.client) {
+        throw new Error('No active SSH connection. Connect to the server that owns this recording.');
+      }
       const id = validateSafeToken(String(args?.id || '').trim(), /^[a-zA-Z0-9-]{8,64}$/, 'recording id');
-      const castPath = path.join(RECORDINGS_DIR, `${id}.cast`);
-      if (fs.existsSync(castPath)) {
-        try { fs.unlinkSync(castPath); } catch {}
+      const delCmd = `${REMOTE_REC_DIR_SHELL}; rm -f -- "$REC_DIR/${id}.cast"`;
+      const delRes = await runRemoteExec(recEntry.client, delCmd, 15000);
+      if (delRes.exit_code !== 0) {
+        throw new Error(delRes.stderr || 'Failed to delete recording from remote server.');
       }
-      const idxPath = path.join(RECORDINGS_DIR, 'index.json');
-      const list = readJsonSafe(idxPath, []);
-      if (Array.isArray(list)) {
-        const filtered = list.filter(r => r.id !== id);
-        writeJsonSafe(idxPath, filtered);
-      }
+      const idx = await readRemoteRecordingIndex(recEntry.client).catch(() => []);
+      await writeRemoteRecordingIndex(recEntry.client, idx.filter(r => r.id !== id));
       return { success: true };
     }
 
@@ -3092,7 +3460,7 @@ async function handleInvokeCommand(cmd, args, currentSession = null, clientIp = 
         return entries.map(e => {
           const severity = e.status === 'ok' ? '3' : '7';
           const safeDetails = String(e.details || '').replace(/\|/g, '\\|');
-          return `CEF:0|SSHDesktop|SSHDesktop|2.4.2|${e.event}|${e.event}|${severity}|suser=${e.username} dst=${e.target} outcome=${e.status} cs1=${e.hash} cs1Label=EventHash cs2=${e.prevHash || 'root'} cs2Label=PrevHash msg=${safeDetails}`;
+          return `CEF:0|SSHDesktop|SSHDesktop|1.0.0|${e.event}|${e.event}|${severity}|suser=${e.username} dst=${e.target} outcome=${e.status} cs1=${e.hash} cs1Label=EventHash cs2=${e.prevHash || 'root'} cs2Label=PrevHash msg=${safeDetails}`;
         }).join('\n');
       } else if (format === 'syslog') {
         return entries.map(e => {
@@ -3282,7 +3650,14 @@ async function handleInvokeCommand(cmd, args, currentSession = null, clientIp = 
           if (bastionClient) { try { bastionClient.end(); } catch {} }
         });
 
-        client.connect(connectConfig);
+        try {
+          client.connect(connectConfig);
+        } catch (connectErr) {
+          if (!connected) {
+            if (bastionClient) { try { bastionClient.end(); } catch {} }
+            reject(new Error(`SSH connection failed: ${connectErr?.message || connectErr}`));
+          }
+        }
       });
     }
 
@@ -3494,24 +3869,16 @@ async function handleInvokeCommand(cmd, args, currentSession = null, clientIp = 
       );
       const tcpOnly = Boolean(config.tcp_only || config.tcpOnly || !hasCreds);
 
-      if (tcpOnly && !hasProxy) {
-        return new Promise((resolve) => {
-          let settled = false;
-          const finish = (ok) => {
-            if (settled) return;
-            settled = true;
-            try { sock.destroy(); } catch {}
-            resolve(ok);
-          };
-          const sock = net.createConnection({
-            host: connectConfig.host,
-            port: connectConfig.port,
-          });
-          sock.setTimeout(4500);
-          sock.once('connect', () => finish(true));
-          sock.once('timeout', () => finish(false));
-          sock.once('error', () => finish(false));
-        });
+      if (tcpOnly) {
+        if (hasProxy) {
+          try {
+            const bastionTarget = parseAndValidateProxyJump(String(proxyJump).trim());
+            return await probeTcpReachability(bastionTarget.host, bastionTarget.port);
+          } catch {
+            return false;
+          }
+        }
+        return await probeTcpReachability(connectConfig.host, connectConfig.port);
       }
 
       const client = new Client();
@@ -4930,7 +5297,8 @@ echo "Port ${port}/${proto} terminated."
       const { installCmd, post } = buildInstallCommand(pm, pkg);
       let cmd = installCmd;
       if (post) {
-        cmd = `${installCmd} && (systemctl daemon-reload 2>/dev/null || true) && (${post})`;
+        // Spaces prevent "((" arithmetic parsing in bash/sh when post starts with "("
+        cmd = `${installCmd} && (systemctl daemon-reload 2>/dev/null || true) && ( ${post} )`;
       } else {
         cmd = `${installCmd} && (systemctl daemon-reload 2>/dev/null || true)`;
       }
@@ -5022,7 +5390,11 @@ echo "Port ${port}/${proto} terminated."
       if (!entry) return [];
       const pm = await detectPkgManager(entry.client);
       if (pm === 'dnf' || pm === 'yum') {
-        const res = await runRemoteExec(entry.client, 'dnf check-update -q 2>/dev/null | head -n 100');
+        const res = await runRemoteExec(
+          entry.client,
+          `(${pm} -C check-update -q 2>/dev/null || timeout 40 ${pm} check-update -q --setopt=metadata_expire=86400 2>/dev/null) | head -n 100`,
+          60000
+        );
         const list = [];
         for (const line of res.stdout.split('\n')) {
           const parts = line.trim().split(/\s+/);
@@ -5040,7 +5412,7 @@ echo "Port ${port}/${proto} terminated."
         return list;
       }
       if (pm === 'apk') {
-        const res = await runRemoteExec(entry.client, "apk version -v -l '<' 2>/dev/null | head -n 100");
+        const res = await runRemoteExec(entry.client, "apk version -v -l '<' 2>/dev/null | head -n 100", 30000);
         const list = [];
         for (const line of res.stdout.split('\n')) {
           const parts = line.trim().split(/\s+/);
@@ -5058,7 +5430,7 @@ echo "Port ${port}/${proto} terminated."
         return list;
       }
       if (pm === 'zypper') {
-        const res = await runRemoteExec(entry.client, 'zypper list-updates 2>/dev/null | head -n 100');
+        const res = await runRemoteExec(entry.client, 'timeout 45 zypper --non-interactive list-updates 2>/dev/null | head -n 100', 60000);
         const list = [];
         for (const line of res.stdout.split('\n')) {
           const parts = line.trim().split('|');
@@ -5075,7 +5447,7 @@ echo "Port ${port}/${proto} terminated."
         }
         return list;
       }
-      const res = await runRemoteExec(entry.client, 'apt list --upgradable 2>/dev/null | head -n 100');
+      const res = await runRemoteExec(entry.client, 'timeout 45 apt list --upgradable 2>/dev/null | head -n 100', 60000);
       const list = [];
       for (const line of res.stdout.split('\n').slice(1)) {
         const p = line.split('/');
@@ -6079,8 +6451,8 @@ fi
           const uMap = (entry.accountMap && entry.accountMap.uidMap) || { '0': 'root' };
           const gMap = (entry.accountMap && entry.accountMap.gidMap) || { '0': 'root' };
           const results = (list || []).slice(0, 10000).map(item => {
-            const isDir = (item.attrs.mode & 0o040000) !== 0;
-            const isLink = (item.attrs.mode & 0o120000) === 0o120000;
+            const isDir = (item.attrs.mode & 0o170000) === 0o040000;
+            const isLink = (item.attrs.mode & 0o170000) === 0o120000;
             const size = item.attrs.size || 0;
             const mtime = item.attrs.mtime ? item.attrs.mtime * 1000 : Date.now();
             const rawUid = item.attrs.uid !== undefined ? String(item.attrs.uid) : '';
@@ -6863,24 +7235,44 @@ fi
     }
 
     case 'settings_get': {
-      const settings = readJsonSafe(SETTINGS_FILE, {
+      const homeSettingsFile = path.join(os.homedir() || '.', '.sshdesktop', 'settings.json');
+      const hasPrimary = fs.existsSync(SETTINGS_FILE);
+      const hasHomeFallback = !hasPrimary && fs.existsSync(homeSettingsFile);
+      const sourceFile = hasHomeFallback ? homeSettingsFile : SETTINGS_FILE;
+      const persisted = hasPrimary || hasHomeFallback;
+
+      const settings = readJsonSafe(sourceFile, {
         theme: 'catppuccin-mocha',
         accentColor: 'blue',
         fontSize: 14,
+        dock_position: 'bottom',
+        auto_hide_dock: false,
         pinned_apps: [...DEFAULT_PINNED_DAILY_APPS],
       });
+      if (!['bottom', 'left', 'right', 'top'].includes(settings.dock_position)) {
+        settings.dock_position = 'bottom';
+      }
       if (!Array.isArray(settings.pinned_apps)) {
         const pinned = readJsonSafe(PINNED_APPS_FILE, null);
         settings.pinned_apps = Array.isArray(pinned) && pinned.length > 0 ? pinned : [...DEFAULT_PINNED_DAILY_APPS];
       }
-      return settings;
+      return {
+        ...settings,
+        _persisted: persisted,
+      };
     }
 
     case 'settings_save': {
-      if (args?.settings) {
-        writeJsonSafe(SETTINGS_FILE, args.settings);
-        if (Array.isArray(args.settings.pinned_apps)) {
-          writeJsonSafe(PINNED_APPS_FILE, args.settings.pinned_apps);
+      if (args?.settings && typeof args.settings === 'object') {
+        const existing = readJsonSafe(SETTINGS_FILE, {});
+        const merged = {
+          ...(existing && typeof existing === 'object' ? existing : {}),
+          ...args.settings,
+        };
+        delete merged._persisted;
+        writeJsonSafe(SETTINGS_FILE, merged);
+        if (Array.isArray(merged.pinned_apps)) {
+          writeJsonSafe(PINNED_APPS_FILE, merged.pinned_apps);
         }
         // Mirror to /home/$USER/.sshdesktop if DATA_DIR is separate
         try {
@@ -6889,9 +7281,9 @@ fi
             if (!fs.existsSync(homeDotDir)) {
               fs.mkdirSync(homeDotDir, { recursive: true, mode: 0o700 });
             }
-            writeJsonSafe(path.join(homeDotDir, 'settings.json'), args.settings);
-            if (Array.isArray(args.settings.pinned_apps)) {
-              writeJsonSafe(path.join(homeDotDir, 'pinned_apps.json'), args.settings.pinned_apps);
+            writeJsonSafe(path.join(homeDotDir, 'settings.json'), merged);
+            if (Array.isArray(merged.pinned_apps)) {
+              writeJsonSafe(path.join(homeDotDir, 'pinned_apps.json'), merged.pinned_apps);
             }
           }
         } catch {}
@@ -7376,25 +7768,53 @@ done
     case 'ssh_verify_host_key': {
       const host = validateSafeToken(String(args?.host || '').trim(), /^[a-zA-Z0-9._:-]{1,253}$/, 'host');
       const port = validateInt(args?.port ?? 22, 1, 65535, 'port');
-      const khPath = path.join(DATA_DIR, 'known_hosts');
+      let keyInfo = null;
+      let nativeErr = null;
       try {
-        const scanned = child_process.execFileSync('ssh-keyscan', ['-p', String(port), '-T', '5', host], {
-          encoding: 'utf8',
-          timeout: 8000,
-          stdio: ['ignore', 'pipe', 'ignore'],
-        });
-        const firstLine = scanned.split('\n').map(l => l.trim()).find(l => l && !l.startsWith('#'));
-        if (!firstLine) {
-          return { status: 'failed', message: `No SSH host key returned by ${host}:${port}.` };
-        }
-        const parts = firstLine.split(/\s+/);
-        const keyType = parts[1] || 'unknown';
-        const keyB64 = parts[2] || '';
-        const existing = fs.existsSync(khPath) ? fs.readFileSync(khPath, 'utf8') : '';
-        return evaluateKnownHostsContent(existing, host, port, keyType, keyB64);
+        keyInfo = await probeSshHostKeyNative(host, port);
       } catch (err) {
-        return { status: 'error', message: `Host key scan failed: ${err.message}` };
+        nativeErr = err;
       }
+
+      const tcpWasRefused = Boolean(nativeErr && /^TCP connection to /i.test(String(nativeErr.message || '')));
+      if (!keyInfo && !tcpWasRefused) {
+        // Optional CLI fallback if host uses algorithms unsupported by native handshake
+        try {
+          const execFileAsync = util.promisify(child_process.execFile);
+          const { stdout: scanned } = await execFileAsync('ssh-keyscan', ['-p', String(port), '-T', '4', host], {
+            encoding: 'utf8',
+            timeout: 6000,
+          });
+          const firstLine = String(scanned || '').split('\n').map(l => l.trim()).find(l => l && !l.startsWith('#'));
+          if (firstLine) {
+            const parts = firstLine.split(/\s+/);
+            if (parts[1] && parts[2]) {
+              keyInfo = { keyType: parts[1], keyB64: parts[2] };
+            }
+          }
+        } catch {}
+      }
+
+      const existing = readCombinedKnownHostsContents();
+      if (!keyInfo) {
+        const cachedTrusted = !tcpWasRefused ? findTrustedKnownHostEntry(existing, host, port) : null;
+        if (cachedTrusted && await probeTcpReachability(host, port, 4000)) {
+          return {
+            host,
+            port,
+            ...cachedTrusted,
+            message: 'Host key found in known_hosts (strict cryptographic verification will complete during SSH connect).',
+          };
+        }
+        const reason = nativeErr?.message || `No SSH host key returned by ${host}:${port}.`;
+        return { host, port, status: 'failed', message: `Host key scan failed: ${reason}` };
+      }
+
+      return {
+        host,
+        port,
+        ...evaluateKnownHostsContent(existing, host, port, keyInfo.keyType, keyInfo.keyB64),
+      };
     }
 
     case 'ssh_trust_host_key': {
@@ -7509,18 +7929,58 @@ done
     case 'ssh_config_save_host': {
       const hostObj = args?.host || {};
       const alias = validateSafeToken(String(hostObj.host || '').trim(), /^[a-zA-Z0-9._*-]{1,128}$/, 'host');
+      const rawIdentity = hostObj.identity_file ? String(hostObj.identity_file).trim() : '';
+      const validIdentity =
+        rawIdentity &&
+        !/PRIVATE KEY|PuTTY-User-Key-File|[\r\n]/.test(rawIdentity)
+          ? rawIdentity
+          : '';
+      const formattedIdentity = validIdentity
+        ? (/[\s#"\\]/.test(validIdentity)
+            ? `"${validIdentity.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+            : validIdentity)
+        : null;
+
       const sshDir = path.join(os.homedir(), '.ssh');
       if (!fs.existsSync(sshDir)) fs.mkdirSync(sshDir, { recursive: true, mode: 0o700 });
       const cfgPath = path.join(sshDir, 'config');
       const block = [
         `Host ${alias}`,
-        hostObj.hostname ? `  HostName ${String(hostObj.hostname).replace(/[\r\n]/g, '')}` : null,
-        hostObj.user ? `  User ${String(hostObj.user).replace(/[\r\n]/g, '')}` : null,
+        hostObj.hostname ? `  HostName ${String(hostObj.hostname).replace(/[\r\n]/g, '').trim()}` : null,
+        hostObj.user ? `  User ${String(hostObj.user).replace(/[\r\n]/g, '').trim()}` : null,
         hostObj.port ? `  Port ${validateInt(hostObj.port, 1, 65535, 'port')}` : null,
-        hostObj.identity_file ? `  IdentityFile ${String(hostObj.identity_file).replace(/[\r\n]/g, '')}` : null,
-        hostObj.proxy_jump ? `  ProxyJump ${String(hostObj.proxy_jump).replace(/[\r\n]/g, '')}` : null,
-      ].filter(Boolean).join('\n') + '\n\n';
-      fs.appendFileSync(cfgPath, block, { encoding: 'utf8', mode: 0o600 });
+        formattedIdentity ? `  IdentityFile ${formattedIdentity}` : null,
+        formattedIdentity && hostObj.identities_only ? '  IdentitiesOnly yes' : null,
+        hostObj.proxy_jump ? `  ProxyJump ${String(hostObj.proxy_jump).replace(/[\r\n]/g, '').trim()}` : null,
+      ].filter(Boolean).join('\n') + '\n';
+
+      // Replace existing matching Host blocks instead of appending duplicates
+      const existing = fs.existsSync(cfgPath) ? fs.readFileSync(cfgPath, 'utf8') : '';
+      const keptLines = [];
+      let skipping = false;
+      let replaced = false;
+      for (const line of existing.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        const hostMatch = trimmed.match(/^Host\s+(.+)$/i);
+        if (hostMatch) {
+          const aliases = hostMatch[1].trim().split(/\s+/).map(s => s.replace(/^["']|["']$/g, ''));
+          if (aliases.length === 1 && aliases[0] === alias) {
+            skipping = true;
+            if (!replaced) {
+              keptLines.push(block.trimEnd());
+              replaced = true;
+            }
+            continue;
+          }
+          skipping = false;
+        }
+        if (!skipping) keptLines.push(line);
+      }
+      if (!replaced) {
+        if (keptLines.length > 0 && keptLines[keptLines.length - 1] !== '') keptLines.push('');
+        keptLines.push(block.trimEnd());
+      }
+      fs.writeFileSync(cfgPath, keptLines.join('\n').replace(/\n*$/, '\n'), { encoding: 'utf8', mode: 0o600 });
       return;
     }
 
@@ -7884,6 +8344,17 @@ function handleBrowserGatewayRequest(req, res) {
       }
       const port = parsed.port || (proto === 'https' ? '443' : '80');
       const pathAndQuery = (parsed.pathname || '/') + (parsed.search || '');
+      const wantsDirectPc = connId === 'local' || connId === 'user';
+      const activeEntry = !wantsDirectPc
+        ? (activeConnections.get(connId) || (connId === 'default' && activeConnections.size >= 1 ? activeConnections.values().next().value : null))
+        : null;
+      if (!wantsDirectPc && (!activeEntry || !activeEntry.client)) {
+        res.writeHead(502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          error: `SSH tunnel required: no active SSH connection found for '${connId}'. Please connect to a remote server first.`
+        }));
+        return;
+      }
       const session = getOrCreateBrowserSession(connId, proto, parsed.hostname, port, extractSessionToken(req, null));
       const redirectDest = `/s/${encodeURIComponent(session.id)}${pathAndQuery}`;
       res.writeHead(302, {
@@ -7927,11 +8398,19 @@ function handleBrowserGatewayRequest(req, res) {
     }
   }
 
+  const wantsDirectPc = connId === 'local' || connId === 'user';
   let entry = null;
-  if (connId && connId !== 'default' && connId !== 'local' && connId !== 'user' && activeConnections.has(connId)) {
+  if (!wantsDirectPc && connId !== 'default' && activeConnections.has(connId)) {
     entry = activeConnections.get(connId);
-  } else if (connId === 'default' && activeConnections.size >= 1) {
+  } else if (!wantsDirectPc && connId === 'default' && activeConnections.size >= 1) {
     entry = activeConnections.values().next().value;
+  }
+  if (!wantsDirectPc && (!entry || !entry.client)) {
+    res.writeHead(502, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      error: `SSH tunnel inactive for '${connId}'. Refusing to send server-mode request to local host.`
+    }));
+    return;
   }
 
   const isHttps = proto === 'https';
@@ -8990,9 +9469,22 @@ const backendServer = http.createServer({ maxHeaderSize: 16 * 1024 }, async (req
 
         // Public auth commands do not require an active session
         const isPublicAuthCmd = cmd === 'auth_login' || cmd === 'auth_get_status';
+        const isSecureReq = Boolean(
+          req.socket?.encrypted ||
+          String(req.headers['x-forwarded-proto'] || '').toLowerCase().includes('https')
+        );
+        const secureFlag = isSecureReq ? '; Secure' : '';
+        const clearExpiredSessionCookies = [
+          `sshdesktop_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secureFlag}`,
+          `__ssh_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secureFlag}`,
+          `__ssh_browser_gw=; SameSite=Lax; Path=/; Max-Age=0${secureFlag}`,
+        ];
 
         if (!isPublicAuthCmd && !session) {
-          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.writeHead(401, {
+            'Content-Type': 'application/json',
+            'Set-Cookie': clearExpiredSessionCookies,
+          });
           res.end(JSON.stringify({
             error: 'Session expired or unauthorized. Please sign in again (1 hour session limit).',
             session_expired: true,
@@ -9003,13 +9495,14 @@ const backendServer = http.createServer({ maxHeaderSize: 16 * 1024 }, async (req
 
         const result = await handleInvokeCommand(cmd, args, session, clientIp);
         const respHeaders = { 'Content-Type': 'application/json' };
-        const isSecureReq = Boolean(
-          req.socket?.encrypted ||
-          String(req.headers['x-forwarded-proto'] || '').toLowerCase().includes('https')
-        );
-        const secureFlag = isSecureReq ? '; Secure' : '';
+        if (cmd === 'auth_get_status' && result && !result.is_authenticated && token) {
+          respHeaders['Set-Cookie'] = clearExpiredSessionCookies;
+        }
         if (cmd === 'auth_login' && result?.success && result?.token) {
-          respHeaders['Set-Cookie'] = `sshdesktop_session=${encodeURIComponent(result.token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}${secureFlag}`;
+          respHeaders['Set-Cookie'] = [
+            `sshdesktop_session=${encodeURIComponent(result.token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}${secureFlag}`,
+            `__ssh_browser_gw=; SameSite=Lax; Path=/; Max-Age=0${secureFlag}`,
+          ];
           // Avoid leaking raw session token to client JS/localStorage; auth state relies on HttpOnly cookie
           const sanitizedResult = { ...result };
           delete sanitizedResult.token;
@@ -9018,7 +9511,7 @@ const backendServer = http.createServer({ maxHeaderSize: 16 * 1024 }, async (req
           return;
         }
         if (cmd === 'auth_logout') {
-          respHeaders['Set-Cookie'] = `sshdesktop_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secureFlag}`;
+          respHeaders['Set-Cookie'] = clearExpiredSessionCookies;
         }
         res.writeHead(200, respHeaders);
         res.end(JSON.stringify({ result }));
@@ -9211,8 +9704,22 @@ const frontendServer = http.createServer({ maxHeaderSize: 16 * 1024 }, (req, res
     return;
   }
 
-  // Transparent reverse-proxy: Any /api/* or /s/* request from port 2222 is forwarded to backend on 2020
-  if (req.url.startsWith('/api/') || req.url.startsWith('/s/')) {
+  const reqBasePath = req.url.split('?')[0];
+  const isReservedDesktopApi =
+    reqBasePath === '/api/invoke' ||
+    reqBasePath === '/api/health' ||
+    reqBasePath === '/api/version' ||
+    reqBasePath === '/api/version.json' ||
+    reqBasePath.startsWith('/api/sso/') ||
+    reqBasePath.startsWith('/api/browser/');
+  const hasGatewayReferer = Boolean(
+    req.headers.referer &&
+    (req.headers.referer.includes('/s/') || req.headers.referer.includes('/api/browser/gateway/'))
+  );
+  const isRemoteAppApiViaGateway = req.url.startsWith('/api/') && !isReservedDesktopApi && hasGatewayReferer;
+
+  // Transparent reverse-proxy: Any SSH Desktop /api/* or /s/* request from port 2222 is forwarded to backend on 2020
+  if (req.url.startsWith('/s/') || (req.url.startsWith('/api/') && !isRemoteAppApiViaGateway)) {
     const proxyReq = http.request({
       host: '127.0.0.1',
       port: BACKEND_PORT,
@@ -9286,6 +9793,11 @@ const frontendServer = http.createServer({ maxHeaderSize: 16 * 1024 }, (req, res
         savedGw = refMatch[1];
       }
     }
+  }
+
+  // Only honour a gateway context if its session is still active (e.g. not destroyed on 1-hour expiry)
+  if (savedGw && !resolveSessionFromRequest(savedGw)) {
+    savedGw = null;
   }
 
   // 2. Detect if this request originated from within an active Gateway session
@@ -9542,12 +10054,17 @@ export {
   getSecurityPolicy,
   enforcePolicyPermission,
   evaluateKnownHostsContent,
+  parseSshWireHostKey,
+  probeSshHostKeyNative,
+  probeTcpReachability,
+  activeConnections,
+  handleInvokeCommand,
   backendServer,
   frontendServer,
 };
 
 // Backend is private. Only the frontend is exposed to the network.
-if (process.env.SSHDESKTOP_LIB_ONLY !== '1') {
+if (process.env.SSHDESKTOP_LIB_ONLY !== '1' && !cliArgs.includes('--healthcheck')) {
   backendServer.listen(BACKEND_PORT, BACKEND_HOST, () => {
     frontendServer.listen(FRONTEND_PORT, HOST, () => {
       console.log('\n======================================================');
@@ -9560,4 +10077,18 @@ if (process.env.SSHDESKTOP_LIB_ONLY !== '1') {
       console.log('======================================================\n');
     });
   });
+
+  const gracefulShutdown = (signal) => {
+    console.log(`[SSH Desktop] Received ${signal}; shutting down gracefully...`);
+    const forceTimer = setTimeout(() => process.exit(0), 5000);
+    if (typeof forceTimer.unref === 'function') forceTimer.unref();
+    frontendServer.close(() => {
+      backendServer.close(() => {
+        clearTimeout(forceTimer);
+        process.exit(0);
+      });
+    });
+  };
+  process.once('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.once('SIGINT', () => gracefulShutdown('SIGINT'));
 }

@@ -105,6 +105,20 @@ export default function BrowserApp() {
   const activeTab = tabs.find(t => t.id === activeTabId) || tabs[0];
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
+  const prevConnIdRef = useRef<string | null | undefined>(activeConnectionId);
+
+  // Automatically enable SSH routing when an SSH connection becomes active
+  useEffect(() => {
+    const prev = prevConnIdRef.current;
+    prevConnIdRef.current = activeConnectionId;
+    if (!prev && activeConnectionId) {
+      setTabs(prevTabs => prevTabs.map(t => (
+        t.networkMode === 'user'
+          ? { ...t, networkMode: 'server', routingMode: 'ssh-gateway' }
+          : t
+      )));
+    }
+  }, [activeConnectionId]);
 
   // Clean up native browser webviews on unmount
   useEffect(() => {
@@ -266,27 +280,29 @@ export default function BrowserApp() {
         return;
       }
 
-      setTunnelStatusText(`Starting SOCKS5 proxy & routing ${resolvedUrl} via SSH server...`);
+      setTunnelStatusText(`Starting SSH tunnel & routing ${resolvedUrl} via SSH server...`);
 
-      // 1. Start or resolve active SSH Dynamic SOCKS5 Proxy
+      // 1. Start or resolve active SSH Dynamic SOCKS5 Proxy (required for Desktop WebView2, optional for Web Mode HTTP gateway)
       let socksPort = 1080;
       try {
         socksPort = await sshStartSocks5(activeConnectionId, 1080);
       } catch (e: any) {
         const errorMsg = e?.message || String(e);
         console.warn('[BrowserApp] SOCKS5 proxy start notice:', errorMsg);
-        setTabs(prev => prev.map(t => {
-          if (t.id !== currentTabId) return t;
-          return {
-            ...t,
-            isLoading: false,
-            statusCode: 502,
-            statusText: 'Proxy Failed',
-            error: `Failed to initialize SSH SOCKS5 proxy: ${errorMsg}. Please ensure your SSH connection is active.`,
-            isTunneled: false,
-          };
-        }));
-        return;
+        if (isTauri()) {
+          setTabs(prev => prev.map(t => {
+            if (t.id !== currentTabId) return t;
+            return {
+              ...t,
+              isLoading: false,
+              statusCode: 502,
+              statusText: 'Proxy Failed',
+              error: `Failed to initialize SSH SOCKS5 proxy: ${errorMsg}. Please ensure your SSH connection is active.`,
+              isTunneled: false,
+            };
+          }));
+          return;
+        }
       }
 
       if (isTauri()) {

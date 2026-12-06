@@ -11,13 +11,19 @@ import {
 import { useConnectionStore, useSettingsStore, useWindowStore, useTelemetryStore, useNotificationStore } from '../lib/store';
 import { useWindowManager } from '../lib/hooks/useWindowManager';
 import { useUserPrivilege, triggerSudoAuthModal } from '../lib/permissions';
-import { pickKeyFile, sshConfigSaveHost } from '../lib/tauri-bridge';
+import { isTauri, pickKeyFile, sshConfigSaveHost } from '../lib/tauri-bridge';
+import {
+  detectSshKeyMetadata,
+  getSupportedSshKeyFormatsLabel,
+  readAndValidateUploadedSshKeyFile,
+} from '../lib/ssh-key-utils';
 import { SshDesktopLogo } from '../components/SshDesktopLogo';
 import { MainWindowControls } from '../components/MainWindowControls';
 import OnboardingGuideModal from '../components/OnboardingGuideModal';
 import { notifyError } from '../components/alert-utils';
 import { clampTelemetryMetric } from './dock-utils';
-import { checkForUpdates, UpdateCheckResult } from '../lib/update-checker';
+import { checkForUpdates, getCachedUpdateResult, UpdateCheckResult } from '../lib/update-checker';
+import { ensureHostKeyVerified } from '../lib/host-key-verify';
 
 const TASKBAR_ICONS: Record<string, React.ElementType> = {
   automation: Workflow,
@@ -147,7 +153,10 @@ export default function Taskbar({
   }, []);
 
   // Software Release & Update Notification
-  const [availableUpdate, setAvailableUpdate] = useState<UpdateCheckResult | null>(null);
+  const [availableUpdate, setAvailableUpdate] = useState<UpdateCheckResult | null>(() => {
+    const cached = getCachedUpdateResult();
+    return cached && cached.hasUpdate && !cached.isSnoozed && !cached.isSkipped ? cached : null;
+  });
 
   useEffect(() => {
     const handleUpdate = (e: any) => {
@@ -157,17 +166,20 @@ export default function Taskbar({
     };
     window.addEventListener('sshdesktop:update-available', handleUpdate);
 
-    // Initial background check (delayed by 3.5s so startup is instantaneous)
-    const timer = setTimeout(() => {
-      checkForUpdates(false).then(res => {
-        if (res.hasUpdate && !res.isSnoozed && !res.isSkipped) {
-          setAvailableUpdate(res);
-        }
-      }).catch(() => {});
-    }, 3500);
+    // Fallback check only if startup check has not cached a result yet
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (!getCachedUpdateResult()) {
+      timer = setTimeout(() => {
+        checkForUpdates(false).then(res => {
+          if (res.hasUpdate && !res.isSnoozed && !res.isSkipped) {
+            setAvailableUpdate(res);
+          }
+        }).catch(() => {});
+      }, 3500);
+    }
 
     return () => {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       window.removeEventListener('sshdesktop:update-available', handleUpdate);
     };
   }, []);
@@ -194,45 +206,30 @@ export default function Taskbar({
   const handleSelectKeyFile = async () => {
     const selectedPath = await pickKeyFile();
     if (selectedPath) {
-      const fileName = selectedPath.split(/[\\/]/).pop() || selectedPath;
+      const meta = detectSshKeyMetadata(selectedPath);
       setNewServerForm(f => ({ ...f, privateKeyPath: selectedPath }));
       setUploadedKeyFile({
-        name: `${fileName} [OpenSSH (.pem)]`,
-        size: 'Local file',
+        name: `${meta.fileName} [${meta.label}]`,
+        size: meta.isContent ? `${selectedPath.length} bytes (In Memory)` : 'Local file',
         content: selectedPath,
       });
-    } else {
-      keyFileInputRef.current?.click();
     }
   };
 
-  const handleKeyFileUpload = (file: File) => {
-    const nativePath = (file as any).path;
-    if (nativePath) {
-      setNewServerForm(f => ({ ...f, privateKeyPath: nativePath }));
-      setUploadedKeyFile({
-        name: `${file.name} [OpenSSH (.pem)]`,
-        size: `${(file.size / 1024).toFixed(1)} KB`,
-        content: nativePath,
-      });
+  const handleKeyFileUpload = async (file: File) => {
+    const res = await readAndValidateUploadedSshKeyFile(file, {
+      mode: isTauri() ? 'desktop' : 'web',
+    });
+    if (!res.valid) {
+      notifyError(res.error, res.title, 'SSH');
       return;
     }
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const text = (e.target?.result as string) || '';
-      let detectedType = 'OpenSSH Private Key (.pem)';
-      if (text.includes('OPENSSH PRIVATE KEY')) detectedType = 'OpenSSH (.pem)';
-      else if (text.includes('RSA PRIVATE KEY')) detectedType = 'RSA (.pem)';
-      else if (file.name.toLowerCase().endsWith('.pem')) detectedType = 'PEM (.pem)';
-
-      setUploadedKeyFile({
-        name: `${file.name} [${detectedType}]`,
-        size: `${(file.size / 1024).toFixed(1)} KB`,
-        content: text,
-      });
-      setNewServerForm(f => ({ ...f, privateKeyPath: text }));
-    };
-    reader.readAsText(file);
+    setNewServerForm(f => ({ ...f, privateKeyPath: res.value }));
+    setUploadedKeyFile({
+      name: `${res.metadata.fileName} [${res.metadata.label}]`,
+      size: res.sizeLabel,
+      content: res.value,
+    });
   };
 
   const handleConnectNewServer = async (e: React.FormEvent) => {
@@ -273,6 +270,11 @@ export default function Taskbar({
         keepalive_interval_sec: cleanKeepalive,
         proxy_jump: cleanProxyJump,
       };
+      const verified = await ensureHostKeyVerified(cleanHost, cleanPort, cleanName);
+      if (!verified) {
+        return;
+      }
+
       const profileToSave = {
         ...targetConfig,
         password: saveNewServerCredentials ? (newServerForm.password?.trim() || undefined) : undefined,
@@ -347,6 +349,14 @@ export default function Taskbar({
 
     setIsConnecting(true);
     try {
+      const verified = await ensureHostKeyVerified(
+        target.host,
+        Number(target.port) || 22,
+        target.name || target.host,
+      );
+      if (!verified) {
+        return;
+      }
       await connect(connId, target);
       setShowAddServerModal(false);
     } catch (err: any) {
@@ -368,6 +378,14 @@ export default function Taskbar({
         password: promptPassword || promptConn.password,
         privateKeyPath: promptKeyPath || promptConn.privateKeyPath,
       };
+      const verified = await ensureHostKeyVerified(
+        promptConn.host,
+        Number(promptConn.port) || 22,
+        promptConn.name || promptConn.host,
+      );
+      if (!verified) {
+        return;
+      }
       if (promptSaveCredentials) {
         const toSave = {
           ...effectiveConfig,
@@ -478,6 +496,14 @@ export default function Taskbar({
                     if (c.id === activeConnectionId) return;
                     if (!connectedServers?.has(c.id)) {
                       try {
+                        const verified = await ensureHostKeyVerified(
+                          c.host,
+                          Number(c.port) || 22,
+                          c.name || c.host,
+                        );
+                        if (!verified) {
+                          return;
+                        }
                         await connect(c.id, c);
                       } catch (err: any) {
                         const msg = typeof err === 'string'
@@ -891,7 +917,11 @@ export default function Taskbar({
                           <div className="flex items-center space-x-2 truncate">
                             <Key className="w-4 h-4 text-blue-400 shrink-0" />
                             <span className="text-gray-300 truncate font-mono text-[11px]">
-                              {promptKeyPath || 'Click to select key (.pem)...'}
+                              {promptKeyPath
+                                ? (detectSshKeyMetadata(promptKeyPath).isContent
+                                    ? `Uploaded: ${detectSshKeyMetadata(promptKeyPath).label}`
+                                    : promptKeyPath)
+                                : 'Click to select key (id_ed25519, .pem, .key...)'}
                             </span>
                           </div>
                           <span className="text-[10px] text-blue-400 shrink-0 font-medium ml-2">Browse</span>
@@ -1217,7 +1247,9 @@ export default function Taskbar({
                       >
                         <Upload className="w-4 h-4 text-gray-400" />
                         <span className="text-xs text-gray-300 font-medium">Click to browse or drop SSH key file</span>
-                        <span className="text-[10px] text-gray-500">Supports OpenSSH (.pem)</span>
+                        <span className="text-[10px] text-gray-500">
+                          Supports {getSupportedSshKeyFormatsLabel(isTauri() ? 'desktop' : 'web')}
+                        </span>
                       </div>
                     )}
 

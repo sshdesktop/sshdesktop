@@ -1,9 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import Editor from '@monaco-editor/react';
-import { Terminal as XTerm } from '@xterm/xterm';
-import { FitAddon } from '@xterm/addon-fit';
-import { WebLinksAddon } from '@xterm/addon-web-links';
-import '@xterm/xterm/css/xterm.css';
 import {
   FileCode,
   Check,
@@ -12,11 +8,11 @@ import {
   Plus,
   AlertCircle,
   Upload,
+  ChevronLeft,
   ChevronRight,
   ChevronDown,
   Folder,
   File,
-  Terminal as TerminalIcon,
   Settings,
   Code2,
   GitBranch,
@@ -46,8 +42,11 @@ import {
   ShieldAlert,
   ShieldCheck,
   Lock,
-  Unlock,
-  Zap
+  Zap,
+  Search,
+  Sparkles,
+  ArrowLeftRight,
+  ListTree,
 } from 'lucide-react';
 import {
   sftpReadTextFile,
@@ -58,18 +57,34 @@ import {
   sftpDelete,
   sftpRename,
   sshExec,
-  terminalCreate,
   terminalWrite,
-  terminalResize,
   terminalClose
 } from '../../lib/tauri-bridge';
-import { listen } from '@tauri-apps/api/event';
 import { useConnectionStore, useEditorStore, useSettingsStore, useWindowStore } from '../../lib/store';
+import { appConfirm } from '../../lib/app-dialog';
 import { useUserPrivilege } from '../../lib/permissions';
 import { LanguagePickerModal } from './LanguagePickerModal';
-import { detectLanguage, getLanguageDisplayName } from './languages';
+import { detectLanguage } from './languages';
+import { registerEditorThemes, EDITOR_THEME_OPTIONS } from './editor-themes';
+import {
+  registerAllLanguageProviders,
+  extractDocumentOutline,
+  validateStructuredDocument,
+  detectLineEnding,
+  parseEditorConfigForFile,
+} from './editor-suggestions';
+import { EditorStatusBar } from './components/EditorStatusBar';
+import { EditorSearchPanel } from './components/EditorSearchPanel';
+import { EditorDiffModal } from './components/EditorDiffModal';
+import { OpenEditorsMenu } from './components/OpenEditorsMenu';
+import {
+  EditorTerminalDrawer,
+  EditorTerminalTab,
+  EditorTerminalInstance,
+} from './components/EditorTerminalDrawer';
 import { PortalContextMenu } from '../../components/PortalContextMenu';
 import { PortalModal } from '../../components/PortalModal';
+import { useWindowContext } from '../../shell/WindowContext';
 
 // ─── Types & Interfaces ─────────────────────────────────────────────
 interface FileTab {
@@ -78,6 +93,8 @@ interface FileTab {
   remotePath: string;
   language: string;
   content: string;
+  originalContent?: string;
+  eol?: 'LF' | 'CRLF';
   isModified: boolean;
   isMedia?: boolean;
   mediaType?: 'image' | 'video' | 'audio' | 'pdf';
@@ -89,6 +106,9 @@ interface FileTab {
   isReadOnlyFs?: boolean;
   readOnlyReason?: string;
 }
+
+const DRAFT_STORAGE_KEY = 'sshdesktop_editor_drafts_v1';
+const MAX_DRAFT_BYTES = 120 * 1024;
 
 const MAX_EDITOR_WARN_BYTES = 5 * 1024 * 1024;
 
@@ -121,19 +141,6 @@ interface TabContextMenuState {
   x: number;
   y: number;
   tabId: string;
-}
-
-interface TerminalTab {
-  id: string;
-  title: string;
-  folder: string;
-}
-
-interface TabInstance {
-  term: XTerm;
-  fitAddon: FitAddon;
-  disposed: boolean;
-  cleanup?: () => void;
 }
 
 interface GitFileStatus {
@@ -205,6 +212,10 @@ function parsePermissionError(err: any): string {
 
 // ─── Main CodeEditor Component ───────────────────────────────────────
 export default function CodeEditor() {
+  const windowContext = useWindowContext();
+  const isEditorFocusedRef = useRef(true);
+  isEditorFocusedRef.current = windowContext ? windowContext.isFocused : true;
+
   const theme = useSettingsStore(s => s.theme);
   const isLight = theme === 'light' || (theme === 'auto' && typeof window !== 'undefined' && !window.matchMedia('(prefers-color-scheme: dark)').matches);
 
@@ -261,17 +272,49 @@ export default function CodeEditor() {
   const [lastAutoSaveTime, setLastAutoSaveTime] = useState<Date | null>(null);
   const autoSaveTimerRef = useRef<any>(null);
   const isAutoSavingRef = useRef<boolean>(false);
+  const pendingAutoSaveRef = useRef<boolean>(false);
+  const autoSaveEnabledRef = useRef<boolean>(autoSaveEnabled);
+  autoSaveEnabledRef.current = autoSaveEnabled;
+  const overflowWidgetsNodeRef = useRef<HTMLDivElement | null>(null);
+  const getOverflowWidgetsNode = useCallback(() => {
+    if (typeof document === 'undefined') return undefined;
+    if (!overflowWidgetsNodeRef.current) {
+      const node = document.createElement('div');
+      node.className = `monaco-editor no-user-select ${editorTheme === 'vs' ? 'vs' : 'vs-dark'}`;
+      node.style.position = 'fixed';
+      node.style.top = '0';
+      node.style.left = '0';
+      node.style.width = '0';
+      node.style.height = '0';
+      node.style.overflow = 'visible';
+      node.style.zIndex = '1000060';
+      document.body.appendChild(node);
+      overflowWidgetsNodeRef.current = node;
+    }
+    return overflowWidgetsNodeRef.current;
+  }, [editorTheme]);
   const filesRef = useRef<FileTab[]>(files);
   useEffect(() => {
     filesRef.current = files;
   }, [files]);
+  useEffect(() => {
+    if (overflowWidgetsNodeRef.current) {
+      overflowWidgetsNodeRef.current.className = `monaco-editor no-user-select ${editorTheme === 'vs' ? 'vs' : 'vs-dark'}`;
+    }
+  }, [editorTheme]);
+  useEffect(() => {
+    return () => {
+      overflowWidgetsNodeRef.current?.remove();
+      overflowWidgetsNodeRef.current = null;
+    };
+  }, []);
 
   // VS Code Language Mode Selector State
   const [isLanguagePickerOpen, setIsLanguagePickerOpen] = useState<boolean>(false);
   const chordRef = useRef<{ key: string; time: number } | null>(null);
 
-  // VS Code Activity Bar: 'explorer' | 'git' | 'settings'
-  const [activeSidebarTab, setActiveSidebarTab] = useState<'explorer' | 'git' | 'settings'>('explorer');
+  // VS Code Activity Bar: 'explorer' | 'search' | 'git' | 'settings'
+  const [activeSidebarTab, setActiveSidebarTab] = useState<'explorer' | 'search' | 'git' | 'settings'>('explorer');
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     const saved = localStorage.getItem('sshdesktop_editor_sidebar_width') || localStorage.getItem('clouddesk_editor_sidebar_width');
@@ -293,10 +336,12 @@ export default function CodeEditor() {
     currentOpen.forEach(p => openFolderPathsRef.current.add(p));
   }, [treeItems]);
   const [loadingTree, setLoadingTree] = useState(false);
+  const [openEditorsExpanded, setOpenEditorsExpanded] = useState(true);
   const [selectedFolder, setSelectedFolder] = useState<string>(defaultUserHome);
   const [selectedTreePath, setSelectedTreePath] = useState<string>('');
   const [selectedTreePaths, setSelectedTreePaths] = useState<Set<string>>(new Set());
   const treeContainerRef = useRef<HTMLDivElement>(null);
+  const tabStripRef = useRef<HTMLDivElement>(null);
 
   // Clipboard for copy / move
   const [clipboardItems, setClipboardItems] = useState<{ paths: string[]; mode: 'copy' | 'cut' } | null>(null);
@@ -356,19 +401,53 @@ export default function CodeEditor() {
   // VS Code Command Palette Modal (Ctrl+Shift+P / F1)
   const [showCommandPalette, setShowCommandPalette] = useState<boolean>(false);
   const [paletteFilter, setPaletteFilter] = useState<string>('');
+  const [quickOpenSelectedIdx, setQuickOpenSelectedIdx] = useState<number>(0);
+  const [paletteSelectedIdx, setPaletteSelectedIdx] = useState<number>(0);
+  const [modalSubmitting, setModalSubmitting] = useState<boolean>(false);
 
-  // Editor Settings
+  // Editor Settings (All Persisted)
   const [fontSize, setFontSize] = useState<number>(() => {
     const saved = localStorage.getItem('sshdesktop_editor_fontsize') || localStorage.getItem('clouddesk_editor_fontsize');
     return saved ? parseInt(saved, 10) : 13;
   });
-  const [tabSize, setTabSize] = useState<number>(2);
-  const [wordWrap, setWordWrap] = useState<'on' | 'off'>('on');
-  const [minimapEnabled, setMinimapEnabled] = useState<boolean>(true);
-  const [lineNumbers, setLineNumbers] = useState<'on' | 'off'>('on');
+  const [tabSize, setTabSize] = useState<number>(() => {
+    const saved = localStorage.getItem('sshdesktop_editor_tabsize');
+    const parsed = saved ? parseInt(saved, 10) : 2;
+    return [2, 4, 8].includes(parsed) ? parsed : 2;
+  });
+  const [wordWrap, setWordWrap] = useState<'on' | 'off'>(() => {
+    return localStorage.getItem('sshdesktop_editor_wordwrap') === 'off' ? 'off' : 'on';
+  });
+  const [minimapEnabled, setMinimapEnabled] = useState<boolean>(() => {
+    const saved = localStorage.getItem('sshdesktop_editor_minimap');
+    return saved !== null ? saved === 'true' : true;
+  });
+  const [lineNumbers, setLineNumbers] = useState<'on' | 'off'>(() => {
+    return localStorage.getItem('sshdesktop_editor_linenumbers') === 'off' ? 'off' : 'on';
+  });
+  const [suggestionsEnabled, setSuggestionsEnabled] = useState<boolean>(() => {
+    const saved = localStorage.getItem('sshdesktop_editor_suggestions');
+    return saved !== null ? saved === 'true' : true;
+  });
+  const suggestionsEnabledRef = useRef(suggestionsEnabled);
+  suggestionsEnabledRef.current = suggestionsEnabled;
+
+  // Outline dropdown, Diff Modal, Draft Recovery & EditorConfig cache
+  const [showOutlineMenu, setShowOutlineMenu] = useState<boolean>(false);
+  const [diffModalState, setDiffModalState] = useState<{
+    isOpen: boolean;
+    title: string;
+    subtitle?: string;
+    language: string;
+    original: string;
+    modified: string;
+    isConflict?: boolean;
+    tabId?: string;
+  } | null>(null);
+  const editorConfigCacheRef = useRef<{ root: string; content: string } | null>(null);
 
   // Cursor Status
-  const [cursorPos, setCursorPos] = useState({ line: 1, col: 1 });
+  const [cursorPos, setCursorPos] = useState<{ line: number; col: number; selected?: number }>({ line: 1, col: 1, selected: 0 });
 
   // ─── Split File Editor ──────────────────────────────────────────
   const [isSplitEditor, setIsSplitEditor] = useState<boolean>(false);
@@ -376,12 +455,11 @@ export default function CodeEditor() {
 
   // ─── Multiple Integrated Terminals (Pure PTY Bash, No CMD Runner) ─
   const [showTerminal, setShowTerminal] = useState(false);
-  const [terminals, setTerminals] = useState<TerminalTab[]>([
+  const [terminals, setTerminals] = useState<EditorTerminalTab[]>([
     { id: 'editor-term-1', title: '1: bash', folder: defaultUserHome }
   ]);
   const [activeTermId, setActiveTermId] = useState<string>('editor-term-1');
-  const tabInstances = useRef<Map<string, TabInstance>>(new Map());
-  const terminalContainers = useRef<Map<string, HTMLDivElement>>(new Map());
+  const tabInstances = useRef<Map<string, EditorTerminalInstance>>(new Map());
 
   // ─── Git Source Control State ──────────────────────────────────
   const [isGitRepo, setIsGitRepo] = useState<boolean>(true);
@@ -488,12 +566,16 @@ export default function CodeEditor() {
   const windows = useWindowStore(s => s.windows);
   const closeWindow = useWindowStore(s => s.closeWindow);
 
-  useEffect(() => {
-    const editorWin = windows.find(w => w.appId === 'editor');
-    if (!editorWin) return;
+  const editorWindowId = useMemo(
+    () => windows.find(w => w.appId === 'editor')?.id || '',
+    [windows]
+  );
 
-    registerCloseInterceptor(editorWin.id, () => {
-      const modifiedFiles = files.filter(f => f.isModified);
+  useEffect(() => {
+    if (!editorWindowId) return;
+
+    registerCloseInterceptor(editorWindowId, () => {
+      const modifiedFiles = filesRef.current.filter(f => f.isModified);
       if (modifiedFiles.length > 0) {
         setShowAppCloseAlert(true);
         return false; // prevent closing immediately
@@ -502,130 +584,31 @@ export default function CodeEditor() {
     });
 
     return () => {
-      unregisterCloseInterceptor(editorWin.id);
+      unregisterCloseInterceptor(editorWindowId);
     };
-  }, [windows, files, registerCloseInterceptor, unregisterCloseInterceptor]);
+  }, [editorWindowId, registerCloseInterceptor, unregisterCloseInterceptor]);
 
-  // ─── Define Custom Monaco Themes ─────────────────────────────────
-  const handleMonacoMount = (editor: any, monaco: any) => {
-    editorRef.current = editor;
+  // Helper to configure keybindings & intelligence on any mounted Monaco editor (primary or split)
+  const configureMonacoInstance = useCallback((editor: any, monaco: any, isPrimary: boolean) => {
+    if (isPrimary) {
+      editorRef.current = editor;
+    }
     monacoRef.current = monaco;
 
-    // 1. Monokai
-    monaco.editor.defineTheme('monokai', {
-      base: 'vs-dark',
-      inherit: true,
-      rules: [
-        { token: 'comment', foreground: '75715e', fontStyle: 'italic' },
-        { token: 'keyword', foreground: 'f92672', fontStyle: 'bold' },
-        { token: 'string', foreground: 'e6db74' },
-        { token: 'number', foreground: 'ae81ff' },
-        { token: 'type', foreground: '66d9ef', fontStyle: 'italic' },
-        { token: 'identifier.function', foreground: 'a6e22e' },
-        { token: 'delimiter', foreground: 'f8f8f2' },
-      ],
-      colors: {
-        'editor.background': '#272822',
-        'editor.foreground': '#f8f8f2',
-        'editorCursor.foreground': '#f8f8f0',
-        'editor.lineHighlightBackground': '#3e3d32',
-        'editorLineNumber.foreground': '#90908a',
-        'editorLineNumber.activeForeground': '#c4c4b6',
-        'editor.selectionBackground': '#49483e',
-      }
+    const overflowNode = getOverflowWidgetsNode();
+    try {
+      editor.updateOptions?.({
+        fixedOverflowWidgets: true,
+        ...(overflowNode ? { overflowWidgetsDomNode: overflowNode } : {}),
+      });
+    } catch {}
+
+    registerEditorThemes(monaco, editorTheme);
+    registerAllLanguageProviders(monaco, {
+      isSuggestionsEnabled: () => suggestionsEnabledRef.current,
+      getOpenDocuments: () => filesRef.current,
     });
 
-    // 2. Dracula
-    monaco.editor.defineTheme('dracula', {
-      base: 'vs-dark',
-      inherit: true,
-      rules: [
-        { token: 'comment', foreground: '6272a4', fontStyle: 'italic' },
-        { token: 'keyword', foreground: 'ff79c6' },
-        { token: 'string', foreground: 'f1fa8c' },
-        { token: 'number', foreground: 'bd93f9' },
-        { token: 'type', foreground: '8be9fd' },
-        { token: 'identifier.function', foreground: '50fa7b' },
-      ],
-      colors: {
-        'editor.background': '#282a36',
-        'editor.foreground': '#f8f8f2',
-        'editorCursor.foreground': '#aeafad',
-        'editor.lineHighlightBackground': '#44475a',
-        'editorLineNumber.foreground': '#6272a4',
-        'editor.selectionBackground': '#44475a',
-      }
-    });
-
-    // 3. One Dark Pro
-    monaco.editor.defineTheme('one-dark-pro', {
-      base: 'vs-dark',
-      inherit: true,
-      rules: [
-        { token: 'comment', foreground: '5c6370', fontStyle: 'italic' },
-        { token: 'keyword', foreground: 'c678dd' },
-        { token: 'string', foreground: '98c379' },
-        { token: 'number', foreground: 'd19a66' },
-        { token: 'type', foreground: 'e5c07b' },
-        { token: 'identifier.function', foreground: '61afef' },
-      ],
-      colors: {
-        'editor.background': '#282c34',
-        'editor.foreground': '#abb2bf',
-        'editorCursor.foreground': '#528bff',
-        'editor.lineHighlightBackground': '#2c313a',
-        'editorLineNumber.foreground': '#4b5263',
-        'editor.selectionBackground': '#3e4451',
-      }
-    });
-
-    // 4. GitHub Dark
-    monaco.editor.defineTheme('github-dark', {
-      base: 'vs-dark',
-      inherit: true,
-      rules: [
-        { token: 'comment', foreground: '8b949e', fontStyle: 'italic' },
-        { token: 'keyword', foreground: 'ff7b72' },
-        { token: 'string', foreground: 'a5d6ff' },
-        { token: 'number', foreground: '79c0ff' },
-        { token: 'type', foreground: 'ffa657' },
-        { token: 'identifier.function', foreground: 'd2a8ff' },
-      ],
-      colors: {
-        'editor.background': '#0d1117',
-        'editor.foreground': '#c9d1d9',
-        'editorCursor.foreground': '#58a6ff',
-        'editor.lineHighlightBackground': '#161b22',
-        'editorLineNumber.foreground': '#484f58',
-        'editor.selectionBackground': '#264f78',
-      }
-    });
-
-    // 5. Catppuccin Mocha
-    monaco.editor.defineTheme('catppuccin-mocha', {
-      base: 'vs-dark',
-      inherit: true,
-      rules: [
-        { token: 'comment', foreground: '6c7086', fontStyle: 'italic' },
-        { token: 'keyword', foreground: 'cba6f7' },
-        { token: 'string', foreground: 'a6e3a1' },
-        { token: 'number', foreground: 'fab387' },
-        { token: 'type', foreground: '89dceb' },
-        { token: 'identifier.function', foreground: '89b4fa' },
-      ],
-      colors: {
-        'editor.background': '#1e1e2e',
-        'editor.foreground': '#cdd6f4',
-        'editorCursor.foreground': '#f5e0dc',
-        'editor.lineHighlightBackground': '#313244',
-        'editorLineNumber.foreground': '#6c7086',
-        'editor.selectionBackground': '#45475a',
-      }
-    });
-
-    monaco.editor.setTheme(editorTheme);
-
-    // Bind custom editor commands
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
       handleSaveRef.current?.();
     });
@@ -634,7 +617,6 @@ export default function CodeEditor() {
       setWordWrap(prev => (prev === 'on' ? 'off' : 'on'));
     });
 
-    // Select Language Mode chord: Ctrl+K M / Cmd+K M
     try {
       editor.addCommand(
         monaco.KeyMod.chord(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyK, monaco.KeyCode.KeyM),
@@ -644,232 +626,76 @@ export default function CodeEditor() {
       );
     } catch {}
 
-    editor.onDidChangeCursorPosition((e: any) => {
-      setCursorPos({ line: e.position.lineNumber, col: e.position.column });
-    });
-  };
+    if (isPrimary) {
+      editor.onDidChangeCursorPosition((e: any) => {
+        const sel = editor.getSelection?.();
+        const model = editor.getModel?.();
+        const selected = sel && model && !sel.isEmpty() ? model.getValueLengthInRange(sel) : 0;
+        setCursorPos({ line: e.position.lineNumber, col: e.position.column, selected });
+      });
+    }
+  }, [editorTheme, getOverflowWidgetsNode]);
+
+  const handleMonacoMount = useCallback((editor: any, monaco: any) => {
+    configureMonacoInstance(editor, monaco, true);
+  }, [configureMonacoInstance]);
+
+  const handleSplitMonacoMount = useCallback((editor: any, monaco: any) => {
+    configureMonacoInstance(editor, monaco, false);
+  }, [configureMonacoInstance]);
 
   useEffect(() => {
     localStorage.setItem('sshdesktop_editor_theme', editorTheme);
   }, [editorTheme]);
 
-  // ─── Listen to Tauri terminal output globally ───────────────────
   useEffect(() => {
-    let isCancelled = false;
-    let unlistenFn: (() => void) | undefined;
+    localStorage.setItem('sshdesktop_editor_tabsize', String(tabSize));
+  }, [tabSize]);
 
-    const handlePayload = (payload: any) => {
-      if (!payload || !payload.terminal_id) return;
-      const instance = tabInstances.current.get(payload.terminal_id);
-      if (instance && !instance.disposed) {
-        if (payload.text) {
-          instance.term.write(payload.text);
-        } else if (payload.data && Array.isArray(payload.data)) {
-          const u8 = new Uint8Array(payload.data);
-          instance.term.write(u8);
-        }
-      }
-    };
-
-    // 1. Web DOM event listener
-    const handleWebTerminalOutput = (e: any) => {
-      if (isCancelled) return;
-      handlePayload(e.detail || e);
-    };
-    window.addEventListener('terminal-output', handleWebTerminalOutput);
-
-    // 2. Native Tauri IPC listener
-    listen<any>('terminal-output', (event) => {
-      if (isCancelled) return;
-      handlePayload(event.payload);
-    }).then(fn => {
-      if (isCancelled) {
-        fn();
-      } else {
-        unlistenFn = fn;
-      }
-    }).catch(() => {
-      // In web mode without native Tauri
-    });
-
-    return () => {
-      isCancelled = true;
-      window.removeEventListener('terminal-output', handleWebTerminalOutput);
-      if (unlistenFn) unlistenFn();
-    };
-  }, []);
-
-  // Cleanup all embedded terminal instances and kill backend PTY sessions when CodeEditor unmounts
   useEffect(() => {
-    return () => {
-      tabInstances.current.forEach((inst, id) => {
-        inst.disposed = true;
-        try { inst.cleanup?.(); } catch {}
-        try { inst.term.dispose(); } catch {}
-        terminalClose(id).catch(() => {});
-      });
-      tabInstances.current.clear();
-    };
-  }, []);
+    localStorage.setItem('sshdesktop_editor_wordwrap', wordWrap);
+  }, [wordWrap]);
 
-  // Mount real PTY instance into DOM element
-  const mountPtyTerminal = useCallback(async (tabId: string, folder: string, el: HTMLDivElement) => {
-    if (tabInstances.current.has(tabId)) {
-      const inst = tabInstances.current.get(tabId);
-      try { inst?.fitAddon.fit(); } catch {}
-      return;
-    }
+  useEffect(() => {
+    localStorage.setItem('sshdesktop_editor_minimap', String(minimapEnabled));
+  }, [minimapEnabled]);
 
-    const term = new XTerm({
-      cursorBlink: true,
-      cursorStyle: 'bar',
-      fontSize: 13,
-      fontFamily: "'JetBrains Mono', 'Fira Code', 'Consolas', monospace",
-      theme: {
-        background: '#11111b',
-        foreground: '#cdd6f4',
-        cursor: '#58a6ff',
-        selectionBackground: 'rgba(88, 166, 255, 0.35)',
-        black: '#303446',
-        red: '#e78284',
-        green: '#a6d189',
-        yellow: '#e5c890',
-        blue: '#8caaee',
-        magenta: '#f4b8e4',
-        cyan: '#81c8be',
-        white: '#c6d0f5',
-      },
-      allowTransparency: true,
-      convertEol: true,
-    });
+  useEffect(() => {
+    localStorage.setItem('sshdesktop_editor_linenumbers', lineNumbers);
+  }, [lineNumbers]);
 
-    const fitAddon = new FitAddon();
-    term.loadAddon(fitAddon);
-    term.loadAddon(new WebLinksAddon());
+  useEffect(() => {
+    localStorage.setItem('sshdesktop_editor_suggestions', String(suggestionsEnabled));
+  }, [suggestionsEnabled]);
 
-    term.open(el);
-    setTimeout(() => {
-      try { fitAddon.fit(); } catch {}
-    }, 60);
-
-    // Terminal contextmenu listener on the mounted DOM element
-    const onContextMenuHandler = (e: MouseEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const sel = term.getSelection() || '';
-      setTermContextMenu({
-        x: Math.min(e.clientX, window.innerWidth - 230),
-        y: Math.min(e.clientY, window.innerHeight - 280),
-        tabId,
-        hasSelection: Boolean(sel && sel.trim().length > 0),
-      });
-    };
-    el.addEventListener('contextmenu', onContextMenuHandler);
-
-    // Auto-fit terminal on drawer or window resize
-    const ro = new ResizeObserver(() => {
-      requestAnimationFrame(() => {
-        if (!instance.disposed && el.clientWidth > 0 && el.clientHeight > 0) {
-          try { fitAddon.fit(); } catch {}
-        }
-      });
-    });
-    ro.observe(el);
-
-    const instance: TabInstance = {
-      term,
-      fitAddon,
-      disposed: false,
-      cleanup: () => {
-        el.removeEventListener('contextmenu', onContextMenuHandler);
-        ro.disconnect();
-      }
-    };
-    tabInstances.current.set(tabId, instance);
-
-    // Keyboard Key Event Handler: Smart Copy/Paste, Curses-safe Arrow keys, Home, End, Delete
-    term.attachCustomKeyEventHandler((e: KeyboardEvent) => {
-      const isCmdOrCtrl = e.ctrlKey || e.metaKey;
-
-      // Smart Copy: Ctrl+C / Cmd+C copies selection when text is highlighted;
-      // If nothing is selected, let SIGINT (\x03) pass natively to remote process
-      if (isCmdOrCtrl && !e.shiftKey && (e.key === 'c' || e.key === 'C')) {
-        const sel = term.getSelection();
-        if (sel && sel.length > 0) {
-          if (e.type === 'keydown') {
-            navigator.clipboard.writeText(sel).then(() => {
-              setCopiedNotice(true);
-              setTimeout(() => setCopiedNotice(false), 2000);
-            }).catch(() => {});
+  // Persist crash-safe dirty buffer drafts (debounced & size-capped)
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      try {
+        const drafts: Record<string, { content: string; updatedAt: number }> = {};
+        let total = 0;
+        for (const f of files) {
+          if (f.isModified && !f.isMedia && f.remotePath && f.content.length <= MAX_DRAFT_BYTES) {
+            if (total + f.content.length > MAX_DRAFT_BYTES * 3) break;
+            drafts[`${activeConnId}::${f.remotePath}`] = {
+              content: f.content,
+              updatedAt: Date.now(),
+            };
+            total += f.content.length;
           }
-          return false;
         }
-        return true;
-      }
-
-      // Direct Paste: Ctrl+V / Cmd+V / Ctrl+Shift+V writes clipboard text directly to terminal PTY
-      if (isCmdOrCtrl && (e.key === 'v' || e.key === 'V')) {
-        if (e.type === 'keydown') {
-          navigator.clipboard.readText().then(text => {
-            if (text) {
-              const bytes = Array.from(new TextEncoder().encode(text));
-              terminalWrite(tabId, bytes).catch(() => {});
-            }
-          }).catch(() => {});
+        if (Object.keys(drafts).length > 0) {
+          localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(drafts));
+        } else {
+          localStorage.removeItem(DRAFT_STORAGE_KEY);
         }
-        return false;
-      }
+      } catch {}
+    }, 800);
+    return () => clearTimeout(timer);
+  }, [files, activeConnId]);
 
-      // Select All: Ctrl+A / Cmd+A
-      if (isCmdOrCtrl && (e.key === 'a' || e.key === 'A')) {
-        if (e.type === 'keydown') {
-          term.selectAll();
-        }
-        return false;
-      }
-
-      // Allow all other keys (Arrow keys, Home, End, Delete, Enter, Tab) to be
-      // handled natively by xterm.js with 100% compliant VT100/VT220 terminal emulation!
-      return true;
-    });
-
-    term.onData(data => {
-      const encoder = new TextEncoder();
-      const bytes = Array.from(encoder.encode(data));
-      terminalWrite(tabId, bytes).catch(() => {});
-    });
-
-    term.onResize(({ cols, rows }) => {
-      terminalResize(tabId, rows, cols).catch(() => {});
-    });
-
-    try {
-      await terminalCreate(activeConnId, term.rows || 20, term.cols || 80, tabId);
-      if (term.rows && term.cols) {
-        terminalResize(tabId, term.rows, term.cols).catch(() => {});
-      }
-      if (folder && folder !== '/') {
-        const cdPayload = `cd '${folder.replace(/'/g, "'\\''")}' && clear\r\n`;
-        const encoder = new TextEncoder();
-        const bytes = Array.from(encoder.encode(cdPayload));
-        setTimeout(async () => {
-          for (let attempt = 0; attempt < 3; attempt++) {
-            try {
-              await terminalWrite(tabId, bytes);
-              break;
-            } catch {
-              await new Promise(r => setTimeout(r, 200));
-            }
-          }
-        }, 150);
-      }
-    } catch (err: any) {
-      term.writeln(`\r\n\x1b[31m[Failed to connect bash PTY: ${err?.message || err}]\x1b[0m\r\n`);
-    }
-  }, [activeConnId]);
-
-  // Terminal Context Menu Handlers
-  const handleTerminalContextMenu = useCallback((e: React.MouseEvent, tabId: string) => {
+  // Terminal Context Menu Handlers (mounted & sized inside EditorTerminalDrawer)
+  const handleTerminalContextMenu = useCallback((e: React.MouseEvent, tabId: string, hasSelection?: boolean) => {
     e.preventDefault();
     e.stopPropagation();
     const inst = tabInstances.current.get(tabId);
@@ -878,7 +704,7 @@ export default function CodeEditor() {
       x: Math.min(e.clientX, window.innerWidth - 230),
       y: Math.min(e.clientY, window.innerHeight - 280),
       tabId,
-      hasSelection: Boolean(sel && sel.trim().length > 0),
+      hasSelection: hasSelection ?? Boolean(sel && sel.trim().length > 0),
     });
   }, []);
 
@@ -932,26 +758,12 @@ export default function CodeEditor() {
     setTermContextMenu(null);
   }, [termContextMenu]);
 
-  // Fit terminal on toggle or tab switch without destroying canvas
-  useEffect(() => {
-    if (showTerminal) {
-      const timer = setTimeout(() => {
-        const activeInst = tabInstances.current.get(activeTermId);
-        try {
-          activeInst?.fitAddon.fit();
-          activeInst?.term.focus();
-        } catch {}
-      }, 60);
-      return () => clearTimeout(timer);
-    }
-  }, [showTerminal, activeTermId]);
-
   // Add new bash terminal tab in current folder or specific folder
   const addNewTerminal = useCallback((targetFolder?: string) => {
     const newId = `editor-term-${Date.now()}`;
     const ptyCount = terminals.length + 1;
     const folder = targetFolder || currentWorkingDir;
-    const newTab: TerminalTab = {
+    const newTab: EditorTerminalTab = {
       id: newId,
       title: `${ptyCount}: bash`,
       folder
@@ -1102,7 +914,7 @@ export default function CodeEditor() {
       setLoadingTree(false);
       setLoadingAction(null);
     }
-  }, [activeConnId, loadDirectoryPreservingOpen, projectRoot]);
+  }, [activeConnId, hasSudo, isRoot, loadDirectoryPreservingOpen, projectRoot]);
 
   // Targeted in-place folder reload: updates only the specific folder's contents in the tree without closing any opened folders
   const reloadSubtree = useCallback(async (targetFolderPath: string) => {
@@ -1129,23 +941,28 @@ export default function CodeEditor() {
       // Load updated children for this specific folder
       const newChildren = await loadDirectoryPreservingOpen(normTarget, openPaths);
 
-      setTreeItems(prev => {
-        const update = (nodes: TreeItem[]): TreeItem[] => {
-          return nodes.map(node => {
-            const nodeNorm = node.path.length > 1 ? node.path.replace(/\/+$/, '') : node.path;
-            if (nodeNorm === normTarget || node.path === normTarget) {
-              return { ...node, children: newChildren, isOpen: true, loading: false };
-            }
-            if (node.children) {
-              return { ...node, children: update(node.children) };
-            }
-            return node;
-          });
-        };
-        const updated = update(prev);
-        treeItemsRef.current = updated;
-        return updated;
-      });
+      let matchedTarget = false;
+      const updateNodes = (nodes: TreeItem[]): TreeItem[] =>
+        nodes.map(node => {
+          const nodeNorm = node.path.length > 1 ? node.path.replace(/\/+$/, '') : node.path;
+          if (nodeNorm === normTarget || node.path === normTarget) {
+            matchedTarget = true;
+            return { ...node, children: newChildren, isOpen: true, loading: false };
+          }
+          if (node.children) {
+            return { ...node, children: updateNodes(node.children) };
+          }
+          return node;
+        });
+
+      const updatedSnapshot = updateNodes(treeItemsRef.current);
+      if (!matchedTarget) {
+        await refreshProjectTree(undefined, normTarget);
+        return;
+      }
+
+      treeItemsRef.current = updatedSnapshot;
+      setTreeItems(updatedSnapshot);
       setSelectedFolder(normTarget);
     } catch {
       // Fallback to refreshProjectTree if in-place subtree reload encounters any issue
@@ -1161,7 +978,7 @@ export default function CodeEditor() {
   const openPathInEditor = useCallback(async (targetPath: string) => {
     if (!targetPath.trim()) return;
     const clean = targetPath.trim();
-    const existing = files.find(f => f.remotePath === clean);
+    const existing = filesRef.current.find(f => f.remotePath === clean);
     if (existing) {
       setActiveFileId(existing.id);
       return;
@@ -1254,7 +1071,7 @@ export default function CodeEditor() {
 
         if (Number.isFinite(remoteSize) && remoteSize > MAX_EDITOR_WARN_BYTES) {
           const mb = (remoteSize / (1024 * 1024)).toFixed(1);
-          if (!window.confirm(`'${fileName}' is ${mb} MB. Opening files larger than 5 MB in the editor can cause sluggishness. Continue anyway?`)) {
+          if (!(await appConfirm(`'${fileName}' is ${mb} MB. Opening files larger than 5 MB in the editor can cause sluggishness. Continue anyway?`, { title: 'Large File Warning', confirmText: 'Open Anyway', variant: 'warning' }))) {
             setLoading(false);
             setLoadingAction(null);
             return;
@@ -1283,13 +1100,48 @@ export default function CodeEditor() {
         }
 
         const initialHash = await computeContentSha256Hex(content);
+
+        // Apply .editorconfig indentation rules if present in projectRoot
+        try {
+          if (!editorConfigCacheRef.current || editorConfigCacheRef.current.root !== projectRoot) {
+            const ecPath = `${projectRoot.replace(/\/+$/, '')}/.editorconfig`;
+            const ecText = await sftpReadTextFile(activeConnId, ecPath).catch(() => '');
+            editorConfigCacheRef.current = { root: projectRoot, content: ecText };
+          }
+          if (editorConfigCacheRef.current.content) {
+            const ecRules = parseEditorConfigForFile(editorConfigCacheRef.current.content, fileName);
+            if (ecRules.indentSize && [2, 4, 8].includes(ecRules.indentSize)) {
+              setTabSize(ecRules.indentSize);
+            }
+          }
+        } catch {}
+
+        // Offer crash-safe local draft restoration if a newer modified buffer exists
+        let effectiveContent = content;
+        let restoredFromDraft = false;
+        try {
+          const rawDrafts = localStorage.getItem(DRAFT_STORAGE_KEY);
+          if (rawDrafts) {
+            const parsed = JSON.parse(rawDrafts);
+            const draft = parsed?.[`${activeConnId}::${clean}`];
+            if (draft && typeof draft.content === 'string' && draft.content !== content) {
+              if (await appConfirm(`An unsaved crash-recovery draft for '${fileName}' was found locally. Restore your unsaved edits?`, { title: 'Restore Local Draft', confirmText: 'Restore Draft', variant: 'info' })) {
+                effectiveContent = draft.content;
+                restoredFromDraft = true;
+              }
+            }
+          }
+        } catch {}
+
         const newTab: FileTab = {
           id: String(Date.now()),
           name: fileName,
           remotePath: clean,
           language: detectLanguage(fileName),
-          content,
-          isModified: false,
+          content: effectiveContent,
+          originalContent: content,
+          eol: detectLineEnding(effectiveContent),
+          isModified: restoredFromDraft,
           isMedia: false,
           fileSize: Number.isFinite(remoteSize) && remoteSize > 0 ? remoteSize : content.length,
           initialHash,
@@ -1308,7 +1160,7 @@ export default function CodeEditor() {
       setLoading(false);
       setLoadingAction(null);
     }
-  }, [activeConnId, files, addRecentFile, isRoot, hasSudo, isSudoAuthenticated, privIsLoading, refreshPrivilege, executeWithSudoElevation]);
+  }, [activeConnId, addRecentFile, isRoot, hasSudo, isSudoAuthenticated, privIsLoading, refreshPrivilege, executeWithSudoElevation]);
 
   // Automatically unlock open system files once sudo privilege state finishes loading
   useEffect(() => {
@@ -1393,6 +1245,135 @@ export default function CodeEditor() {
     }
   }, [executeWithSudoElevation, hasSudo, isRoot, isSudoAuthenticated]);
 
+  const revealEditorLine = useCallback((lineNumber: number) => {
+    setTimeout(() => {
+      const ed = editorRef.current;
+      if (!ed) return;
+      try {
+        ed.revealLineInCenter(lineNumber);
+        ed.setPosition({ lineNumber, column: 1 });
+        ed.focus();
+      } catch {}
+    }, 60);
+  }, []);
+
+  const openPathAtLine = useCallback(async (targetPath: string, lineNumber: number) => {
+    await openPathInEditor(targetPath);
+    revealEditorLine(lineNumber);
+  }, [openPathInEditor, revealEditorLine]);
+
+  // Helper to commit an explicit save for a single tab (shared by handleSave & conflict resolution)
+  const commitSaveTab = useCallback(async (targetTab: FileTab, skipConflictCheck = false) => {
+    setLoading(true);
+    setLoadingAction(`Saving ${targetTab.name}...`);
+    setError(null);
+    setPermissionAlert(null);
+
+    try {
+      const liveContent = getLiveTabContent(targetTab);
+      // Structured syntax sanity check (block malformed JSON only if user declines; warn for YAML/Nginx/TOML)
+      const validation = validateStructuredDocument(targetTab.language, liveContent);
+      if (!validation.valid) {
+        const first = validation.issues[0];
+        if (targetTab.language === 'json') {
+          const proceed = await appConfirm(
+            `JSON Syntax Error on line ${first.line}:\n${first.message}\n\nSave invalid JSON anyway?`,
+            { title: 'Invalid JSON Syntax', confirmText: 'Save Anyway', variant: 'warning' }
+          );
+          if (!proceed) {
+            revealEditorLine(first.line);
+            return;
+          }
+        } else {
+          showEditorToast(`Warning (Ln ${first.line}): ${first.message}`);
+        }
+      }
+
+      if (!skipConflictCheck && targetTab.initialHash) {
+        const escapedPath = targetTab.remotePath.replace(/'/g, "'\\''");
+        const hashRes = await sshExec(
+          activeConnId,
+          `(sha256sum '${escapedPath}' 2>/dev/null || shasum -a 256 '${escapedPath}' 2>/dev/null) | awk '{print $1}'`
+        ).catch(() => null);
+        const remoteHash = (hashRes?.stdout || '').trim().toLowerCase();
+        if (/^[a-f0-9]{64}$/.test(remoteHash) && remoteHash !== targetTab.initialHash) {
+          const remoteLatest = await sftpReadTextFile(activeConnId, targetTab.remotePath).catch(() => null);
+          if (remoteLatest !== null) {
+            setDiffModalState({
+              isOpen: true,
+              title: `External Conflict Detected: ${targetTab.name}`,
+              subtitle: `${targetTab.remotePath} changed on the server since you opened it`,
+              language: targetTab.language || 'plaintext',
+              original: remoteLatest,
+              modified: liveContent,
+              isConflict: true,
+              tabId: targetTab.id,
+            });
+            return;
+          }
+          const forceOverwrite = await appConfirm(
+            `External Conflict Detected:\n'${targetTab.name}' has changed on the server since you opened it.\n\nClick Confirm to overwrite with your changes, or Cancel to keep the remote version intact.`,
+            { title: 'Overwrite Modified Remote File?', confirmText: 'Overwrite Remote', variant: 'danger' }
+          );
+          if (!forceOverwrite) return;
+        }
+      }
+
+      const saved = await saveFileWithElevatedFallback(activeConnId, targetTab.remotePath, liveContent, {
+        requiresSudo: targetTab.requiresSudo,
+        allowPrompt: true,
+      });
+
+      if (!saved) {
+        showEditorToast(`Save cancelled: Sudo authentication is required to write '${targetTab.name}'`);
+        return;
+      }
+
+      const nextHash = await computeContentSha256Hex(liveContent);
+      setFiles(prev => {
+        const next = prev.map(f => {
+          if (f.id !== targetTab.id) return f;
+          const latestBuffer = getLiveTabContent(f);
+          return {
+            ...f,
+            content: latestBuffer,
+            isModified: latestBuffer !== liveContent,
+            initialHash: nextHash ?? f.initialHash,
+            originalContent: liveContent,
+            eol: detectLineEnding(liveContent),
+          };
+        });
+        filesRef.current = next;
+        return next;
+      });
+      setSavedSuccess(true);
+      showEditorToast(
+        targetTab.requiresSudo
+          ? `Saved ${targetTab.name} with sudo privileges`
+          : `Saved ${targetTab.name} successfully`
+      );
+      setTimeout(() => setSavedSuccess(false), 2500);
+    } catch (err: any) {
+      const errMsg = String(err?.message || err);
+      const isPerm = isPermissionDenied(errMsg);
+      const userFacing = isPerm
+        ? `Permission Denied: Administrator (sudo) privileges required to write to '${targetTab.remotePath}'.`
+        : `Failed to save '${targetTab.name}': ${errMsg}`;
+
+      setError(userFacing);
+      if (isPerm) {
+        setPermissionAlert({
+          title: 'Permission Denied',
+          message: `Administrator (sudo) privileges are required to save changes to this file.\n\nPlease verify that your user account has sudo privileges or connect with a root user session.\n\nServer response:\n${errMsg}`,
+          path: targetTab.remotePath
+        });
+      }
+    } finally {
+      setLoading(false);
+      setLoadingAction(null);
+    }
+  }, [activeConnId, saveFileWithElevatedFallback, showEditorToast, revealEditorLine]);
+
   // Save active file
   const handleSave = useCallback(async () => {
     if (!activeFile || activeFile.isMedia) return;
@@ -1400,73 +1381,8 @@ export default function CodeEditor() {
       showEditorToast(`Cannot save: '${activeFile.name}' is read-only (${activeFile.readOnlyReason || 'no write permission'})`);
       return;
     }
-    setLoading(true);
-    setLoadingAction(`Saving ${activeFile.name}...`);
-    setError(null);
-    setPermissionAlert(null);
-
-    try {
-      // Conflict detection: verify remote SHA-256 hasn't diverged externally since file was opened
-      if (activeFile.initialHash) {
-        const escapedPath = activeFile.remotePath.replace(/'/g, "'\\''");
-        const hashRes = await sshExec(
-          activeConnId,
-          `(sha256sum '${escapedPath}' 2>/dev/null || shasum -a 256 '${escapedPath}' 2>/dev/null) | awk '{print $1}'`
-        ).catch(() => null);
-        const remoteHash = (hashRes?.stdout || '').trim().toLowerCase();
-        if (/^[a-f0-9]{64}$/.test(remoteHash) && remoteHash !== activeFile.initialHash) {
-          const forceOverwrite = window.confirm(
-            `External Conflict Detected:\n'${activeFile.name}' has changed on the server since you opened it.\n\nClick OK to overwrite with your changes, or Cancel to keep the remote version intact.`
-          );
-          if (!forceOverwrite) {
-            setLoading(false);
-            setLoadingAction(null);
-            return;
-          }
-        }
-      }
-
-      const saved = await saveFileWithElevatedFallback(activeConnId, activeFile.remotePath, activeFile.content, {
-        requiresSudo: activeFile.requiresSudo,
-        allowPrompt: true,
-      });
-
-      if (!saved) {
-        showEditorToast(`Save cancelled: Sudo authentication is required to write '${activeFile.name}'`);
-        return;
-      }
-
-      const nextHash = await computeContentSha256Hex(activeFile.content);
-      setFiles(prev =>
-        prev.map(f => (f.id === activeFile.id ? { ...f, isModified: false, initialHash: nextHash ?? f.initialHash } : f))
-      );
-      setSavedSuccess(true);
-      showEditorToast(
-        activeFile.requiresSudo
-          ? `Saved ${activeFile.name} with sudo privileges`
-          : `Saved ${activeFile.name} successfully`
-      );
-      setTimeout(() => setSavedSuccess(false), 2500);
-    } catch (err: any) {
-      const errMsg = String(err?.message || err);
-      const isPerm = isPermissionDenied(errMsg);
-      const userFacing = isPerm
-        ? `Permission Denied: Administrator (sudo) privileges required to write to '${activeFile.remotePath}'.`
-        : `Failed to save '${activeFile.name}': ${errMsg}`;
-      
-      setError(userFacing);
-      if (isPerm) {
-        setPermissionAlert({
-          title: 'Permission Denied',
-          message: `Administrator (sudo) privileges are required to save changes to this file.\n\nPlease verify that your user account has sudo privileges or connect with a root user session.\n\nServer response:\n${errMsg}`,
-          path: activeFile.remotePath
-        });
-      }
-    } finally {
-      setLoading(false);
-      setLoadingAction(null);
-    }
-  }, [activeConnId, activeFile, saveFileWithElevatedFallback, showEditorToast]);
+    await commitSaveTab(activeFile, false);
+  }, [activeFile, commitSaveTab, showEditorToast]);
 
   // Keep ref up to date to prevent stale closures in Monaco keybindings
   useEffect(() => {
@@ -1481,17 +1397,19 @@ export default function CodeEditor() {
     setError(null);
     setPermissionAlert(null);
 
-    const successfullySavedIds = new Set<string>();
+    const savedMeta = new Map<string, { hash?: string; content: string }>();
     let firstPermErr: { path: string; msg: string } | null = null;
 
     for (const f of modified) {
       try {
-        const saved = await saveFileWithElevatedFallback(activeConnId, f.remotePath, f.content, {
+        const liveContent = getLiveTabContent(f);
+        const saved = await saveFileWithElevatedFallback(activeConnId, f.remotePath, liveContent, {
           requiresSudo: f.requiresSudo,
           allowPrompt: true,
         });
         if (saved) {
-          successfullySavedIds.add(f.id);
+          const nextHash = await computeContentSha256Hex(liveContent);
+          savedMeta.set(f.id, { hash: nextHash, content: liveContent });
         }
       } catch (err: any) {
         const errMsg = String(err?.message || err);
@@ -1502,8 +1420,19 @@ export default function CodeEditor() {
       }
     }
 
-    setFiles(prev => prev.map(f => successfullySavedIds.has(f.id) ? { ...f, isModified: false } : f));
-    
+    setFiles(prev =>
+      prev.map(f => {
+        const meta = savedMeta.get(f.id);
+        if (!meta) return f;
+        return {
+          ...f,
+          isModified: false,
+          initialHash: meta.hash ?? f.initialHash,
+          originalContent: meta.content,
+        };
+      })
+    );
+
     if (firstPermErr) {
       setPermissionAlert({
         title: 'Permission Denied',
@@ -1514,7 +1443,7 @@ export default function CodeEditor() {
 
     setLoading(false);
     setLoadingAction(null);
-    return successfullySavedIds.size === modified.length;
+    return savedMeta.size === modified.length;
   }, [activeConnId, files, saveFileWithElevatedFallback]);
 
   useEffect(() => {
@@ -1561,8 +1490,12 @@ export default function CodeEditor() {
   }, [activeConnId, hasSudo, isRoot, refreshPrivilege, showEditorToast]);
 
   // Enterprise Auto-Save All Files Controller
+  const scheduleAutoSaveRef = useRef<() => void>(() => {});
   const triggerAutoSaveAll = useCallback(async (customFiles?: FileTab[]) => {
-    if (isAutoSavingRef.current) return;
+    if (isAutoSavingRef.current) {
+      pendingAutoSaveRef.current = true;
+      return;
+    }
     const targetFiles = customFiles || filesRef.current;
     // Skip files requiring sudo until sudo session password has been unlocked so typing never spams prompts
     const dirtyFiles = targetFiles.filter(f =>
@@ -1577,82 +1510,144 @@ export default function CodeEditor() {
     isAutoSavingRef.current = true;
     setAutoSaveStatus('saving');
 
-    const savedIds = new Set<string>();
+    const savedIds = new Map<string, string>();
     const hashUpdates = new Map<string, string>();
+    let hadError = false;
+    let needsReschedule = false;
 
-    for (const f of dirtyFiles) {
-      try {
-        const saved = await saveFileWithElevatedFallback(activeConnId, f.remotePath, f.content, {
-          requiresSudo: f.requiresSudo,
-          allowPrompt: false,
-        });
-        if (saved) {
-          const nextHash = await computeContentSha256Hex(f.content);
-          savedIds.add(f.id);
-          if (nextHash) hashUpdates.set(f.id, nextHash);
-        }
-      } catch (err: any) {
-        console.warn(`[AutoSave] Could not auto-save ${f.name}:`, err);
-        const errMsg = String(err?.message || err);
-        if (isPermissionDenied(errMsg) && !(hasSudo || isRoot)) {
-          setFiles(prev => prev.map(file => file.id === f.id ? {
-            ...file,
-            isReadOnly: true,
-            readOnlyReason: 'Write permission denied',
-          } : file));
+    try {
+      for (const f of dirtyFiles) {
+        try {
+          const liveContent = getLiveTabContent(f);
+          const saved = await saveFileWithElevatedFallback(activeConnId, f.remotePath, liveContent, {
+            requiresSudo: f.requiresSudo,
+            allowPrompt: false,
+          });
+          if (saved) {
+            const nextHash = await computeContentSha256Hex(liveContent);
+            savedIds.set(f.id, liveContent);
+            if (nextHash) hashUpdates.set(f.id, nextHash);
+          } else {
+            hadError = true;
+          }
+        } catch (err: any) {
+          hadError = true;
+          console.warn(`[AutoSave] Could not auto-save ${f.name}:`, err);
+          const errMsg = String(err?.message || err);
+          if (isPermissionDenied(errMsg) && !(hasSudo || isRoot)) {
+            setFiles(prev => {
+              const next = prev.map(file => file.id === f.id ? {
+                ...file,
+                isReadOnly: true,
+                readOnlyReason: 'Write permission denied',
+              } : file);
+              filesRef.current = next;
+              return next;
+            });
+          }
         }
       }
-    }
 
-    if (savedIds.size > 0) {
-      setFiles(prev => prev.map(f => {
-        if (savedIds.has(f.id)) {
-          return {
-            ...f,
-            isModified: false,
-            initialHash: hashUpdates.get(f.id) || f.initialHash,
-          };
+      if (savedIds.size > 0) {
+        for (const f of filesRef.current) {
+          const savedContent = savedIds.get(f.id);
+          if (savedContent !== undefined && getLiveTabContent(f) !== savedContent) {
+            needsReschedule = true;
+            break;
+          }
         }
-        return f;
-      }));
-      setAutoSaveStatus('saved');
-      setLastAutoSaveTime(new Date());
-      setTimeout(() => {
-        setAutoSaveStatus(curr => (curr === 'saved' ? 'idle' : curr));
-      }, 2500);
-    } else {
-      setAutoSaveStatus('idle');
+        setFiles(prev => {
+          const next = prev.map(f => {
+            if (!savedIds.has(f.id)) return f;
+            const savedContent = savedIds.get(f.id)!;
+            const currentBuffer = getLiveTabContent(f);
+            const unchangedSinceSaveStart = currentBuffer === savedContent;
+            return {
+              ...f,
+              content: currentBuffer,
+              isModified: !unchangedSinceSaveStart,
+              initialHash: hashUpdates.get(f.id) || f.initialHash,
+              originalContent: savedContent,
+            };
+          });
+          filesRef.current = next;
+          return next;
+        });
+        setAutoSaveStatus(hadError ? 'error' : 'saved');
+        setLastAutoSaveTime(new Date());
+        setTimeout(() => {
+          setAutoSaveStatus(curr => (curr === 'saved' || curr === 'error' ? 'idle' : curr));
+        }, 2500);
+      } else if (hadError) {
+        setAutoSaveStatus('error');
+        setTimeout(() => {
+          setAutoSaveStatus(curr => (curr === 'error' ? 'idle' : curr));
+        }, 3500);
+      } else {
+        setAutoSaveStatus('idle');
+      }
+    } finally {
+      isAutoSavingRef.current = false;
+      if ((pendingAutoSaveRef.current || needsReschedule) && autoSaveEnabledRef.current) {
+        pendingAutoSaveRef.current = false;
+        scheduleAutoSaveRef.current?.();
+      }
     }
-
-    isAutoSavingRef.current = false;
   }, [activeConnId, hasSudo, isRoot, isSudoAuthenticated, saveFileWithElevatedFallback]);
 
   // Debounced auto-save schedule after typing
   const scheduleAutoSave = useCallback(() => {
-    if (!autoSaveEnabled) return;
+    if (!autoSaveEnabledRef.current) return;
     if (autoSaveTimerRef.current) {
       clearTimeout(autoSaveTimerRef.current);
     }
     autoSaveTimerRef.current = setTimeout(() => {
+      autoSaveTimerRef.current = null;
       triggerAutoSaveAll();
     }, 1500);
-  }, [autoSaveEnabled, triggerAutoSaveAll]);
+  }, [triggerAutoSaveAll]);
+
+  useEffect(() => {
+    scheduleAutoSaveRef.current = scheduleAutoSave;
+  }, [scheduleAutoSave]);
+
+  // Trigger auto-save when toggled ON while modified files already exist
+  useEffect(() => {
+    if (!autoSaveEnabled) return;
+    const hasPendingDirty = filesRef.current.some(f =>
+      f.isModified && !f.isMedia && !f.isReadOnly && Boolean(f.remotePath)
+    );
+    if (hasPendingDirty) {
+      scheduleAutoSave();
+    }
+  }, [autoSaveEnabled, scheduleAutoSave]);
+
+  // Clear pending debounce timer only when CodeEditor unmounts
+  useEffect(() => {
+    return () => {
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Window blur / background trigger for auto-save
   useEffect(() => {
     const handleWindowBlur = () => {
-      if (autoSaveEnabled) {
+      if (autoSaveEnabledRef.current) {
+        if (autoSaveTimerRef.current) {
+          clearTimeout(autoSaveTimerRef.current);
+          autoSaveTimerRef.current = null;
+        }
         triggerAutoSaveAll();
       }
     };
     window.addEventListener('blur', handleWindowBlur);
     return () => {
       window.removeEventListener('blur', handleWindowBlur);
-      if (autoSaveTimerRef.current) {
-        clearTimeout(autoSaveTimerRef.current);
-      }
     };
-  }, [autoSaveEnabled, triggerAutoSaveAll]);
+  }, [triggerAutoSaveAll]);
 
   // Tab Close Handling
   const requestCloseTab = (id: string, e?: React.MouseEvent) => {
@@ -1667,10 +1662,57 @@ export default function CodeEditor() {
     }
   };
 
+  const getLiveTabContent = useCallback((tab: FileTab): string => {
+    try {
+      const models = monacoRef.current?.editor?.getModels?.() || [];
+      const matchingModel = models.find((m: any) => m.uri?.path === tab.remotePath);
+      if (matchingModel && !matchingModel.isDisposed?.()) {
+        return matchingModel.getValue();
+      }
+    } catch {}
+    return tab.content;
+  }, []);
+
+  const syncExternalContentToMonaco = useCallback((remotePath: string, nextContent: string) => {
+    try {
+      const models = monacoRef.current?.editor?.getModels?.() || [];
+      const matchingModel = models.find((m: any) => m.uri?.path === remotePath);
+      if (matchingModel && !matchingModel.isDisposed?.() && matchingModel.getValue() !== nextContent) {
+        matchingModel.setValue(nextContent);
+      }
+    } catch {}
+  }, []);
+
+  const disposeMonacoModelForPath = useCallback((remotePath?: string) => {
+    if (!remotePath || !monacoRef.current?.editor) return;
+    try {
+      const models = monacoRef.current.editor.getModels?.() || [];
+      for (const m of models) {
+        if (m.uri?.path === remotePath) {
+          m.dispose();
+        }
+      }
+    } catch {}
+  }, []);
+
+  // Auto-scroll active file tab into view when switching tabs via Explorer or Open Editors menu
+  useEffect(() => {
+    if (!activeFileId || !tabStripRef.current) return;
+    try {
+      const escapedId = CSS.escape(activeFileId);
+      const tabEl = tabStripRef.current.querySelector(`[data-tab-id="${escapedId}"]`) as HTMLElement | null;
+      tabEl?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    } catch {}
+  }, [activeFileId]);
+
   const performCloseTab = (id: string) => {
     const idx = files.findIndex(f => f.id === id);
+    const closing = idx >= 0 ? files[idx] : undefined;
     const remaining = files.filter(f => f.id !== id);
     setFiles(remaining);
+    if (closing && !remaining.some(f => f.remotePath === closing.remotePath)) {
+      disposeMonacoModelForPath(closing.remotePath);
+    }
     if (activeFileId === id) {
       if (remaining.length === 0) {
         setActiveFileId('');
@@ -1686,14 +1728,18 @@ export default function CodeEditor() {
   };
 
   const handleConfirmSaveAndClose = async () => {
-    if (!closeConfirmTab) return;
+    if (!closeConfirmTab || modalSubmitting) return;
+    const targetTab = closeConfirmTab;
+    setModalSubmitting(true);
     try {
-      const saved = await saveFileWithElevatedFallback(activeConnId, closeConfirmTab.remotePath, closeConfirmTab.content, {
-        requiresSudo: closeConfirmTab.requiresSudo,
+      const saved = await saveFileWithElevatedFallback(activeConnId, targetTab.remotePath, targetTab.content, {
+        requiresSudo: targetTab.requiresSudo,
         allowPrompt: true,
       });
       if (saved) {
-        performCloseTab(closeConfirmTab.id);
+        performCloseTab(targetTab.id);
+      } else {
+        setCloseConfirmTab(null);
       }
     } catch (err: any) {
       const errMsg = String(err?.message || err);
@@ -1702,52 +1748,89 @@ export default function CodeEditor() {
       if (isPerm) {
         setPermissionAlert({
           title: 'Permission Denied',
-          message: `Administrator (sudo) privileges are required to save changes to '${closeConfirmTab.remotePath}'.\n\nServer response:\n${errMsg}`,
-          path: closeConfirmTab.remotePath
+          message: `Administrator (sudo) privileges are required to save changes to '${targetTab.remotePath}'.\n\nServer response:\n${errMsg}`,
+          path: targetTab.remotePath
         });
       }
       setCloseConfirmTab(null);
+    } finally {
+      setModalSubmitting(false);
     }
   };
 
   // Close other tabs
-  const handleCloseOtherTabs = (keepId: string) => {
-    const modifiedOthers = files.filter(f => f.id !== keepId && f.isModified);
+  const handleCloseOtherTabs = async (keepId: string) => {
+    const modifiedOthers = filesRef.current.filter(f => f.id !== keepId && f.isModified);
     if (modifiedOthers.length > 0) {
-      if (!confirm(`You have ${modifiedOthers.length} unsaved file(s). Close and discard changes?`)) {
+      if (!(await appConfirm(`You have ${modifiedOthers.length} unsaved file(s). Close and discard changes?`, { title: 'Discard Unsaved Changes?', confirmText: 'Close & Discard', variant: 'danger' }))) {
         return;
       }
     }
-    setFiles(files.filter(f => f.id === keepId));
+    const current = filesRef.current;
+    const kept = current.filter(f => f.id === keepId);
+    current.filter(f => f.id !== keepId).forEach(f => {
+      if (!kept.some(k => k.remotePath === f.remotePath)) disposeMonacoModelForPath(f.remotePath);
+    });
+    setFiles(kept);
     setActiveFileId(keepId);
   };
 
   // Close tabs to the right
-  const handleCloseTabsToRight = (targetId: string) => {
-    const index = files.findIndex(f => f.id === targetId);
+  const handleCloseTabsToRight = async (targetId: string) => {
+    const current = filesRef.current;
+    const index = current.findIndex(f => f.id === targetId);
     if (index === -1) return;
-    const toClose = files.slice(index + 1);
+    const toClose = current.slice(index + 1);
     const modified = toClose.filter(f => f.isModified);
     if (modified.length > 0) {
-      if (!confirm(`You have ${modified.length} unsaved file(s) to the right. Discard and close?`)) {
+      if (!(await appConfirm(`You have ${modified.length} unsaved file(s) to the right. Discard and close?`, { title: 'Discard Unsaved Changes?', confirmText: 'Discard & Close', variant: 'danger' }))) {
         return;
       }
     }
-    const remaining = files.slice(0, index + 1);
+    const latest = filesRef.current;
+    const latestIdx = latest.findIndex(f => f.id === targetId);
+    if (latestIdx === -1) return;
+    const latestToClose = latest.slice(latestIdx + 1);
+    const remaining = latest.slice(0, latestIdx + 1);
+    latestToClose.forEach(f => {
+      if (!remaining.some(r => r.remotePath === f.remotePath)) disposeMonacoModelForPath(f.remotePath);
+    });
     setFiles(remaining);
     if (!remaining.some(f => f.id === activeFileId)) {
       setActiveFileId(targetId);
     }
   };
 
+  // Close all unmodified (saved) tabs
+  const handleCloseSavedTabs = useCallback(() => {
+    const current = filesRef.current;
+    const saved = current.filter(f => !f.isModified);
+    if (saved.length === 0) return;
+    const kept = current.filter(f => f.isModified);
+    saved.forEach(f => {
+      if (!kept.some(k => k.remotePath === f.remotePath)) disposeMonacoModelForPath(f.remotePath);
+    });
+    filesRef.current = kept;
+    setFiles(kept);
+    if (!kept.some(f => f.id === activeFileId)) {
+      setActiveFileId(kept.length > 0 ? kept[0].id : '');
+    }
+    if (!kept.some(f => f.id === splitActiveFileId)) {
+      setSplitActiveFileId(kept.length > 0 ? kept[0].id : '');
+    }
+    showEditorToast(`Closed ${saved.length} saved tab${saved.length === 1 ? '' : 's'}`);
+  }, [activeFileId, splitActiveFileId, disposeMonacoModelForPath, showEditorToast]);
+
   // Close all tabs
-  const handleCloseAllTabs = () => {
-    const modified = files.filter(f => f.isModified);
+  const handleCloseAllTabs = async () => {
+    const modified = filesRef.current.filter(f => f.isModified);
     if (modified.length > 0) {
-      if (!confirm(`You have ${modified.length} unsaved file(s). Discard changes and close all tabs?`)) {
+      if (!(await appConfirm(`You have ${modified.length} unsaved file(s). Discard changes and close all tabs?`, { title: 'Discard All Unsaved Changes?', confirmText: 'Discard & Close All', variant: 'danger' }))) {
         return;
       }
     }
+    filesRef.current.forEach(f => disposeMonacoModelForPath(f.remotePath));
+    filesRef.current = [];
     setFiles([]);
     setActiveFileId('');
   };
@@ -1757,13 +1840,16 @@ export default function CodeEditor() {
     const id = String(Date.now());
     const folder = currentWorkingDir || '/tmp';
     const filename = `untitled-${files.length + 1}.txt`;
-    const fullPath = `${folder.replace(/\/+$/, '')}/${filename}`;
+    const fullPath = `${folder.replace(/\/+$/, '')}/untitled-${id}.txt`;
+    const initialBody = '// New document on Linux server\n';
     const nextFile: FileTab = {
       id,
       name: filename,
       remotePath: fullPath,
       language: 'plaintext',
-      content: '// New document on Linux server\n',
+      content: initialBody,
+      originalContent: initialBody,
+      eol: 'LF',
       isModified: true,
       isMedia: false,
     };
@@ -1771,9 +1857,27 @@ export default function CodeEditor() {
     setActiveFileId(id);
   };
 
+  const hasBlockingModalRef = useRef(false);
+  hasBlockingModalRef.current = Boolean(
+    showCreateModal ||
+    showRenameModal ||
+    showDeleteModal ||
+    closeConfirmTab ||
+    showAppCloseAlert ||
+    isLanguagePickerOpen ||
+    showQuickOpen ||
+    showCommandPalette ||
+    permissionAlert ||
+    diffModalState?.isOpen
+  );
+
   // ─── Keyboard Shortcuts ──────────────────────────────────────────
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      // Do not handle shortcuts if another desktop window is focused or a modal popup owns keyboard input
+      if (!isEditorFocusedRef.current || hasBlockingModalRef.current) {
+        return;
+      }
       const isCtrlOrCmd = e.ctrlKey || e.metaKey;
 
       // Alt + Z: Toggle Word Wrap
@@ -1888,6 +1992,14 @@ export default function CodeEditor() {
         return;
       }
 
+      // Ctrl + Shift + F: Switch to Search in Files
+      if (isCtrlOrCmd && e.shiftKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        setActiveSidebarTab('search');
+        setSidebarOpen(true);
+        return;
+      }
+
       // Ctrl + Shift + G: Switch to Source Control
       if (isCtrlOrCmd && e.shiftKey && e.key.toLowerCase() === 'g') {
         e.preventDefault();
@@ -1965,20 +2077,46 @@ export default function CodeEditor() {
   };
 
   // ─── File & Folder Creation (Shows Errors Inside Modal) ──────────
-  const runWithSudoRetry = useCallback(async <T,>(actionName: string, op: () => Promise<T>): Promise<T | null> => {
+  // Returns strict boolean (true = remote operation succeeded, false = user cancelled sudo prompt)
+  // because Tauri commands returning Result<(), String> resolve to `null` rather than `undefined`.
+  const runWithSudoRetry = useCallback(async (actionName: string, op: () => Promise<unknown>): Promise<boolean> => {
     try {
-      return await op();
+      await op();
+      return true;
     } catch (err: any) {
       const msg = String(err?.message || err);
-      if (hasSudo && !isRoot && !isSudoAuthenticated && isPermissionDenied(msg)) {
-        return await executeWithSudoElevation(actionName, op, 'Code Editor');
+      if (hasSudo && !isRoot && isPermissionDenied(msg)) {
+        if (!isSudoAuthenticated) {
+          const elevated = await executeWithSudoElevation(actionName, async () => {
+            await op();
+            return true;
+          }, 'Code Editor');
+          return elevated === true;
+        }
+        // If optimistic cached sudo failed on server, prompt user for fresh sudo password
+        return await new Promise<boolean>((resolve, reject) => {
+          requestSudoElevation(
+            actionName,
+            async () => {
+              try {
+                await op();
+                resolve(true);
+              } catch (retryErr) {
+                reject(retryErr);
+              }
+            },
+            'Code Editor',
+            () => resolve(false)
+          );
+        });
       }
       throw err;
     }
-  }, [executeWithSudoElevation, hasSudo, isRoot, isSudoAuthenticated]);
+  }, [executeWithSudoElevation, requestSudoElevation, hasSudo, isRoot, isSudoAuthenticated]);
 
   const openCreateDialog = (type: 'file' | 'folder', targetDir?: string) => {
-    const dest = targetDir || selectedFolder || projectRoot;
+    const rawDest = targetDir || selectedFolder || projectRoot || '/';
+    const dest = rawDest === '/' ? '/' : (rawDest.replace(/\/+$/, '') || '/');
     setCreateTargetFolder(dest);
     setNewItemName('');
     setCreateModalError(null);
@@ -1986,30 +2124,49 @@ export default function CodeEditor() {
   };
 
   const handleConfirmCreate = async () => {
-    if (!newItemName.trim()) return;
-    const cleanName = newItemName.trim();
-    const targetDir = createTargetFolder.replace(/\/+$/, '');
-    const fullPath = `${targetDir}/${cleanName}`;
+    if (modalSubmitting || !showCreateModal) return;
+    const rawName = newItemName.trim().replace(/^\/+/, '');
+    if (!rawName) return;
+    if (rawName.includes('/') || rawName === '.' || rawName === '..' || rawName.includes('..')) {
+      setCreateModalError('Name must be a single valid file or folder name without "/" or "..".');
+      return;
+    }
 
+    const mode = showCreateModal;
+    const targetDir = createTargetFolder === '/' ? '/' : (createTargetFolder.replace(/\/+$/, '') || '/');
+    const fullPath = targetDir === '/' ? `/${rawName}` : `${targetDir}/${rawName}`;
+
+    setModalSubmitting(true);
     setLoading(true);
-    setLoadingAction(`Creating ${cleanName}...`);
+    setLoadingAction(`Creating ${rawName}...`);
     setCreateModalError(null);
 
     try {
-      if (showCreateModal === 'folder') {
-        const res = await runWithSudoRetry(`Create Folder '${cleanName}'`, () => sftpMkdir(activeConnId, fullPath));
-        if (res === null) return;
-      } else {
-        const res = await runWithSudoRetry(`Create File '${cleanName}'`, () => sftpWriteTextFile(activeConnId, fullPath, ''));
-        if (res === null) return;
-        await openPathInEditor(fullPath);
-      }
+      const ok = mode === 'folder'
+        ? await runWithSudoRetry(`Create Folder '${rawName}'`, () => sftpMkdir(activeConnId, fullPath))
+        : await runWithSudoRetry(`Create File '${rawName}'`, () => sftpWriteTextFile(activeConnId, fullPath, ''));
+      if (!ok) return;
+
+      // Close modal immediately after the server confirms creation so post-create tree refresh
+      // or file opening can never leave the dialog stuck open.
       setShowCreateModal(null);
       setNewItemName('');
-      await reloadSubtree(targetDir);
+      setCreateModalError(null);
+      setModalSubmitting(false);
+      showEditorToast(`Created ${mode === 'folder' ? 'folder' : 'file'} '${rawName}'`);
+
+      try {
+        await reloadSubtree(targetDir);
+        if (mode === 'file') {
+          await openPathInEditor(fullPath);
+        }
+      } catch (postErr: any) {
+        console.warn('[CodeEditor] Post-create refresh/open warning:', postErr);
+      }
     } catch (err: any) {
       setCreateModalError(parsePermissionError(err));
     } finally {
+      setModalSubmitting(false);
       setLoading(false);
       setLoadingAction(null);
     }
@@ -2017,23 +2174,49 @@ export default function CodeEditor() {
 
   // ─── Rename Item (Shows Errors Inside Modal) ──────────────────────
   const handleConfirmRename = async () => {
-    if (!showRenameModal || !renameNewName.trim()) return;
-    const oldPath = showRenameModal.path;
-    const parentDir = oldPath.substring(0, oldPath.lastIndexOf('/'));
-    const newPath = `${parentDir}/${renameNewName.trim()}`;
+    if (modalSubmitting || !showRenameModal) return;
+    const cleanNewName = renameNewName.trim().replace(/^\/+/, '');
+    if (!cleanNewName) return;
+    if (cleanNewName.includes('/') || cleanNewName === '.' || cleanNewName === '..' || cleanNewName.includes('..')) {
+      setRenameModalError('Name must be a single valid name without "/" or "..".');
+      return;
+    }
 
+    const oldPath = showRenameModal.path;
+    if (cleanNewName === showRenameModal.name) {
+      setShowRenameModal(null);
+      return;
+    }
+
+    const lastSlash = oldPath.lastIndexOf('/');
+    const parentDir = lastSlash > 0 ? oldPath.substring(0, lastSlash) : '/';
+    const newPath = parentDir === '/' ? `/${cleanNewName}` : `${parentDir}/${cleanNewName}`;
+
+    setModalSubmitting(true);
     setLoading(true);
-    setLoadingAction(`Renaming to ${renameNewName.trim()}...`);
+    setLoadingAction(`Renaming to ${cleanNewName}...`);
     setRenameModalError(null);
 
     try {
-      const res = await runWithSudoRetry(`Rename '${showRenameModal.name}'`, () => sftpRename(activeConnId, oldPath, newPath));
-      if (res === null) return;
-      setFiles(prev => prev.map(f => f.remotePath === oldPath ? { ...f, name: renameNewName.trim(), remotePath: newPath } : f));
+      const ok = await runWithSudoRetry(`Rename '${showRenameModal.name}'`, () => sftpRename(activeConnId, oldPath, newPath));
+      if (!ok) return;
+
+      const oldNorm = oldPath === '/' ? '/' : oldPath.replace(/\/+$/, '');
+      const newNorm = newPath === '/' ? '/' : newPath.replace(/\/+$/, '');
+
+      setFiles(prev =>
+        prev.map(f => {
+          if (f.remotePath === oldNorm) {
+            return { ...f, name: cleanNewName, remotePath: newNorm, language: detectLanguage(cleanNewName) };
+          }
+          if (f.remotePath.startsWith(`${oldNorm}/`)) {
+            return { ...f, remotePath: `${newNorm}${f.remotePath.slice(oldNorm.length)}` };
+          }
+          return f;
+        })
+      );
 
       // Update openFolderPathsRef if renamed item was an open folder
-      const oldNorm = oldPath.replace(/\/+$/, '');
-      const newNorm = newPath.replace(/\/+$/, '');
       if (openFolderPathsRef.current.has(oldNorm)) {
         openFolderPathsRef.current.delete(oldNorm);
         openFolderPathsRef.current.add(newNorm);
@@ -2041,15 +2224,23 @@ export default function CodeEditor() {
       for (const p of Array.from(openFolderPathsRef.current)) {
         if (p.startsWith(`${oldNorm}/`)) {
           openFolderPathsRef.current.delete(p);
-          openFolderPathsRef.current.add(p.replace(oldNorm, newNorm));
+          openFolderPathsRef.current.add(`${newNorm}${p.slice(oldNorm.length)}`);
         }
       }
 
       setShowRenameModal(null);
-      await reloadSubtree(parentDir || projectRoot);
+      setRenameModalError(null);
+      setModalSubmitting(false);
+      showEditorToast(`Renamed to '${cleanNewName}'`);
+      try {
+        await reloadSubtree(parentDir);
+      } catch (postErr: any) {
+        console.warn('[CodeEditor] Post-rename refresh warning:', postErr);
+      }
     } catch (err: any) {
       setRenameModalError(parsePermissionError(err));
     } finally {
+      setModalSubmitting(false);
       setLoading(false);
       setLoadingAction(null);
     }
@@ -2063,17 +2254,19 @@ export default function CodeEditor() {
   };
 
   const handleConfirmDelete = async () => {
-    if (!showDeleteModal || showDeleteModal.items.length === 0) return;
+    if (modalSubmitting || !showDeleteModal || showDeleteModal.items.length === 0) return;
+    const targetsToDelete = [...showDeleteModal.items];
+
+    setModalSubmitting(true);
     setLoading(true);
-    setLoadingAction(`Deleting ${showDeleteModal.items.length} item(s)...`);
+    setLoadingAction(`Deleting ${targetsToDelete.length} item(s)...`);
     setDeleteModalError(null);
 
     try {
-      for (const targetPath of showDeleteModal.items) {
-        const res = await runWithSudoRetry(`Delete '${targetPath.split('/').pop() || targetPath}'`, () => sftpDelete(activeConnId, targetPath));
-        if (res === null) return;
-        // Clean up open folders ref
-        const delNorm = targetPath.replace(/\/+$/, '');
+      for (const targetPath of targetsToDelete) {
+        const ok = await runWithSudoRetry(`Delete '${targetPath.split('/').pop() || targetPath}'`, () => sftpDelete(activeConnId, targetPath));
+        if (!ok) return;
+        const delNorm = targetPath.length > 1 ? targetPath.replace(/\/+$/, '') : targetPath;
         openFolderPathsRef.current.delete(delNorm);
         for (const p of Array.from(openFolderPathsRef.current)) {
           if (p.startsWith(`${delNorm}/`)) {
@@ -2081,24 +2274,46 @@ export default function CodeEditor() {
           }
         }
       }
-      // Remove deleted tabs
-      const remainingTabs = files.filter(f => !showDeleteModal.items.includes(f.remotePath));
+
+      // Close deleted file tabs (and tabs inside deleted directories) and dispose their Monaco models
+      const matchesDeleted = (remotePath: string) =>
+        targetsToDelete.some(t => {
+          const norm = t.length > 1 ? t.replace(/\/+$/, '') : t;
+          return remotePath === norm || remotePath.startsWith(`${norm}/`);
+        });
+
+      const currentFiles = filesRef.current;
+      const removedTabs = currentFiles.filter(f => matchesDeleted(f.remotePath));
+      const remainingTabs = currentFiles.filter(f => !matchesDeleted(f.remotePath));
+      removedTabs.forEach(f => disposeMonacoModelForPath(f.remotePath));
+      filesRef.current = remainingTabs;
       setFiles(remainingTabs);
-      if (showDeleteModal.items.includes(activeFile?.remotePath || '')) {
+      if (activeFile && matchesDeleted(activeFile.remotePath)) {
         setActiveFileId(remainingTabs.length > 0 ? remainingTabs[0].id : '');
+      }
+      if (splitActiveFile && matchesDeleted(splitActiveFile.remotePath)) {
+        setSplitActiveFileId(remainingTabs.length > 0 ? remainingTabs[0].id : '');
       }
       setSelectedTreePaths(new Set());
       setSelectedTreePath('');
 
-      const firstDel = showDeleteModal.items[0];
-      const parentDir = firstDel ? (firstDel.substring(0, firstDel.lastIndexOf('/')) || projectRoot) : projectRoot;
+      const firstDel = targetsToDelete[0];
+      const lastSlash = firstDel ? firstDel.lastIndexOf('/') : -1;
+      const parentDir = lastSlash > 0 ? firstDel.substring(0, lastSlash) : (lastSlash === 0 ? '/' : projectRoot);
 
       setShowDeleteModal(null);
-      await reloadSubtree(parentDir);
-      showEditorToast(`Deleted ${showDeleteModal.items.length === 1 ? 'item' : `${showDeleteModal.items.length} items`} successfully`);
+      setDeleteModalError(null);
+      setModalSubmitting(false);
+      showEditorToast(`Deleted ${targetsToDelete.length === 1 ? 'item' : `${targetsToDelete.length} items`} successfully`);
+      try {
+        await reloadSubtree(parentDir);
+      } catch (postErr: any) {
+        console.warn('[CodeEditor] Post-delete refresh warning:', postErr);
+      }
     } catch (err: any) {
       setDeleteModalError(parsePermissionError(err));
     } finally {
+      setModalSubmitting(false);
       setLoading(false);
       setLoadingAction(null);
     }
@@ -2343,7 +2558,7 @@ export default function CodeEditor() {
   };
 
   const discardGitFile = async (filePath: string) => {
-    if (!confirm(`Discard all changes to '${filePath}'?`)) return;
+    if (!(await appConfirm(`Discard all changes to '${filePath}'?`, { title: 'Discard Git Changes', confirmText: 'Discard', variant: 'danger' }))) return;
     setGitRunning(true);
     try {
       const dir = projectRoot.replace(/'/g, "'\\''");
@@ -2604,6 +2819,7 @@ export default function CodeEditor() {
     // Ctrl + C: Copy selected file(s)
     if (isCtrlOrCmd && !e.shiftKey && e.key.toLowerCase() === 'c') {
       e.preventDefault();
+      e.stopPropagation();
       const paths = selectedTreePaths.size > 0 ? Array.from(selectedTreePaths) : selectedTreePath ? [selectedTreePath] : [];
       if (paths.length > 0) {
         handleCopyItems(paths);
@@ -2614,6 +2830,7 @@ export default function CodeEditor() {
     // Ctrl + X: Cut selected file(s)
     if (isCtrlOrCmd && !e.shiftKey && e.key.toLowerCase() === 'x') {
       e.preventDefault();
+      e.stopPropagation();
       const paths = selectedTreePaths.size > 0 ? Array.from(selectedTreePaths) : selectedTreePath ? [selectedTreePath] : [];
       if (paths.length > 0) {
         handleCutItems(paths);
@@ -2624,6 +2841,7 @@ export default function CodeEditor() {
     // Ctrl + V: Paste file(s)
     if (isCtrlOrCmd && !e.shiftKey && e.key.toLowerCase() === 'v') {
       e.preventDefault();
+      e.stopPropagation();
       let targetDir = selectedFolder || projectRoot;
       if (selectedTreePath) {
         const item = visibleItems.find(it => it.path === selectedTreePath);
@@ -2637,6 +2855,7 @@ export default function CodeEditor() {
 
     if (e.key === 'ArrowDown') {
       e.preventDefault();
+      e.stopPropagation();
       const nextIdx = currentIndex < visibleItems.length - 1 ? currentIndex + 1 : 0;
       const nextItem = visibleItems[nextIdx];
       setSelectedTreePath(nextItem.path);
@@ -2649,6 +2868,7 @@ export default function CodeEditor() {
       }, 10);
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
+      e.stopPropagation();
       const prevIdx = currentIndex > 0 ? currentIndex - 1 : visibleItems.length - 1;
       const prevItem = visibleItems[prevIdx];
       setSelectedTreePath(prevItem.path);
@@ -2661,6 +2881,7 @@ export default function CodeEditor() {
       }, 10);
     } else if (e.key === 'Enter') {
       e.preventDefault();
+      e.stopPropagation();
       const current = visibleItems[currentIndex];
       if (current) {
         if (current.isDir) {
@@ -2669,8 +2890,18 @@ export default function CodeEditor() {
           openPathInEditor(current.path);
         }
       }
+    } else if (e.key === 'F2') {
+      e.preventDefault();
+      e.stopPropagation();
+      const current = visibleItems[currentIndex];
+      if (current) {
+        setRenameNewName(current.name);
+        setRenameModalError(null);
+        setShowRenameModal(current);
+      }
     } else if (e.key === 'Delete') {
       e.preventDefault();
+      e.stopPropagation();
       const pathsToDelete = selectedTreePaths.size > 0 ? Array.from(selectedTreePaths) : selectedTreePath ? [selectedTreePath] : [];
       if (pathsToDelete.length > 0) {
         openDeleteDialog(pathsToDelete);
@@ -2712,10 +2943,15 @@ export default function CodeEditor() {
       setTreeContextMenu(prev => ({ ...prev, visible: false }));
       setTabContextMenu(prev => ({ ...prev, visible: false }));
       setTermContextMenu(null);
+      setShowOutlineMenu(false);
     };
     window.addEventListener('click', closeMenus);
     return () => window.removeEventListener('click', closeMenus);
   }, []);
+
+  useEffect(() => {
+    setShowOutlineMenu(false);
+  }, [activeFileId]);
 
   // Recursive Tree Component
   const renderTree = (items: TreeItem[], depth = 0) => {
@@ -2740,7 +2976,7 @@ export default function CodeEditor() {
                 : 'text-gray-300 hover:bg-white/5'
             }`}
           >
-            <div className="flex items-center space-x-1.5 truncate">
+            <div className="flex items-center space-x-1.5 truncate min-w-0 flex-1">
               {item.isDir ? (
                 <>
                   {item.loading ? (
@@ -2764,6 +3000,32 @@ export default function CodeEditor() {
               )}
               <span className="truncate">{item.name}</span>
             </div>
+            {item.isDir && (
+              <div className="hidden group-hover:flex items-center space-x-0.5 shrink-0 ml-1">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    openCreateDialog('file', item.path);
+                  }}
+                  title={`New File in '${item.name}'`}
+                  className="p-0.5 rounded hover:bg-blue-500/20 text-gray-400 hover:text-blue-300 cursor-pointer"
+                >
+                  <FilePlus className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    openCreateDialog('folder', item.path);
+                  }}
+                  title={`New Folder in '${item.name}'`}
+                  className="p-0.5 rounded hover:bg-amber-500/20 text-gray-400 hover:text-amber-300 cursor-pointer"
+                >
+                  <FolderPlus className="w-3 h-3" />
+                </button>
+              </div>
+            )}
           </div>
           {item.isDir && item.isOpen && item.children && (
             <div>{renderTree(item.children, depth + 1)}</div>
@@ -2775,10 +3037,81 @@ export default function CodeEditor() {
 
   const breadcrumbs = activeFile?.remotePath ? activeFile.remotePath.split('/').filter(Boolean) : [];
 
+  const activeOutlineSymbols = useMemo(() => {
+    if (!activeFile || activeFile.isMedia) return [];
+    return extractDocumentOutline(activeFile.content || '', activeFile.language || 'plaintext');
+  }, [activeFile]);
+
+  const activeValidationIssues = useMemo(() => {
+    if (!activeFile || activeFile.isMedia) return [];
+    return validateStructuredDocument(activeFile.language || 'plaintext', activeFile.content || '').issues;
+  }, [activeFile]);
+
+  const monacoSharedOptions = useMemo(() => {
+    const overflowWidgetsDomNode = getOverflowWidgetsNode();
+    return {
+      fontSize,
+      tabSize,
+      wordWrap,
+      lineNumbers,
+      fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
+      scrollBeyondLastLine: false,
+      automaticLayout: true,
+      fixedOverflowWidgets: true,
+      ...(overflowWidgetsDomNode ? { overflowWidgetsDomNode } : {}),
+      cursorBlinking: 'smooth' as const,
+      renderWhitespace: 'selection' as const,
+      bracketPairColorization: { enabled: true },
+      quickSuggestions: suggestionsEnabled
+        ? { other: true, comments: false, strings: true }
+        : false,
+      quickSuggestionsDelay: 40,
+      suggestOnTriggerCharacters: suggestionsEnabled,
+      snippetSuggestions: suggestionsEnabled ? ('top' as const) : ('none' as const),
+      wordBasedSuggestions: suggestionsEnabled ? ('matchingDocuments' as const) : ('off' as const),
+      parameterHints: { enabled: suggestionsEnabled },
+      suggest: {
+        preview: true,
+        showIcons: true,
+        showWords: true,
+        showKeywords: true,
+        showSnippets: true,
+        showFunctions: true,
+        showVariables: true,
+        showMethods: true,
+        snippetsPreventQuickSuggestions: false,
+        matchOnWordStartOnly: false,
+        filterGraceful: true,
+      },
+      autoClosingBrackets: 'always' as const,
+      autoClosingQuotes: 'always' as const,
+      formatOnPaste: true,
+    };
+  }, [fontSize, tabSize, wordWrap, lineNumbers, suggestionsEnabled, getOverflowWidgetsNode]);
+
+  const primaryEditorOptions = useMemo(() => ({
+    ...monacoSharedOptions,
+    readOnly: Boolean(activeFile?.isReadOnly),
+    readOnlyMessage: {
+      value: 'Cannot edit in read-only editor: You do not have write permission for this file.'
+    },
+    minimap: { enabled: minimapEnabled },
+  }), [monacoSharedOptions, activeFile?.isReadOnly, minimapEnabled]);
+
+  const splitEditorOptions = useMemo(() => ({
+    ...monacoSharedOptions,
+    readOnly: Boolean(splitActiveFile?.isReadOnly),
+    readOnlyMessage: {
+      value: 'Cannot edit in read-only editor: You do not have write permission for this file.'
+    },
+    minimap: { enabled: false },
+  }), [monacoSharedOptions, splitActiveFile?.isReadOnly]);
+
   // Command Palette Items
   const commandsList = useMemo(() => [
     { title: 'File: Save Active File', shortcut: '⌘S / Ctrl+S', action: () => handleSave() },
     { title: 'File: Save All Modified Files', shortcut: 'Ctrl+Shift+S', action: () => handleSaveAll() },
+    { title: 'File: Close Saved (Unmodified) Tabs', shortcut: '', action: () => handleCloseSavedTabs() },
     {
       title: 'File: Toggle Auto-Save',
       shortcut: '',
@@ -2808,7 +3141,26 @@ export default function CodeEditor() {
     { title: 'View: Toggle Split Editor', shortcut: '', action: () => setIsSplitEditor(p => !p) },
     { title: 'View: Toggle Primary Sidebar', shortcut: 'Ctrl+B', action: () => setSidebarOpen(p => !p) },
     { title: 'View: Switch to Explorer', shortcut: 'Ctrl+Shift+E', action: () => { setActiveSidebarTab('explorer'); setSidebarOpen(true); } },
+    { title: 'View: Search Across Workspace Files', shortcut: 'Ctrl+Shift+F', action: () => { setActiveSidebarTab('search'); setSidebarOpen(true); } },
     { title: 'View: Switch to Source Control (Git)', shortcut: 'Ctrl+Shift+G', action: () => { setActiveSidebarTab('git'); setSidebarOpen(true); fetchGitData(); } },
+    { title: 'View: Compare Unsaved Changes (Diff)', shortcut: '', action: () => {
+      if (activeFile && !activeFile.isMedia && activeFile.originalContent !== undefined) {
+        setDiffModalState({
+          isOpen: true,
+          title: `Unsaved Changes: ${activeFile.name}`,
+          subtitle: activeFile.remotePath,
+          language: activeFile.language || 'plaintext',
+          original: activeFile.originalContent,
+          modified: activeFile.content,
+          isConflict: false,
+        });
+      }
+    }},
+    { title: 'Editor: Toggle Smart Suggestions (IntelliSense)', shortcut: '', action: () => setSuggestionsEnabled(v => {
+      const next = !v;
+      showEditorToast(`Smart Suggestions ${next ? 'Enabled' : 'Disabled'}`);
+      return next;
+    }) },
     { title: 'Preferences: Monokai Theme', shortcut: '', action: () => setEditorTheme('monokai') },
     { title: 'Preferences: Dracula Theme', shortcut: '', action: () => setEditorTheme('dracula') },
     { title: 'Preferences: One Dark Pro Theme', shortcut: '', action: () => setEditorTheme('one-dark-pro') },
@@ -2816,10 +3168,10 @@ export default function CodeEditor() {
     { title: 'Preferences: Catppuccin Mocha Theme', shortcut: '', action: () => setEditorTheme('catppuccin-mocha') },
     { title: 'Change Language Mode (Syntax Highlighting)', shortcut: 'Ctrl+K M', action: () => setIsLanguagePickerOpen(true) },
     { title: 'Terminal: Add New Bash Terminal in Current Folder', shortcut: '', action: () => addNewTerminal() },
-  ], [handleSave, handleSaveAll, handleRecheckPermissions, showEditorToast, activeFile, addNewTerminal]);
+  ], [handleSave, handleSaveAll, handleCloseSavedTabs, handleRecheckPermissions, showEditorToast, activeFile, addNewTerminal]);
 
   return (
-    <div className={`flex h-full bg-[#1e1e2e] text-[#cdd6f4] font-sans antialiased overflow-hidden select-none relative ${loading || loadingTree || loadingAction ? 'cursor-mac-wait' : ''}`}>
+    <div className={`code-editor flex h-full bg-[#1e1e2e] text-[#cdd6f4] font-sans antialiased overflow-hidden select-none relative ${loading || loadingTree || loadingAction ? 'cursor-mac-wait' : ''}`}>
       {/* Top Animated Loading Bar */}
       {(loading || loadingTree || loadingAction) && (
         <div className="absolute top-0 left-0 right-0 h-0.5 bg-gradient-to-r from-blue-500 via-indigo-400 to-blue-500 animate-top-progress z-50 pointer-events-none" />
@@ -2846,6 +3198,26 @@ export default function CodeEditor() {
             }`}
           >
             <Folder className="w-5 h-5" />
+          </button>
+
+          {/* Search in Workspace Files */}
+          <button
+            onClick={() => {
+              if (activeSidebarTab === 'search' && sidebarOpen) {
+                setSidebarOpen(false);
+              } else {
+                setActiveSidebarTab('search');
+                setSidebarOpen(true);
+              }
+            }}
+            title="Search in Files (Ctrl+Shift+F)"
+            className={`w-10 h-10 rounded-lg flex items-center justify-center transition-all ${
+              sidebarOpen && activeSidebarTab === 'search'
+                ? 'text-white border-l-2 border-blue-500 bg-white/10'
+                : 'text-gray-400 hover:text-white hover:bg-white/5'
+            }`}
+          >
+            <Search className="w-5 h-5" />
           </button>
 
           {/* Source Control (Git) */}
@@ -2935,40 +3307,141 @@ export default function CodeEditor() {
                 <span className="font-bold text-xs uppercase tracking-wider text-gray-300">Explorer</span>
                 <div className="flex items-center space-x-1">
                   <button
+                    type="button"
                     onClick={() => openCreateDialog('file')}
                     title={`New File in '${selectedFolder}'`}
-                    className="p-1 rounded text-gray-400 hover:text-white hover:bg-white/10"
+                    aria-label="New File"
+                    className="p-1 rounded text-blue-400 hover:text-blue-300 hover:bg-blue-500/15 cursor-pointer transition-colors"
                   >
                     <FilePlus className="w-3.5 h-3.5" />
                   </button>
                   <button
+                    type="button"
                     onClick={() => openCreateDialog('folder')}
                     title={`New Folder in '${selectedFolder}'`}
-                    className="p-1 rounded text-gray-400 hover:text-white hover:bg-white/10"
+                    aria-label="New Folder"
+                    className="p-1 rounded text-amber-400 hover:text-amber-300 hover:bg-amber-500/15 cursor-pointer transition-colors"
                   >
                     <FolderPlus className="w-3.5 h-3.5" />
                   </button>
                   <button
+                    type="button"
                     onClick={() => {
                       const toDel = selectedTreePaths.size > 0 ? Array.from(selectedTreePaths) : selectedTreePath ? [selectedTreePath] : [];
                       if (toDel.length > 0) openDeleteDialog(toDel);
                     }}
                     disabled={selectedTreePaths.size === 0 && !selectedTreePath}
                     title="Delete Selected Item(s)"
-                    className="p-1 rounded text-gray-400 hover:text-rose-400 hover:bg-rose-500/10 disabled:opacity-30"
+                    className="p-1 rounded text-gray-400 hover:text-rose-400 hover:bg-rose-500/10 disabled:opacity-30 cursor-pointer disabled:cursor-not-allowed"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
                   <button
+                    type="button"
                     onClick={() => refreshProjectTree()}
                     disabled={loadingTree}
                     title="Refresh Project Tree"
-                    className="p-1 rounded text-gray-400 hover:text-white hover:bg-white/10"
+                    className="p-1 rounded text-gray-400 hover:text-white hover:bg-white/10 cursor-pointer"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${loadingTree ? 'animate-spin text-blue-400' : ''}`} />
                   </button>
                 </div>
               </div>
+
+              {/* VS Code Open Editors Collapsible List */}
+              {files.length > 0 && (
+                <div className="border-b border-white/[0.08] bg-[#14141e]/60">
+                  <div className="px-2.5 py-1.5 flex items-center justify-between">
+                    <button
+                      type="button"
+                      onClick={() => setOpenEditorsExpanded(prev => !prev)}
+                      className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-gray-400 hover:text-gray-200 cursor-pointer"
+                    >
+                      {openEditorsExpanded ? (
+                        <ChevronDown className="w-3 h-3" />
+                      ) : (
+                        <ChevronRight className="w-3 h-3" />
+                      )}
+                      <span>Open Editors ({files.length})</span>
+                    </button>
+                    <div className="flex items-center gap-0.5">
+                      {files.some(f => f.isModified && !f.isMedia && !f.isReadOnly) && (
+                        <button
+                          type="button"
+                          onClick={() => handleSaveAll()}
+                          title="Save All Open Editors"
+                          className="p-0.5 rounded text-indigo-400 hover:bg-white/10 cursor-pointer"
+                        >
+                          <Save className="w-3 h-3" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleCloseSavedTabs}
+                        title="Close Saved (Unmodified) Tabs"
+                        className="p-0.5 rounded text-gray-400 hover:text-emerald-300 hover:bg-white/10 cursor-pointer"
+                      >
+                        <Check className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleCloseAllTabs}
+                        title="Close All Tabs"
+                        className="p-0.5 rounded text-gray-400 hover:text-rose-300 hover:bg-rose-500/15 cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+                  {openEditorsExpanded && (
+                    <div className="max-h-36 overflow-y-auto pb-1 font-mono text-[11px]">
+                      {files.map(file => {
+                        const isActive = activeFile?.id === file.id;
+                        return (
+                          <div
+                            key={file.id}
+                            onClick={() => {
+                              if (autoSaveEnabledRef.current && activeFile && activeFile.isModified && !activeFile.isReadOnly && !activeFile.isMedia) {
+                                triggerAutoSaveAll();
+                              }
+                              setActiveFileId(file.id);
+                            }}
+                            className={`px-3 py-1 flex items-center justify-between gap-1.5 cursor-pointer group ${
+                              isActive
+                                ? 'bg-blue-600/20 text-blue-300 font-medium border-l-2 border-blue-500'
+                                : 'text-gray-300 hover:bg-white/5'
+                            }`}
+                          >
+                            <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                              {file.isReadOnly ? (
+                                <Lock className="w-3 h-3 text-amber-400 shrink-0" />
+                              ) : file.isMedia ? (
+                                <Eye className="w-3 h-3 text-emerald-400 shrink-0" />
+                              ) : (
+                                <FileCode className="w-3 h-3 text-blue-400 shrink-0" />
+                              )}
+                              <span className="truncate">{file.name}</span>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {file.isModified && !file.isReadOnly && (
+                                <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
+                              )}
+                              <button
+                                type="button"
+                                onClick={(e) => requestCloseTab(file.id, e)}
+                                title={`Close ${file.name}`}
+                                className="opacity-60 group-hover:opacity-100 p-0.5 rounded hover:bg-white/15 text-gray-400 hover:text-white cursor-pointer"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Workspace Root Directory Input */}
               <div className="p-2 border-b border-white/[0.08] bg-[#11111b]/40">
@@ -2977,8 +3450,9 @@ export default function CodeEditor() {
                     Workspace Root
                   </label>
                   <button
+                    type="button"
                     onClick={() => refreshProjectTree(workspaceInput)}
-                    className="text-[10px] text-blue-400 hover:underline"
+                    className="text-[10px] text-blue-400 hover:underline cursor-pointer"
                   >
                     Open
                   </button>
@@ -2987,7 +3461,13 @@ export default function CodeEditor() {
                   type="text"
                   value={workspaceInput}
                   onChange={e => setWorkspaceInput(e.target.value)}
-                  onKeyDown={e => e.key === 'Enter' && refreshProjectTree(workspaceInput)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      refreshProjectTree(workspaceInput);
+                    }
+                  }}
                   placeholder="e.g. /home/username or /var/www"
                   className="w-full bg-[#11111b] border border-white/10 rounded px-2 py-1 text-xs text-white font-mono focus:outline-none focus:border-blue-500"
                 />
@@ -3093,10 +3573,16 @@ export default function CodeEditor() {
                             placeholder="New branch..."
                             value={newBranchInput}
                             onChange={e => setNewBranchInput(e.target.value)}
-                            onKeyDown={e => e.key === 'Enter' && createGitBranch()}
+                            onKeyDown={e => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                if (!gitRunning) createGitBranch();
+                              }
+                            }}
                             className="flex-1 bg-[#11111b] border border-white/10 rounded px-1.5 py-0.5 text-xs text-white"
                           />
-                          <button onClick={createGitBranch} className="px-2 py-0.5 bg-blue-600 rounded text-xs text-white">Create</button>
+                          <button type="button" onClick={createGitBranch} disabled={gitRunning} className="px-2 py-0.5 bg-blue-600 rounded text-xs text-white cursor-pointer disabled:opacity-50">Create</button>
                         </div>
                       </div>
                     )}
@@ -3108,7 +3594,14 @@ export default function CodeEditor() {
                       rows={2}
                       value={gitCommitMsg}
                       onChange={e => setGitCommitMsg(e.target.value)}
-                      placeholder="Commit message (Enter to commit)..."
+                      onKeyDown={e => {
+                        if (e.key === 'Enter' && !e.shiftKey) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          if (!gitRunning && gitCommitMsg.trim()) handleGitCommit(false);
+                        }
+                      }}
+                      placeholder="Commit message (Enter to commit, Shift+Enter newline)..."
                       className="w-full bg-[#11111b] border border-white/10 rounded-lg p-2 text-xs text-white focus:outline-none focus:border-blue-500 resize-none font-mono"
                     />
                     <div className="flex gap-1.5">
@@ -3177,7 +3670,8 @@ export default function CodeEditor() {
                             </div>
                             <div className="flex items-center space-x-1 opacity-0 group-hover:opacity-100 transition-opacity">
                               <button
-                                onClick={() => openPathInEditor(`${projectRoot}/${gf.path}`)}
+                                type="button"
+                                onClick={() => openPathInEditor(`${projectRoot.replace(/\/+$/, '')}/${gf.path}`)}
                                 title="Open file in editor"
                                 className="p-0.5 rounded text-gray-400 hover:text-white"
                               >
@@ -3233,6 +3727,15 @@ export default function CodeEditor() {
             </div>
           )}
 
+          {/* Sidebar: Multi-File Search */}
+          {activeSidebarTab === 'search' && (
+            <EditorSearchPanel
+              connId={activeConnId}
+              projectRoot={projectRoot}
+              onOpenFileAtLine={openPathAtLine}
+            />
+          )}
+
           {/* Sidebar: Preferences & Themes */}
           {activeSidebarTab === 'settings' && (
             <div className="flex-1 p-3 overflow-y-auto space-y-4 text-xs">
@@ -3245,13 +3748,9 @@ export default function CodeEditor() {
                   onChange={e => setEditorTheme(e.target.value)}
                   className="w-full bg-[#11111b] border border-white/10 rounded px-2 py-1.5 text-xs text-white focus:outline-none focus:border-blue-500"
                 >
-                  <option value="monokai">Monokai (Classic)</option>
-                  <option value="dracula">Dracula</option>
-                  <option value="one-dark-pro">One Dark Pro</option>
-                  <option value="github-dark">GitHub Dark</option>
-                  <option value="catppuccin-mocha">Catppuccin Mocha</option>
-                  <option value="vs-dark">Visual Studio Dark</option>
-                  <option value="vs">Visual Studio Light</option>
+                  {EDITOR_THEME_OPTIONS.map(t => (
+                    <option key={t.id} value={t.id}>{t.label}</option>
+                  ))}
                 </select>
               </div>
 
@@ -3290,6 +3789,22 @@ export default function CodeEditor() {
               </div>
 
               <div className="flex items-center justify-between pt-2 border-t border-white/10">
+                <div>
+                  <span className="text-gray-300 flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
+                    <span>All-Language Suggestions</span>
+                  </span>
+                  <span className="text-[10px] text-gray-500 font-mono">Snippets, keywords &amp; buffer symbols</span>
+                </div>
+                <button
+                  onClick={() => setSuggestionsEnabled(v => !v)}
+                  className={`px-2 py-0.5 rounded text-xs font-mono ${suggestionsEnabled ? 'bg-indigo-600 text-white' : 'bg-white/5 text-gray-400'}`}
+                >
+                  {suggestionsEnabled ? 'ON' : 'OFF'}
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between">
                 <div>
                   <span className="text-gray-300 block">Word Wrap</span>
                   <span className="text-[10px] text-gray-500 font-mono">Alt + Z</span>
@@ -3334,21 +3849,49 @@ export default function CodeEditor() {
       )}
 
       {/* ─── 3. Main Editor Area & Split Canvas ───────────────────────── */}
-      <div className="flex-1 flex flex-col overflow-hidden bg-[#1e1e2e]">
-        {/* Tab Bar (Cleaned up VS Code style without save/lang dropdown/terminal buttons) */}
-        <div className="h-9 bg-[#181825] border-b border-white/[0.08] px-2 flex items-center justify-between shrink-0 select-none overflow-x-auto no-scrollbar gap-2">
+      <div className="flex-1 flex flex-col overflow-hidden min-w-0 bg-[#1e1e2e]">
+        {/* VS Code Tab Bar (Wheel-scrollable tabs + Open Editors picker + compact icon toolbar) */}
+        <div className="h-9 bg-[#181825] border-b border-white/[0.08] px-2 flex items-center justify-between shrink-0 select-none overflow-hidden min-w-0 gap-1.5">
+          {/* Left scroll chevron when tabs exist */}
+          {files.length > 3 && (
+            <button
+              type="button"
+              onClick={() => tabStripRef.current?.scrollBy({ left: -180, behavior: 'smooth' })}
+              title="Scroll Tabs Left"
+              aria-label="Scroll Tabs Left"
+              className="p-1 rounded hover:bg-white/10 text-gray-500 hover:text-gray-200 shrink-0 cursor-pointer"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+          )}
+
           {/* File Tabs */}
-          <div className="flex items-center space-x-1 overflow-x-auto scrollbar-none flex-1">
+          <div
+            ref={tabStripRef}
+            onWheel={(e) => {
+              if (tabStripRef.current && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                tabStripRef.current.scrollLeft += e.deltaY;
+              }
+            }}
+            onDoubleClick={(e) => {
+              if (e.target === e.currentTarget) {
+                newUntitledFile();
+              }
+            }}
+            className="flex items-center space-x-1 overflow-x-auto scrollbar-none flex-1 min-w-0"
+          >
             {files.map(file => (
               <div
                 key={file.id}
+                data-tab-id={file.id}
                 onClick={() => {
-                  if (autoSaveEnabled && activeFile && activeFile.isModified && !activeFile.isReadOnly && !activeFile.isMedia) {
+                  if (autoSaveEnabledRef.current && activeFile && activeFile.isModified && !activeFile.isReadOnly && !activeFile.isMedia) {
                     triggerAutoSaveAll();
                   }
                   setActiveFileId(file.id);
                 }}
                 onContextMenu={(e) => handleTabContextMenu(e, file.id)}
+                title={file.remotePath}
                 className={`flex items-center space-x-2 px-3 py-1 rounded-t-md text-xs font-mono transition-colors cursor-pointer group shrink-0 ${
                   activeFile?.id === file.id
                     ? 'bg-[#1e1e2e] text-blue-400 font-medium border-t-2 border-blue-500'
@@ -3368,7 +3911,7 @@ export default function CodeEditor() {
                 ) : (
                   <FileCode className="w-3.5 h-3.5 text-blue-400 shrink-0" />
                 )}
-                <span className="truncate max-w-[130px]">{file.name}</span>
+                <span className="truncate max-w-[140px]">{file.name}</span>
                 {file.isReadOnly ? (
                   <span className="text-[9px] px-1 py-0.5 rounded bg-amber-500/15 text-amber-300 font-sans font-medium shrink-0 border border-amber-500/25">
                     RO
@@ -3376,9 +3919,10 @@ export default function CodeEditor() {
                 ) : file.isModified ? (
                   <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" />
                 ) : null}
-                
+
                 {/* Close Tab Button */}
                 <button
+                  type="button"
                   onClick={(e) => requestCloseTab(file.id, e)}
                   title="Close tab (Ctrl+W)"
                   className="p-0.5 rounded hover:bg-white/20 text-gray-400 hover:text-white transition-opacity"
@@ -3389,80 +3933,142 @@ export default function CodeEditor() {
             ))}
 
             <button
+              type="button"
               onClick={newUntitledFile}
-              className="p-1 hover:bg-white/10 rounded text-gray-400 hover:text-white shrink-0 ml-1"
+              className="p-1 hover:bg-white/10 rounded text-gray-400 hover:text-white shrink-0 ml-1 cursor-pointer"
               title="New Tab (Ctrl+N)"
+              aria-label="New Tab"
             >
               <Plus className="w-3.5 h-3.5" />
             </button>
           </div>
 
-          {/* Top Right Tools: Auto-Save, Save All, Save & Split Editor */}
-          <div className="flex items-center space-x-1.5 shrink-0 ml-2">
-            {/* Auto Save Toggle */}
+          {/* Right scroll chevron when tabs exist */}
+          {files.length > 3 && (
             <button
+              type="button"
+              onClick={() => tabStripRef.current?.scrollBy({ left: 180, behavior: 'smooth' })}
+              title="Scroll Tabs Right"
+              aria-label="Scroll Tabs Right"
+              className="p-1 rounded hover:bg-white/10 text-gray-500 hover:text-gray-200 shrink-0 cursor-pointer"
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          )}
+
+          {/* Top Right Tools: Open Editors Menu + Icon-Only Controls (Auto-Save, Save All, Save/Read-Only, Diff, Split) */}
+          <div className="flex items-center space-x-1 shrink-0 ml-1">
+            {files.length > 0 && (
+              <OpenEditorsMenu
+                files={files}
+                activeFileId={activeFile?.id || ''}
+                onSelectTab={(tabId) => {
+                  if (autoSaveEnabledRef.current && activeFile && activeFile.isModified && !activeFile.isReadOnly && !activeFile.isMedia) {
+                    triggerAutoSaveAll();
+                  }
+                  setActiveFileId(tabId);
+                }}
+                onCloseTab={requestCloseTab}
+                onCloseSavedTabs={handleCloseSavedTabs}
+                onCloseAllTabs={handleCloseAllTabs}
+                onSaveAll={() => {
+                  handleSaveAll();
+                }}
+              />
+            )}
+
+            {/* Auto Save Icon Toggle */}
+            <button
+              type="button"
               onClick={() => setAutoSaveEnabled(prev => {
                 const next = !prev;
                 localStorage.setItem('sshdesktop_editor_autosave', String(next));
                 showEditorToast(`Auto-Save ${next ? 'Enabled' : 'Disabled'}`);
                 return next;
               })}
-              className={`px-2 py-1 rounded-md text-xs font-mono flex items-center space-x-1.5 transition-all shadow-sm ${
+              aria-label={`Auto Save: ${autoSaveEnabled ? 'Enabled' : 'Disabled'}`}
+              title={`Auto-Save: ${
                 autoSaveEnabled
-                  ? 'bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 hover:bg-cyan-500/25'
-                  : 'bg-white/5 border border-white/5 text-gray-400 hover:text-gray-200 hover:bg-white/10'
+                  ? autoSaveStatus === 'saving'
+                    ? 'Saving...'
+                    : autoSaveStatus === 'error'
+                    ? 'Error during auto-save'
+                    : lastAutoSaveTime
+                    ? `Enabled (last saved ${lastAutoSaveTime.toLocaleTimeString()})`
+                    : 'Enabled (automatic save after edits)'
+                  : 'Disabled (click to enable)'
               }`}
-              title={`Auto-Save: ${autoSaveEnabled ? 'Enabled (automatic save after edits)' : 'Disabled (click to enable)'}`}
+              className={`relative w-7 h-7 rounded-md flex items-center justify-center transition-all shrink-0 cursor-pointer border ${
+                autoSaveEnabled
+                  ? autoSaveStatus === 'error'
+                    ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                    : 'bg-cyan-500/15 border-cyan-500/35 text-cyan-300 hover:bg-cyan-500/25'
+                  : 'bg-white/5 border-white/10 text-gray-400 hover:text-gray-200 hover:bg-white/10'
+              }`}
             >
-              <Zap className={`w-3.5 h-3.5 ${autoSaveEnabled ? 'text-cyan-400 fill-cyan-400/20' : 'text-gray-500'}`} />
-              <span className="hidden md:inline">Auto Save</span>
-              <span className={`text-[10px] px-1 py-0.5 rounded font-semibold ${autoSaveEnabled ? 'bg-cyan-400/20 text-cyan-200' : 'text-gray-500'}`}>
-                {autoSaveEnabled ? 'ON' : 'OFF'}
-              </span>
+              <Zap className={`w-3.5 h-3.5 ${autoSaveEnabled ? 'text-cyan-400 fill-cyan-400/20' : 'text-gray-500'} ${autoSaveStatus === 'saving' ? 'animate-pulse' : ''}`} />
+              <span
+                className={`absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full border border-[#181825] ${
+                  autoSaveEnabled
+                    ? autoSaveStatus === 'saving'
+                      ? 'bg-amber-400 animate-ping'
+                      : autoSaveStatus === 'error'
+                      ? 'bg-rose-500'
+                      : 'bg-emerald-400'
+                    : 'bg-gray-600'
+                }`}
+              />
             </button>
 
-            {/* Save All Button (when modified files exist) */}
+            {/* Save All Icon Button (when modified files exist) */}
             {files.some(f => f.isModified && !f.isMedia && !f.isReadOnly) && (
               <button
+                type="button"
                 onClick={() => handleSaveAll()}
                 disabled={loading}
-                className="px-2.5 py-1 rounded-md text-xs font-mono flex items-center space-x-1.5 transition-all bg-indigo-600/80 hover:bg-indigo-600 text-white font-medium shadow-sm shadow-indigo-600/20 cursor-pointer"
-                title="Save All Modified Files (Ctrl+Shift+S)"
+                aria-label="Save All Modified Files"
+                title={`Save All Modified Files (${files.filter(f => f.isModified && !f.isMedia && !f.isReadOnly).length}) (Ctrl+Shift+S)`}
+                className="relative w-7 h-7 rounded-md flex items-center justify-center transition-all bg-indigo-600/85 hover:bg-indigo-500 text-white shadow-sm cursor-pointer shrink-0 border border-indigo-400/30"
               >
                 <Save className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Save All</span>
-                <span className="bg-white/20 text-[10px] px-1.5 py-0.5 rounded-full font-bold">
+                <span className="absolute -top-1 -right-1 min-w-[14px] h-[14px] px-0.5 rounded-full bg-amber-500 text-[#11111b] text-[9px] font-bold flex items-center justify-center leading-none">
                   {files.filter(f => f.isModified && !f.isMedia && !f.isReadOnly).length}
                 </span>
               </button>
             )}
 
+            {/* Save / Read-Only Icon Button */}
             {activeFile && !activeFile.isMedia && (
               activeFile.isReadOnly ? (
                 <button
-                  disabled
-                  className="px-2.5 py-1 rounded-md text-xs font-mono flex items-center space-x-1.5 bg-amber-500/10 border border-amber-500/25 text-amber-300/80 cursor-not-allowed shadow-sm select-none"
-                  title="Read-Only: You do not have write permission for this file"
+                  type="button"
+                  onClick={() => handleRecheckPermissions(activeFile.id)}
+                  aria-label="Read-Only (Click to re-check permissions)"
+                  title={`Read-Only: ${activeFile.readOnlyReason || 'No write permission'} — Click to re-check permissions`}
+                  className="w-7 h-7 rounded-md flex items-center justify-center bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-400 transition-colors cursor-pointer shrink-0"
                 >
-                  <Lock className="w-3.5 h-3.5 text-amber-400" />
-                  <span className="hidden sm:inline">Read-Only</span>
+                  <Lock className="w-3.5 h-3.5" />
                 </button>
               ) : (
                 <button
+                  type="button"
                   onClick={() => handleSave()}
                   disabled={loading || !activeFile.isModified}
-                  className={`px-2.5 py-1 rounded-md text-xs font-mono flex items-center space-x-1.5 transition-all shadow-sm ${
-                    savedSuccess
-                      ? 'bg-emerald-600/90 text-white font-medium'
-                      : activeFile.isModified
-                      ? 'bg-blue-600 hover:bg-blue-500 text-white font-semibold cursor-pointer shadow-blue-500/20 shadow-md'
-                      : 'bg-white/5 text-gray-400 hover:text-gray-200 hover:bg-white/10 opacity-70 cursor-default'
-                  }`}
+                  aria-label={savedSuccess ? 'Saved' : activeFile.requiresSudo ? 'Save with Sudo' : 'Save'}
                   title={
-                    activeFile.isModified
-                      ? (activeFile.requiresSudo ? "Save File with Sudo (Ctrl+S)" : "Save File (Ctrl+S)")
-                      : "File is saved"
+                    savedSuccess
+                      ? 'File saved'
+                      : activeFile.isModified
+                      ? (activeFile.requiresSudo ? 'Save File with Sudo (Ctrl+S)' : 'Save File (Ctrl+S)')
+                      : 'No unsaved changes'
                   }
+                  className={`relative w-7 h-7 rounded-md flex items-center justify-center transition-all shrink-0 border ${
+                    savedSuccess
+                      ? 'bg-emerald-600/90 border-emerald-400/40 text-white'
+                      : activeFile.isModified
+                      ? 'bg-blue-600 hover:bg-blue-500 border-blue-400/40 text-white cursor-pointer shadow-sm'
+                      : 'bg-white/5 border-white/10 text-gray-400 opacity-65 cursor-default'
+                  }`}
                 >
                   {loading && loadingAction?.includes('Saving') ? (
                     <RefreshCw className="w-3.5 h-3.5 animate-spin text-white" />
@@ -3473,57 +4079,136 @@ export default function CodeEditor() {
                   ) : (
                     <Save className="w-3.5 h-3.5" />
                   )}
-                  <span className="hidden sm:inline">
-                    {savedSuccess ? 'Saved' : activeFile.requiresSudo ? 'Save (Sudo)' : 'Save'}
-                  </span>
+                  {activeFile.isModified && !savedSuccess && (
+                    <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-amber-400 border border-[#181825]" />
+                  )}
                 </button>
               )
             )}
 
+            {/* Diff Icon Button (when modified) */}
+            {activeFile && !activeFile.isMedia && activeFile.isModified && activeFile.originalContent !== undefined && (
+              <button
+                type="button"
+                onClick={() => setDiffModalState({
+                  isOpen: true,
+                  title: `Unsaved Changes: ${activeFile.name}`,
+                  subtitle: activeFile.remotePath,
+                  language: activeFile.language || 'plaintext',
+                  original: activeFile.originalContent || '',
+                  modified: getLiveTabContent(activeFile),
+                  isConflict: false,
+                })}
+                aria-label="Compare Changes (Diff)"
+                title="Compare Unsaved Changes against Server Version (Diff)"
+                className="w-7 h-7 rounded-md flex items-center justify-center bg-white/5 hover:bg-white/15 text-blue-400 hover:text-blue-300 border border-white/10 transition-colors cursor-pointer shrink-0"
+              >
+                <ArrowLeftRight className="w-3.5 h-3.5" />
+              </button>
+            )}
+
+            {/* Split Editor Icon Button */}
             <button
+              type="button"
               onClick={() => {
                 setIsSplitEditor(prev => !prev);
                 if (!isSplitEditor && files.length > 1 && !splitActiveFileId) {
                   setSplitActiveFileId(files[1].id);
                 }
               }}
-              className={`p-1.5 rounded text-xs transition-colors ${
-                isSplitEditor ? 'bg-blue-600/30 text-blue-400' : 'text-gray-400 hover:text-white hover:bg-white/10'
-              }`}
+              aria-label="Split Editor Right"
               title="Split Editor Right (Side by Side View)"
+              className={`w-7 h-7 rounded-md flex items-center justify-center transition-colors shrink-0 cursor-pointer border ${
+                isSplitEditor
+                  ? 'bg-blue-600/30 border-blue-500/40 text-blue-300'
+                  : 'bg-white/5 border-white/10 text-gray-400 hover:text-white hover:bg-white/10'
+              }`}
             >
-              <Columns2 className="w-4 h-4" />
+              <Columns2 className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
 
-        {/* Breadcrumb Navigation Bar */}
+        {/* Breadcrumb Navigation Bar + Outline Symbol Jumper */}
         {activeFile && (
-          <div className="h-6 bg-[#181825]/60 border-b border-white/[0.04] px-4 flex items-center justify-between text-[11px] font-mono text-gray-400 shrink-0">
+          <div className="h-6 bg-[#181825]/60 border-b border-white/[0.04] px-4 flex items-center justify-between text-[11px] font-mono text-gray-400 shrink-0 relative">
             <div className="flex items-center space-x-1 truncate min-w-0">
               <span className="text-gray-500">{activeConn?.name || 'Remote Server'}</span>
               <span>›</span>
-              {breadcrumbs.map((segment, idx) => (
-                <React.Fragment key={idx}>
-                  <span className={idx === breadcrumbs.length - 1 ? 'text-gray-200 font-medium' : 'text-gray-400'}>
-                    {segment}
-                  </span>
-                  {idx < breadcrumbs.length - 1 && <span className="text-gray-600">›</span>}
-                </React.Fragment>
-              ))}
+              {breadcrumbs.map((segment, idx) => {
+                const isLast = idx === breadcrumbs.length - 1;
+                const folderPath = '/' + breadcrumbs.slice(0, idx + 1).join('/');
+                return (
+                  <React.Fragment key={idx}>
+                    {isLast ? (
+                      <span className="text-gray-200 font-medium">{segment}</span>
+                    ) : (
+                      <button
+                        onClick={() => {
+                          setSelectedFolder(folderPath);
+                          setActiveSidebarTab('explorer');
+                          setSidebarOpen(true);
+                          refreshProjectTree(undefined, folderPath);
+                        }}
+                        className="text-gray-400 hover:text-blue-300 hover:underline cursor-pointer"
+                        title={`Browse folder ${folderPath}`}
+                      >
+                        {segment}
+                      </button>
+                    )}
+                    {!isLast && <span className="text-gray-600">›</span>}
+                  </React.Fragment>
+                );
+              })}
             </div>
 
-            {activeFile.isReadOnly ? (
-              <div className="flex items-center space-x-1 px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/25 text-amber-300 text-[10px] font-sans font-medium shrink-0 ml-2">
-                <Lock className="w-3 h-3 text-amber-400" />
-                <span>Read-Only File</span>
-              </div>
-            ) : activeFile.requiresSudo ? (
-              <div className="flex items-center space-x-1 px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 text-[10px] font-sans font-medium shrink-0 ml-2">
-                <ShieldCheck className="w-3 h-3 text-indigo-400" />
-                <span>Sudo Write Enabled</span>
-              </div>
-            ) : null}
+            <div className="flex items-center gap-2 shrink-0 ml-2">
+              {activeOutlineSymbols.length > 0 && (
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setShowOutlineMenu(v => !v);
+                    }}
+                    className="flex items-center gap-1 px-2 py-0.5 rounded bg-white/5 hover:bg-white/10 text-gray-300 border border-white/10 text-[10px] font-sans cursor-pointer"
+                    title="Jump to Function, Class, or Section in Document"
+                  >
+                    <ListTree className="w-3 h-3 text-blue-400" />
+                    <span>Outline ({activeOutlineSymbols.length})</span>
+                  </button>
+                  {showOutlineMenu && (
+                    <div className="absolute right-0 top-6 w-64 max-h-64 overflow-y-auto bg-[#181825] border border-white/15 rounded-lg shadow-2xl py-1 z-50">
+                      {activeOutlineSymbols.map((sym, idx) => (
+                        <button
+                          key={`${sym.line}-${idx}`}
+                          onClick={() => {
+                            revealEditorLine(sym.line);
+                            setShowOutlineMenu(false);
+                          }}
+                          className="w-full px-3 py-1 flex items-center justify-between hover:bg-blue-600/25 text-left text-[11px] font-mono cursor-pointer"
+                        >
+                          <span className="truncate text-gray-200">{sym.name}</span>
+                          <span className="text-[10px] text-gray-500 ml-2 shrink-0">:{sym.line}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {activeFile.isReadOnly ? (
+                <div className="flex items-center space-x-1 px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/25 text-amber-300 text-[10px] font-sans font-medium">
+                  <Lock className="w-3 h-3 text-amber-400" />
+                  <span>Read-Only File</span>
+                </div>
+              ) : activeFile.requiresSudo ? (
+                <div className="flex items-center space-x-1 px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 text-[10px] font-sans font-medium">
+                  <ShieldCheck className="w-3 h-3 text-indigo-400" />
+                  <span>Sudo Write Enabled</span>
+                </div>
+              ) : null}
+            </div>
           </div>
         )}
 
@@ -3781,41 +4466,31 @@ export default function CodeEditor() {
                   )}
                 </div>
               ) : (
-                /* Monaco Code Editor */
+                /* Monaco Code Editor (uncontrolled defaultValue prevents Auto-Save / typing re-renders from jumping cursor) */
                 <Editor
                   height="100%"
+                  path={activeFile.remotePath}
                   language={activeFile.language || 'plaintext'}
-                  value={activeFile.content || ''}
+                  defaultValue={activeFile.content || ''}
                   theme={editorTheme}
+                  loading={
+                    <div className="h-full flex items-center justify-center text-xs text-gray-400 font-mono">
+                      Loading IntelliSense editor runtime...
+                    </div>
+                  }
                   onChange={(val) => {
                     if (val === undefined || activeFile.isReadOnly) return;
-                    setFiles(prev =>
-                      prev.map(f =>
-                        f.id === activeFile.id ? { ...f, content: val, isModified: true } : f
-                      )
+                    const updated = filesRef.current.map(f =>
+                      f.id === activeFile.id ? { ...f, content: val, isModified: true } : f
                     );
-                    if (autoSaveEnabled) {
+                    filesRef.current = updated;
+                    setFiles(updated);
+                    if (autoSaveEnabledRef.current) {
                       scheduleAutoSave();
                     }
                   }}
                   onMount={handleMonacoMount}
-                  options={{
-                    fontSize,
-                    tabSize,
-                    wordWrap,
-                    lineNumbers,
-                    readOnly: Boolean(activeFile.isReadOnly),
-                    readOnlyMessage: {
-                      value: 'Cannot edit in read-only editor: You do not have write permission for this file.'
-                    },
-                    minimap: { enabled: minimapEnabled },
-                    fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
-                    scrollBeyondLastLine: false,
-                    automaticLayout: true,
-                    cursorBlinking: 'smooth',
-                    renderWhitespace: 'selection',
-                    bracketPairColorization: { enabled: true },
-                  }}
+                  options={primaryEditorOptions}
                 />
               )}
             </div>
@@ -3849,285 +4524,150 @@ export default function CodeEditor() {
               <div className="flex-1 overflow-hidden">
                 <Editor
                   height="100%"
+                  path={splitActiveFile.remotePath}
                   language={splitActiveFile.language || 'plaintext'}
-                  value={splitActiveFile.content || ''}
+                  defaultValue={splitActiveFile.content || ''}
                   theme={editorTheme}
+                  onMount={handleSplitMonacoMount}
                   onChange={(val) => {
                     if (val === undefined || splitActiveFile.isReadOnly) return;
-                    setFiles(prev =>
-                      prev.map(f =>
-                        f.id === splitActiveFile.id ? { ...f, content: val, isModified: true } : f
-                      )
+                    const updated = filesRef.current.map(f =>
+                      f.id === splitActiveFile.id ? { ...f, content: val, isModified: true } : f
                     );
-                    if (autoSaveEnabled) {
+                    filesRef.current = updated;
+                    setFiles(updated);
+                    if (autoSaveEnabledRef.current) {
                       scheduleAutoSave();
                     }
                   }}
-                  options={{
-                    fontSize,
-                    tabSize,
-                    wordWrap,
-                    lineNumbers,
-                    readOnly: Boolean(splitActiveFile.isReadOnly),
-                    readOnlyMessage: {
-                      value: 'Cannot edit in read-only editor: You do not have write permission for this file.'
-                    },
-                    minimap: { enabled: false },
-                    fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
-                    scrollBeyondLastLine: false,
-                    automaticLayout: true,
-                  }}
+                  options={splitEditorOptions}
                 />
               </div>
             </div>
           )}
         </div>
 
-        {/* ─── 4. VS Code Integrated Multiple Terminals Drawer ───────── */}
-        {/* KEPT CONTINUOUSLY MOUNTED IN DOM: Eliminates empty window on Ctrl+` close/reopen */}
-        <div
-          style={{ display: showTerminal ? 'flex' : 'none', height: '240px' }}
-          className="bg-[#11111b] border-t border-white/10 flex-col shrink-0 z-20"
-        >
-          {/* Terminal Tab Bar & Controls */}
-          <div className="h-8 bg-[#181825] px-2 flex items-center justify-between border-b border-white/[0.08] text-xs select-none">
-            {/* Terminal Tabs */}
-            <div className="flex items-center space-x-1 overflow-x-auto scrollbar-none flex-1">
-              {terminals.map(term => {
-                const isActive = activeTermId === term.id;
-                return (
-                  <div
-                    key={term.id}
-                    onClick={() => {
-                      setActiveTermId(term.id);
-                      const inst = tabInstances.current.get(term.id);
-                      try { inst?.term.focus(); } catch {}
-                    }}
-                    className={`px-2.5 py-1 rounded text-xs font-mono flex items-center space-x-1.5 cursor-pointer transition-colors ${
-                      isActive
-                        ? 'bg-[#11111b] text-emerald-400 font-bold border-b border-emerald-400'
-                        : 'text-gray-400 hover:bg-white/5 hover:text-white'
-                    }`}
-                  >
-                    <TerminalIcon className="w-3 h-3 shrink-0 text-emerald-400" />
-                    <span className="truncate max-w-[120px]">{term.title}</span>
-                    {terminals.length > 1 && (
-                      <button
-                        onClick={(e) => closeTerminal(term.id, e)}
-                        className="hover:bg-white/20 p-0.5 rounded text-gray-500 hover:text-white"
-                        title="Kill Terminal"
-                      >
-                        <X className="w-2.5 h-2.5" />
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
+        {/* ─── 4. Integrated Multi-Tab PTY Bash Drawer ───────────────── */}
+        <EditorTerminalDrawer
+          connId={activeConnId}
+          showTerminal={showTerminal}
+          terminals={terminals}
+          activeTermId={activeTermId}
+          currentWorkingDir={currentWorkingDir}
+          tabInstances={tabInstances}
+          onSelectTerminal={setActiveTermId}
+          onAddTerminal={addNewTerminal}
+          onCloseTerminal={closeTerminal}
+          onHideTerminal={() => setShowTerminal(false)}
+          onContextMenu={handleTerminalContextMenu}
+          onCopySuccess={() => {
+            setCopiedNotice(true);
+            setTimeout(() => setCopiedNotice(false), 2000);
+          }}
+        />
 
-              {/* Add Bash Terminal Button */}
-              <button
-                onClick={() => addNewTerminal()}
-                className="p-1 rounded text-gray-400 hover:text-white hover:bg-white/10 ml-1"
-                title="New Bash Terminal in Current Folder"
-              >
-                <Plus className="w-3.5 h-3.5 text-emerald-400" />
-              </button>
-            </div>
+        {/* ─── 5. Bottom Enterprise Status Bar ───────────────────────── */}
+        <EditorStatusBar
+          isGitRepo={isGitRepo}
+          currentBranch={currentBranch}
+          onOpenGit={() => { setActiveSidebarTab('git'); setSidebarOpen(true); fetchGitData(); }}
+          activePath={activeFile?.remotePath || selectedFolder || projectRoot}
+          loadingAction={loadingAction}
+          fileSize={activeFile?.fileSize}
+          eol={activeFile?.eol || detectLineEnding(activeFile?.content || '')}
+          cursorPos={cursorPos}
+          onGoToLine={() => editorRef.current?.trigger('keyboard', 'editor.action.gotoLine', null)}
+          tabSize={tabSize}
+          onCycleTabSize={() => setTabSize(prev => (prev === 2 ? 4 : prev === 4 ? 8 : 2))}
+          wordWrap={wordWrap}
+          onToggleWordWrap={() => setWordWrap(w => (w === 'on' ? 'off' : 'on'))}
+          suggestionsEnabled={suggestionsEnabled}
+          onToggleSuggestions={() => {
+            setSuggestionsEnabled(v => {
+              const next = !v;
+              showEditorToast(`Smart Suggestions ${next ? 'Enabled' : 'Disabled'}`);
+              return next;
+            });
+          }}
+          validationIssues={activeValidationIssues}
+          onRevealIssueLine={revealEditorLine}
+          activeFileState={activeFile ? {
+            id: activeFile.id,
+            isReadOnly: activeFile.isReadOnly,
+            requiresSudo: activeFile.requiresSudo,
+            isModified: activeFile.isModified,
+            language: activeFile.language,
+          } : undefined}
+          onRecheckPermissions={handleRecheckPermissions}
+          autoSaveEnabled={autoSaveEnabled}
+          autoSaveStatus={autoSaveStatus}
+          onToggleAutoSave={() => {
+            setAutoSaveEnabled(prev => {
+              const next = !prev;
+              localStorage.setItem('sshdesktop_editor_autosave', String(next));
+              showEditorToast(`Auto-Save ${next ? 'enabled' : 'disabled'}`);
+              return next;
+            });
+          }}
+          onOpenLanguagePicker={() => setIsLanguagePickerOpen(true)}
+          showTerminal={showTerminal}
+          onToggleTerminal={() => setShowTerminal(prev => !prev)}
+          terminalCount={terminals.length}
+        />
 
-            {/* Terminal Controls */}
-            <div className="flex items-center space-x-2 shrink-0 ml-2">
-              <span className="text-[10px] text-gray-400 font-mono bg-white/5 px-2 py-0.5 rounded truncate max-w-xs">
-                📁 {currentWorkingDir}
-              </span>
-              <button
-                onClick={() => {
-                  const inst = tabInstances.current.get(activeTermId);
-                  if (inst) {
-                    inst.term.clear();
-                    const bytes = Array.from(new TextEncoder().encode('clear\r'));
-                    terminalWrite(activeTermId, bytes).catch(() => {});
-                  }
-                }}
-                className="p-1 text-gray-400 hover:text-amber-400 hover:bg-white/5 rounded transition-colors"
-                title="Clear Terminal Screen (clear)"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-              </button>
-              <button
-                onClick={() => closeTerminal(activeTermId)}
-                className="p-1 text-gray-400 hover:text-rose-400 hover:bg-white/5 rounded"
-                title="Kill Current Terminal"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
-              <button
-                onClick={() => setShowTerminal(false)}
-                className="p-1 text-gray-400 hover:text-white hover:bg-white/5 rounded"
-                title="Close Terminal Panel (Ctrl+`)"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-
-          {/* Terminal Canvas */}
-          <div className="flex-1 overflow-hidden relative bg-[#11111b]">
-            {terminals.map(term => {
-              const isActive = term.id === activeTermId;
-              return (
-                <div
-                  key={term.id}
-                  style={{ display: isActive ? 'block' : 'none' }}
-                  className="w-full h-full p-2"
-                  onContextMenu={(e) => handleTerminalContextMenu(e, term.id)}
-                  ref={el => {
-                    if (el) {
-                      terminalContainers.current.set(term.id, el);
-                      mountPtyTerminal(term.id, term.folder, el);
+        {/* Unsaved / Conflict Diff Modal */}
+        <EditorDiffModal
+          isOpen={Boolean(diffModalState?.isOpen)}
+          title={diffModalState?.title || ''}
+          subtitle={diffModalState?.subtitle}
+          language={diffModalState?.language || 'plaintext'}
+          theme={editorTheme}
+          original={diffModalState?.original || ''}
+          modified={diffModalState?.modified || ''}
+          isConflict={diffModalState?.isConflict}
+          onClose={() => setDiffModalState(null)}
+          onKeepOriginal={async () => {
+            if (!diffModalState?.tabId) {
+              setDiffModalState(null);
+              return;
+            }
+            const target = files.find(f => f.id === diffModalState.tabId);
+            if (!target) {
+              setDiffModalState(null);
+              return;
+            }
+            const nextHash = await computeContentSha256Hex(diffModalState.original);
+            syncExternalContentToMonaco(target.remotePath, diffModalState.original);
+            setFiles(prev => {
+              const next = prev.map(f =>
+                f.id === target.id
+                  ? {
+                      ...f,
+                      content: diffModalState.original,
+                      originalContent: diffModalState.original,
+                      isModified: false,
+                      initialHash: nextHash ?? f.initialHash,
                     }
-                  }}
-                />
+                  : f
               );
-            })}
-          </div>
-        </div>
-
-        {/* ─── 5. VS Code Bottom Status Bar ────────────────────────────── */}
-        <div className="h-6 bg-[#14141e] border-t border-white/[0.08] px-3 flex items-center justify-between text-[11px] font-mono text-gray-400 shrink-0 select-none">
-          <div className="flex items-center space-x-3 truncate">
-            {isGitRepo ? (
-              <button
-                onClick={() => { setActiveSidebarTab('git'); setSidebarOpen(true); fetchGitData(); }}
-                className="flex items-center gap-1 text-blue-400 hover:underline"
-              >
-                <GitBranch className="w-3 h-3" />
-                <span>{currentBranch}</span>
-              </button>
-            ) : (
-              <span className="text-gray-500 flex items-center gap-1">
-                <GitBranch className="w-3 h-3" />
-                <span>No Git Repo</span>
-              </span>
-            )}
-            <span className="text-gray-400 truncate max-w-xs">
-              SFTP: {activeFile?.remotePath || selectedFolder || projectRoot}
-            </span>
-            {loadingAction && (
-              <span className="text-blue-400 flex items-center gap-1 animate-pulse">
-                <RefreshCw className="w-2.5 h-2.5 animate-spin" />
-                <span>{loadingAction}</span>
-              </span>
-            )}
-          </div>
-
-          <div className="flex items-center space-x-3.5">
-            {activeFile?.fileSize !== undefined && activeFile.fileSize > 0 && (
-              <span title="File Size">
-                {activeFile.fileSize < 1024
-                  ? `${activeFile.fileSize} B`
-                  : activeFile.fileSize < 1024 * 1024
-                  ? `${(activeFile.fileSize / 1024).toFixed(1)} KB`
-                  : `${(activeFile.fileSize / (1024 * 1024)).toFixed(1)} MB`}
-              </span>
-            )}
-            <span title="Character Encoding">UTF-8</span>
-            <span title="End of Line Sequence">LF</span>
-            <span>Ln {cursorPos.line}, Col {cursorPos.col}</span>
-            <span>Spaces: {tabSize}</span>
-            <span>Font: {fontSize}px</span>
-            <span>Wrap: {wordWrap.toUpperCase()}</span>
-            {/* Permission State Indicator */}
-            {activeFile && (
-              activeFile.isReadOnly ? (
-                <button
-                  onClick={() => handleRecheckPermissions(activeFile.id)}
-                  className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold text-amber-400 bg-amber-500/10 border border-amber-500/30 hover:bg-amber-500/20 transition-all cursor-pointer"
-                  title="File is Read-Only (no write permission). Click to re-check write permissions."
-                >
-                  <Lock className="w-2.5 h-2.5" />
-                  <span>Read-Only</span>
-                </button>
-              ) : activeFile.requiresSudo ? (
-                <button
-                  onClick={() => handleRecheckPermissions(activeFile.id)}
-                  className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold text-indigo-300 bg-indigo-500/15 border border-indigo-500/30 hover:bg-indigo-500/25 transition-all cursor-pointer"
-                  title="System file editable with sudo privileges. Click to re-check permissions."
-                >
-                  <ShieldCheck className="w-2.5 h-2.5 text-indigo-400" />
-                  <span>Writable (Sudo)</span>
-                </button>
-              ) : (
-                <span
-                  className="flex items-center gap-1 text-[10px] text-gray-400 font-sans"
-                  title="File is writable"
-                >
-                  <Unlock className="w-2.5 h-2.5 text-emerald-400" />
-                  <span>Writable</span>
-                </span>
-              )
-            )}
-
-            {/* Auto-Save Toggle & Live Status */}
-            <button
-              onClick={() => {
-                setAutoSaveEnabled(prev => {
-                  const next = !prev;
-                  localStorage.setItem('sshdesktop_editor_autosave', String(next));
-                  showEditorToast(`Auto-Save ${next ? 'enabled' : 'disabled'}`);
-                  return next;
-                });
-              }}
-              className={`flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans transition-all cursor-pointer ${
-                autoSaveEnabled
-                  ? autoSaveStatus === 'saving'
-                    ? 'text-cyan-400 bg-cyan-500/15 border border-cyan-500/30 font-medium'
-                    : autoSaveStatus === 'saved'
-                    ? 'text-emerald-400 bg-emerald-500/15 border border-emerald-500/30 font-medium'
-                    : 'text-emerald-400 hover:bg-white/5 border border-emerald-500/20'
-                  : 'text-gray-500 hover:text-gray-300 hover:bg-white/5 border border-transparent'
-              }`}
-              title={autoSaveEnabled ? 'Auto-Save is ON. Click to toggle.' : 'Auto-Save is OFF. Click to toggle.'}
-            >
-              {autoSaveStatus === 'saving' ? (
-                <RefreshCw className="w-2.5 h-2.5 animate-spin text-cyan-400" />
-              ) : (
-                <Zap className={`w-2.5 h-2.5 ${autoSaveEnabled ? 'text-amber-400 fill-amber-400' : 'text-gray-500'}`} />
-              )}
-              <span>
-                {autoSaveStatus === 'saving'
-                  ? 'Auto-saving...'
-                  : autoSaveStatus === 'saved'
-                  ? 'Auto-saved'
-                  : autoSaveEnabled
-                  ? 'Auto-Save: ON'
-                  : 'Auto-Save: OFF'}
-              </span>
-            </button>
-
-            {/* Language Mode Selector Button */}
-            <button
-              onClick={() => setIsLanguagePickerOpen(true)}
-              className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-sans font-medium text-blue-400 hover:text-white hover:bg-blue-600/25 transition-all border border-blue-500/20 hover:border-blue-400/50 cursor-pointer shadow-sm group select-none"
-              title="Select Language Mode (Change syntax highlighting) [Ctrl+K M]"
-            >
-              <Code2 className="w-3 h-3 text-blue-400 group-hover:scale-110 transition-transform" />
-              <span className="truncate max-w-[140px]">
-                {getLanguageDisplayName(activeFile?.language || 'plaintext')}
-              </span>
-              <ChevronDown className="w-2.5 h-2.5 text-blue-400/60 group-hover:text-blue-300 transition-colors" />
-            </button>
-            <span className={activeFile?.isModified ? 'text-amber-400 font-semibold' : 'text-emerald-400'}>
-              {activeFile?.isModified ? '● Modified' : '✓ Clean'}
-            </span>
-            <button
-              onClick={() => setShowTerminal(prev => !prev)}
-              className="text-gray-400 hover:text-white flex items-center gap-1"
-            >
-              <TerminalIcon className="w-3 h-3" />
-              <span>Terminal ({terminals.length})</span>
-            </button>
-          </div>
-        </div>
+              filesRef.current = next;
+              return next;
+            });
+            setDiffModalState(null);
+            showEditorToast(`Reloaded server version of ${target.name}`);
+          }}
+          onOverwriteWithLocal={async () => {
+            if (!diffModalState?.tabId) {
+              setDiffModalState(null);
+              return;
+            }
+            const target = files.find(f => f.id === diffModalState.tabId);
+            setDiffModalState(null);
+            if (target) {
+              await commitSaveTab(target, true);
+            }
+          }}
+        />
       </div>
 
       {/* ─── 6. Context Menu on File Tree Items ──────────────────────── */}
@@ -4142,31 +4682,38 @@ export default function CodeEditor() {
             {treeContextMenu.item.name}
           </div>
 
-          {treeContextMenu.item.isDir && (
-            <>
-              <button
-                onClick={() => {
-                  openCreateDialog('file', treeContextMenu.item!.path);
-                  setTreeContextMenu(prev => ({ ...prev, visible: false }));
-                }}
-                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-600 hover:text-white text-left transition-colors"
-              >
-                <FilePlus className="w-3.5 h-3.5 text-blue-400" />
-                <span>New File Here</span>
-              </button>
-              <button
-                onClick={() => {
-                  openCreateDialog('folder', treeContextMenu.item!.path);
-                  setTreeContextMenu(prev => ({ ...prev, visible: false }));
-                }}
-                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-600 hover:text-white text-left transition-colors"
-              >
-                <FolderPlus className="w-3.5 h-3.5 text-amber-400" />
-                <span>New Folder Here</span>
-              </button>
-              <div className="h-px bg-white/10 my-1" />
-            </>
-          )}
+          {(() => {
+            const targetCreateDir = treeContextMenu.item!.isDir
+              ? treeContextMenu.item!.path
+              : (treeContextMenu.item!.path.substring(0, treeContextMenu.item!.path.lastIndexOf('/')) || '/');
+            return (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    openCreateDialog('file', targetCreateDir);
+                    setTreeContextMenu(prev => ({ ...prev, visible: false }));
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-600 hover:text-white text-left transition-colors cursor-pointer"
+                >
+                  <FilePlus className="w-3.5 h-3.5 text-blue-400" />
+                  <span>New File Here</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    openCreateDialog('folder', targetCreateDir);
+                    setTreeContextMenu(prev => ({ ...prev, visible: false }));
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-600 hover:text-white text-left transition-colors cursor-pointer"
+                >
+                  <FolderPlus className="w-3.5 h-3.5 text-amber-400" />
+                  <span>New Folder Here</span>
+                </button>
+                <div className="h-px bg-white/10 my-1" />
+              </>
+            );
+          })()}
 
           {/* Copy & Cut */}
           <button
@@ -4220,7 +4767,7 @@ export default function CodeEditor() {
             }}
             className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-600 hover:text-white text-left transition-colors"
           >
-            <TerminalIcon className="w-3.5 h-3.5 text-emerald-400" />
+            <TerminalSquare className="w-3.5 h-3.5 text-emerald-400" />
             <span>Open in Terminal Here</span>
           </button>
 
@@ -4387,6 +4934,15 @@ export default function CodeEditor() {
                 >
                   Close Tabs to the Right
                 </button>
+                <button
+                  onClick={() => {
+                    handleCloseSavedTabs();
+                    setTabContextMenu(prev => ({ ...prev, visible: false }));
+                  }}
+                  className="w-full px-3 py-1.5 hover:bg-blue-600 hover:text-white text-left"
+                >
+                  Close Saved Tabs
+                </button>
                 <div className="h-px bg-white/10 my-1" />
                 <button
                   onClick={() => {
@@ -4405,33 +4961,36 @@ export default function CodeEditor() {
 
       {/* ─── 8. Unsaved File Close Confirmation Modal ───────────────── */}
       {closeConfirmTab && (
-        <PortalModal isOpen={!!closeConfirmTab} onClose={() => setCloseConfirmTab(null)}>
+        <PortalModal isOpen={!!closeConfirmTab} onClose={() => setCloseConfirmTab(null)} contentClassName="w-full max-w-sm">
           <div className="w-full max-w-sm bg-[#181825] border border-white/15 rounded-2xl shadow-2xl p-5 text-center animate-in zoom-in-95 duration-150">
             <div className="w-12 h-12 rounded-full bg-amber-500/20 text-amber-400 flex items-center justify-center mx-auto mb-3">
               <AlertTriangle className="w-6 h-6" />
             </div>
             <h3 className="text-sm font-bold text-white mb-1">
-              Do you want to save the changes you made to "{closeConfirmTab.name}"?
+              Do you want to save the changes you made to &quot;{closeConfirmTab.name}&quot;?
             </h3>
             <p className="text-xs text-gray-400 mb-5">
               Your changes will be lost if you close without saving.
             </p>
             <div className="flex flex-col sm:flex-row gap-2 justify-center">
               <button
+                type="button"
                 onClick={handleConfirmSaveAndClose}
-                className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-sm transition-all"
+                className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-sm transition-all cursor-pointer"
               >
                 Save
               </button>
               <button
+                type="button"
                 onClick={() => performCloseTab(closeConfirmTab.id)}
-                className="px-4 py-2 rounded-xl bg-white/10 hover:bg-rose-600 hover:text-white text-gray-300 text-xs font-semibold transition-all"
+                className="px-4 py-2 rounded-xl bg-white/10 hover:bg-rose-600 hover:text-white text-gray-300 text-xs font-semibold transition-all cursor-pointer"
               >
-                Don't Save
+                Don&apos;t Save
               </button>
               <button
+                type="button"
                 onClick={() => setCloseConfirmTab(null)}
-                className="px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-400 text-xs font-semibold transition-all"
+                className="px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-400 text-xs font-semibold transition-all cursor-pointer"
               >
                 Cancel
               </button>
@@ -4442,7 +5001,7 @@ export default function CodeEditor() {
 
       {/* ─── 9. Unsaved Application Window Close Alert Modal ─────────── */}
       {showAppCloseAlert && (
-        <PortalModal isOpen={showAppCloseAlert} onClose={() => setShowAppCloseAlert(false)}>
+        <PortalModal isOpen={showAppCloseAlert} onClose={() => setShowAppCloseAlert(false)} contentClassName="w-full max-w-md">
           <div className="w-full max-w-md bg-[#181825] border border-amber-500/30 rounded-2xl shadow-2xl p-6 text-center animate-in zoom-in-95 duration-150">
             <div className="w-14 h-14 rounded-full bg-amber-500/20 text-amber-400 flex items-center justify-center mx-auto mb-4">
               <AlertTriangle className="w-7 h-7" />
@@ -4460,6 +5019,7 @@ export default function CodeEditor() {
             </div>
             <div className="flex flex-col sm:flex-row gap-2 justify-center">
               <button
+                type="button"
                 onClick={async () => {
                   const allSaved = await handleSaveAll();
                   if (allSaved) {
@@ -4471,11 +5031,12 @@ export default function CodeEditor() {
                     setShowAppCloseAlert(false);
                   }
                 }}
-                className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-md"
+                className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-md cursor-pointer"
               >
-                Save All & Close
+                Save All &amp; Close
               </button>
               <button
+                type="button"
                 onClick={() => {
                   const editorWin = windows.find(w => w.appId === 'editor');
                   if (editorWin) {
@@ -4484,13 +5045,14 @@ export default function CodeEditor() {
                   }
                   setShowAppCloseAlert(false);
                 }}
-                className="px-4 py-2 rounded-xl bg-rose-600/80 hover:bg-rose-600 text-white text-xs font-semibold shadow-md"
+                className="px-4 py-2 rounded-xl bg-rose-600/80 hover:bg-rose-600 text-white text-xs font-semibold shadow-md cursor-pointer"
               >
-                Discard & Close
+                Discard &amp; Close
               </button>
               <button
+                type="button"
                 onClick={() => setShowAppCloseAlert(false)}
-                className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-gray-300 text-xs font-semibold"
+                className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-gray-300 text-xs font-semibold cursor-pointer"
               >
                 Cancel
               </button>
@@ -4501,17 +5063,48 @@ export default function CodeEditor() {
 
       {/* ─── 10. New File / Folder Modal (Errors Shown Inside Modal) ─── */}
       {showCreateModal && (
-        <PortalModal isOpen={!!showCreateModal} onClose={() => setShowCreateModal(null)}>
-          <div className="w-full max-w-sm bg-[#181825] border border-white/15 rounded-2xl shadow-2xl p-5 animate-in zoom-in-95 duration-150">
-            <div className="flex items-center space-x-2 mb-3">
-              {showCreateModal === 'folder' ? (
-                <FolderPlus className="w-5 h-5 text-amber-400" />
-              ) : (
-                <FilePlus className="w-5 h-5 text-blue-400" />
-              )}
-              <h3 className="text-sm font-bold text-white">
-                Create New {showCreateModal === 'folder' ? 'Folder' : 'File'}
-              </h3>
+        <PortalModal isOpen={!!showCreateModal} onClose={() => !modalSubmitting && setShowCreateModal(null)} contentClassName="w-full max-w-sm">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              handleConfirmCreate();
+            }}
+            className="w-full max-w-sm bg-[#181825] border border-white/15 rounded-2xl shadow-2xl p-5 animate-in zoom-in-95 duration-150"
+          >
+            <div className="flex items-center justify-between gap-2 mb-3">
+              <div className="flex items-center space-x-2">
+                {showCreateModal === 'folder' ? (
+                  <FolderPlus className="w-5 h-5 text-amber-400" />
+                ) : (
+                  <FilePlus className="w-5 h-5 text-blue-400" />
+                )}
+                <h3 className="text-sm font-bold text-white">
+                  Create New {showCreateModal === 'folder' ? 'Folder' : 'File'}
+                </h3>
+              </div>
+              <div className="inline-flex items-center rounded-lg bg-[#11111b] p-0.5 border border-white/10 text-[10px] font-semibold">
+                <button
+                  type="button"
+                  disabled={modalSubmitting}
+                  onClick={() => setShowCreateModal('file')}
+                  className={`px-2 py-0.5 rounded-md transition-colors cursor-pointer ${
+                    showCreateModal === 'file' ? 'bg-blue-600 text-white' : 'text-gray-400 hover:text-white'
+                  }`}
+                >
+                  File
+                </button>
+                <button
+                  type="button"
+                  disabled={modalSubmitting}
+                  onClick={() => setShowCreateModal('folder')}
+                  className={`px-2 py-0.5 rounded-md transition-colors cursor-pointer ${
+                    showCreateModal === 'folder' ? 'bg-amber-600 text-white' : 'text-gray-400 hover:text-white'
+                  }`}
+                >
+                  Folder
+                </button>
+              </div>
             </div>
             <p className="text-xs text-gray-400 mb-2 truncate">
               In: <strong className="text-gray-200 font-mono">{createTargetFolder}</strong>
@@ -4527,35 +5120,50 @@ export default function CodeEditor() {
             <input
               type="text"
               autoFocus
+              disabled={modalSubmitting}
               value={newItemName}
               onChange={e => setNewItemName(e.target.value)}
-              onKeyDown={e => e.key === 'Enter' && handleConfirmCreate()}
+              onKeyDown={e => {
+                if (e.key === 'Enter') {
+                  e.stopPropagation();
+                }
+              }}
               placeholder={showCreateModal === 'folder' ? 'e.g. components' : 'e.g. server.py, index.html'}
-              className="w-full bg-[#11111b] border border-white/10 rounded-lg px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-blue-500 mb-4"
+              className="w-full bg-[#11111b] border border-white/10 rounded-lg px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-blue-500 mb-4 disabled:opacity-60"
             />
             <div className="flex justify-end space-x-2">
               <button
+                type="button"
+                disabled={modalSubmitting}
                 onClick={() => setShowCreateModal(null)}
-                className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-gray-400 text-xs"
+                className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-gray-400 text-xs cursor-pointer disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
-                onClick={handleConfirmCreate}
-                disabled={!newItemName.trim()}
-                className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-semibold"
+                type="submit"
+                disabled={modalSubmitting || !newItemName.trim()}
+                className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
               >
-                Create
+                {modalSubmitting && <RefreshCw className="w-3 h-3 animate-spin" />}
+                <span>{modalSubmitting ? 'Creating...' : 'Create'}</span>
               </button>
             </div>
-          </div>
+          </form>
         </PortalModal>
       )}
 
       {/* ─── 11. Rename Modal (Errors Shown Inside Modal) ───────────── */}
       {showRenameModal && (
-        <PortalModal isOpen={!!showRenameModal} onClose={() => setShowRenameModal(null)}>
-          <div className="w-full max-w-sm bg-[#181825] border border-white/15 rounded-2xl shadow-2xl p-5 animate-in zoom-in-95 duration-150">
+        <PortalModal isOpen={!!showRenameModal} onClose={() => !modalSubmitting && setShowRenameModal(null)} contentClassName="w-full max-w-sm">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              handleConfirmRename();
+            }}
+            className="w-full max-w-sm bg-[#181825] border border-white/15 rounded-2xl shadow-2xl p-5 animate-in zoom-in-95 duration-150"
+          >
             <h3 className="text-sm font-bold text-white mb-2">Rename Item</h3>
             <p className="text-xs text-gray-400 mb-2 truncate font-mono">{showRenameModal.path}</p>
 
@@ -4569,34 +5177,49 @@ export default function CodeEditor() {
             <input
               type="text"
               autoFocus
+              disabled={modalSubmitting}
               value={renameNewName}
               onChange={e => setRenameNewName(e.target.value)}
-              onKeyDown={e => e.key === 'Enter' && handleConfirmRename()}
-              className="w-full bg-[#11111b] border border-white/10 rounded-lg px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-blue-500 mb-4"
+              onKeyDown={e => {
+                if (e.key === 'Enter') {
+                  e.stopPropagation();
+                }
+              }}
+              className="w-full bg-[#11111b] border border-white/10 rounded-lg px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-blue-500 mb-4 disabled:opacity-60"
             />
             <div className="flex justify-end space-x-2">
               <button
+                type="button"
+                disabled={modalSubmitting}
                 onClick={() => setShowRenameModal(null)}
-                className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-gray-400 text-xs"
+                className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-gray-400 text-xs cursor-pointer disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
-                onClick={handleConfirmRename}
-                disabled={!renameNewName.trim()}
-                className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-semibold"
+                type="submit"
+                disabled={modalSubmitting || !renameNewName.trim()}
+                className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
               >
-                Rename
+                {modalSubmitting && <RefreshCw className="w-3 h-3 animate-spin" />}
+                <span>{modalSubmitting ? 'Renaming...' : 'Rename'}</span>
               </button>
             </div>
-          </div>
+          </form>
         </PortalModal>
       )}
 
       {/* ─── 12. Delete Modal (Errors Shown Inside Modal) ───────────── */}
       {showDeleteModal && (
-        <PortalModal isOpen={!!showDeleteModal} onClose={() => setShowDeleteModal(null)}>
-          <div className="w-full max-w-sm bg-[#181825] border border-rose-500/20 rounded-2xl shadow-2xl p-5 text-center animate-in zoom-in-95 duration-150">
+        <PortalModal isOpen={!!showDeleteModal} onClose={() => !modalSubmitting && setShowDeleteModal(null)} contentClassName="w-full max-w-sm">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              handleConfirmDelete();
+            }}
+            className="w-full max-w-sm bg-[#181825] border border-rose-500/20 rounded-2xl shadow-2xl p-5 text-center animate-in zoom-in-95 duration-150"
+          >
             <div className="w-12 h-12 rounded-full bg-rose-500/20 text-rose-400 flex items-center justify-center mx-auto mb-3">
               <Trash2 className="w-6 h-6" />
             </div>
@@ -4620,19 +5243,24 @@ export default function CodeEditor() {
             <p className="text-xs text-gray-500 mb-4">This operation cannot be undone on the remote server.</p>
             <div className="flex justify-center space-x-2">
               <button
+                type="button"
+                disabled={modalSubmitting}
                 onClick={() => setShowDeleteModal(null)}
-                className="px-4 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-gray-400 text-xs"
+                className="px-4 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-gray-400 text-xs cursor-pointer disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
-                onClick={handleConfirmDelete}
-                className="px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold"
+                type="submit"
+                autoFocus
+                disabled={modalSubmitting}
+                className="px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
               >
-                Delete Permanently
+                {modalSubmitting && <RefreshCw className="w-3 h-3 animate-spin" />}
+                <span>{modalSubmitting ? 'Deleting...' : 'Delete Permanently'}</span>
               </button>
             </div>
-          </div>
+          </form>
         </PortalModal>
       )}
 
@@ -4662,98 +5290,144 @@ export default function CodeEditor() {
       )}
 
       {/* ─── 14. Quick Open File Modal (Ctrl+P) ─────────────────────── */}
-      {showQuickOpen && (
-        <PortalModal isOpen={showQuickOpen} onClose={() => setShowQuickOpen(false)} className="!items-start pt-20">
-          <div className="w-full max-w-md bg-[#181825] border border-white/15 rounded-xl shadow-2xl p-3 animate-in zoom-in-95 duration-100">
-            <div className="flex items-center space-x-2 pb-2 border-b border-white/10">
-              <FileSearch className="w-4 h-4 text-gray-400 shrink-0" />
-              <input
-                type="text"
-                autoFocus
-                placeholder="Search file by name to open..."
-                value={quickOpenFilter}
-                onChange={e => setQuickOpenFilter(e.target.value)}
-                className="w-full bg-transparent border-none text-xs text-white font-mono focus:outline-none"
-              />
-              <span className="text-[10px] text-gray-500 font-mono">ESC</span>
-            </div>
-            <div className="max-h-64 overflow-y-auto pt-2 space-y-1">
-              {(() => {
-                const map = new Map<string, { path: string; name: string; tag: string }>();
-                // 1. Open files
-                for (const f of files) {
-                  map.set(f.remotePath, { path: f.remotePath, name: f.name, tag: 'Open' });
-                }
-                // 2. Recent files
-                for (const rf of recentFiles) {
-                  if (!map.has(rf)) {
-                    map.set(rf, { path: rf, name: rf.split('/').filter(Boolean).pop() || rf, tag: 'Recent' });
-                  }
-                }
-                // 3. Workspace tree files
-                for (const it of visibleItems) {
-                  if (!it.isDir && !map.has(it.path)) {
-                    map.set(it.path, { path: it.path, name: it.name, tag: 'Workspace' });
-                  }
-                }
-                const q = quickOpenFilter.toLowerCase().trim();
-                const matched = Array.from(map.values()).filter(item =>
-                  !q || item.name.toLowerCase().includes(q) || item.path.toLowerCase().includes(q)
-                );
+      {showQuickOpen && (() => {
+        const map = new Map<string, { path: string; name: string; tag: string }>();
+        for (const f of files) {
+          map.set(f.remotePath, { path: f.remotePath, name: f.name, tag: 'Open' });
+        }
+        for (const rf of recentFiles) {
+          if (!map.has(rf)) {
+            map.set(rf, { path: rf, name: rf.split('/').filter(Boolean).pop() || rf, tag: 'Recent' });
+          }
+        }
+        for (const it of visibleItems) {
+          if (!it.isDir && !map.has(it.path)) {
+            map.set(it.path, { path: it.path, name: it.name, tag: 'Workspace' });
+          }
+        }
+        const q = quickOpenFilter.toLowerCase().trim();
+        const matched = Array.from(map.values()).filter(item =>
+          !q || item.name.toLowerCase().includes(q) || item.path.toLowerCase().includes(q)
+        );
+        const activeIdx = matched.length > 0 ? Math.min(quickOpenSelectedIdx, matched.length - 1) : 0;
 
-                if (matched.length === 0) {
-                  return <div className="text-gray-500 text-center py-4 text-xs font-mono">No matching files found</div>;
-                }
-
-                return matched.map(item => (
-                  <div
-                    key={item.path}
-                    onClick={() => { openPathInEditor(item.path); setShowQuickOpen(false); }}
-                    className="p-2 rounded bg-white/[0.03] hover:bg-blue-600/20 cursor-pointer flex items-center justify-between text-xs font-mono group"
-                  >
-                    <div className="flex items-center space-x-2 truncate">
-                      <FileCode className="w-3.5 h-3.5 text-blue-400 shrink-0" />
-                      <span className="text-white font-semibold truncate">{item.name}</span>
-                      <span className="text-[10px] text-gray-500 truncate">{item.path}</span>
+        return (
+          <PortalModal isOpen={showQuickOpen} onClose={() => setShowQuickOpen(false)} className="!items-start pt-20" contentClassName="w-full max-w-md">
+            <div className="w-full max-w-md bg-[#181825] border border-white/15 rounded-xl shadow-2xl p-3 animate-in zoom-in-95 duration-100">
+              <div className="flex items-center space-x-2 pb-2 border-b border-white/10">
+                <FileSearch className="w-4 h-4 text-gray-400 shrink-0" />
+                <input
+                  type="text"
+                  autoFocus
+                  placeholder="Search file by name to open..."
+                  value={quickOpenFilter}
+                  onChange={e => {
+                    setQuickOpenFilter(e.target.value);
+                    setQuickOpenSelectedIdx(0);
+                  }}
+                  onKeyDown={e => {
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setQuickOpenSelectedIdx(prev => (matched.length > 0 ? (prev + 1) % matched.length : 0));
+                    } else if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setQuickOpenSelectedIdx(prev => (matched.length > 0 ? (prev - 1 + matched.length) % matched.length : 0));
+                    } else if (e.key === 'Enter' && matched[activeIdx]) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      openPathInEditor(matched[activeIdx].path);
+                      setShowQuickOpen(false);
+                    }
+                  }}
+                  className="w-full bg-transparent border-none text-xs text-white font-mono focus:outline-none"
+                />
+                <span className="text-[10px] text-gray-500 font-mono">ESC</span>
+              </div>
+              <div className="max-h-64 overflow-y-auto pt-2 space-y-1">
+                {matched.length === 0 ? (
+                  <div className="text-gray-500 text-center py-4 text-xs font-mono">No matching files found</div>
+                ) : (
+                  matched.map((item, idx) => (
+                    <div
+                      key={item.path}
+                      onMouseEnter={() => setQuickOpenSelectedIdx(idx)}
+                      onClick={() => { openPathInEditor(item.path); setShowQuickOpen(false); }}
+                      className={`p-2 rounded cursor-pointer flex items-center justify-between text-xs font-mono group ${
+                        idx === activeIdx ? 'bg-blue-600/25 border border-blue-500/40' : 'bg-white/[0.03] hover:bg-blue-600/20 border border-transparent'
+                      }`}
+                    >
+                      <div className="flex items-center space-x-2 truncate">
+                        <FileCode className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+                        <span className="text-white font-semibold truncate">{item.name}</span>
+                        <span className="text-[10px] text-gray-500 truncate">{item.path}</span>
+                      </div>
+                      <div className="flex items-center space-x-2 shrink-0">
+                        <span className="text-[9px] px-1.5 py-0.5 rounded bg-white/5 text-gray-400 font-sans group-hover:text-white">
+                          {item.tag}
+                        </span>
+                        <ArrowRight className="w-3 h-3 text-gray-500 shrink-0" />
+                      </div>
                     </div>
-                    <div className="flex items-center space-x-2 shrink-0">
-                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-white/5 text-gray-400 font-sans group-hover:text-white">
-                        {item.tag}
-                      </span>
-                      <ArrowRight className="w-3 h-3 text-gray-500 shrink-0" />
-                    </div>
-                  </div>
-                ));
-              })()}
+                  ))
+                )}
+              </div>
             </div>
-          </div>
-        </PortalModal>
-      )}
+          </PortalModal>
+        );
+      })()}
 
       {/* ─── 15. VS Code Command Palette Modal (F1 / Ctrl+Shift+P) ──── */}
-      {showCommandPalette && (
-        <PortalModal isOpen={showCommandPalette} onClose={() => setShowCommandPalette(false)} className="!items-start pt-20">
-          <div className="w-full max-w-lg bg-[#181825] border border-white/15 rounded-xl shadow-2xl p-3 animate-in zoom-in-95 duration-100">
-            <div className="flex items-center space-x-2 pb-2 border-b border-white/10">
-              <Command className="w-4 h-4 text-blue-400 shrink-0" />
-              <input
-                type="text"
-                autoFocus
-                placeholder="Type a command to run..."
-                value={paletteFilter}
-                onChange={e => setPaletteFilter(e.target.value)}
-                className="w-full bg-transparent border-none text-xs text-white font-mono focus:outline-none"
-              />
-              <span className="text-[10px] text-gray-500 font-mono">ESC</span>
-            </div>
-            <div className="max-h-64 overflow-y-auto pt-2 space-y-1">
-              {commandsList
-                .filter(c => c.title.toLowerCase().includes(paletteFilter.toLowerCase()))
-                .map((cmd, idx) => (
+      {showCommandPalette && (() => {
+        const filteredCommands = commandsList.filter(c =>
+          c.title.toLowerCase().includes(paletteFilter.toLowerCase())
+        );
+        const activeIdx = filteredCommands.length > 0 ? Math.min(paletteSelectedIdx, filteredCommands.length - 1) : 0;
+
+        return (
+          <PortalModal isOpen={showCommandPalette} onClose={() => setShowCommandPalette(false)} className="!items-start pt-20" contentClassName="w-full max-w-lg">
+            <div className="w-full max-w-lg bg-[#181825] border border-white/15 rounded-xl shadow-2xl p-3 animate-in zoom-in-95 duration-100">
+              <div className="flex items-center space-x-2 pb-2 border-b border-white/10">
+                <Command className="w-4 h-4 text-blue-400 shrink-0" />
+                <input
+                  type="text"
+                  autoFocus
+                  placeholder="Type a command to run..."
+                  value={paletteFilter}
+                  onChange={e => {
+                    setPaletteFilter(e.target.value);
+                    setPaletteSelectedIdx(0);
+                  }}
+                  onKeyDown={e => {
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setPaletteSelectedIdx(prev => (filteredCommands.length > 0 ? (prev + 1) % filteredCommands.length : 0));
+                    } else if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setPaletteSelectedIdx(prev => (filteredCommands.length > 0 ? (prev - 1 + filteredCommands.length) % filteredCommands.length : 0));
+                    } else if (e.key === 'Enter' && filteredCommands[activeIdx]) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      filteredCommands[activeIdx].action();
+                      setShowCommandPalette(false);
+                    }
+                  }}
+                  className="w-full bg-transparent border-none text-xs text-white font-mono focus:outline-none"
+                />
+                <span className="text-[10px] text-gray-500 font-mono">ESC</span>
+              </div>
+              <div className="max-h-64 overflow-y-auto pt-2 space-y-1">
+                {filteredCommands.map((cmd, idx) => (
                   <div
                     key={idx}
+                    onMouseEnter={() => setPaletteSelectedIdx(idx)}
                     onClick={() => { cmd.action(); setShowCommandPalette(false); }}
-                    className="p-2 rounded bg-white/[0.03] hover:bg-blue-600/20 cursor-pointer flex items-center justify-between text-xs font-mono"
+                    className={`p-2 rounded cursor-pointer flex items-center justify-between text-xs font-mono ${
+                      idx === activeIdx ? 'bg-blue-600/25 border border-blue-500/40' : 'bg-white/[0.03] hover:bg-blue-600/20 border border-transparent'
+                    }`}
                   >
                     <span className="text-gray-200">{cmd.title}</span>
                     {cmd.shortcut && (
@@ -4761,14 +5435,15 @@ export default function CodeEditor() {
                     )}
                   </div>
                 ))}
+              </div>
             </div>
-          </div>
-        </PortalModal>
-      )}
+          </PortalModal>
+        );
+      })()}
 
       {/* ─── 16. Permission Denied Alert Dialog ─────────────────────── */}
       {permissionAlert && (
-        <PortalModal isOpen={!!permissionAlert} onClose={() => setPermissionAlert(null)}>
+        <PortalModal isOpen={!!permissionAlert} onClose={() => setPermissionAlert(null)} contentClassName="w-full max-w-md">
           <div 
             className="bg-[#181a28] border border-rose-500/30 rounded-2xl max-w-md w-full shadow-2xl p-5 text-gray-200 flex flex-col space-y-4"
           >
@@ -4792,6 +5467,7 @@ export default function CodeEditor() {
             </div>
             <div className="flex justify-end pt-2 border-t border-white/10">
               <button
+                type="button"
                 onClick={() => setPermissionAlert(null)}
                 className="px-4 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold shadow-lg transition-colors cursor-pointer"
               >

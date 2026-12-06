@@ -7,6 +7,11 @@ import {
   UNIFIED_COMMAND_CONTRACT,
   type AppErrorCode,
 } from './ipc-contract';
+import {
+  SSH_KEY_TAURI_FILTERS,
+  isPublicKeyFilename,
+  validateSshKeyUpload,
+} from './ssh-key-utils';
 export { SshDesktopError, parseAppError, UNIFIED_COMMAND_CONTRACT, type AppErrorCode };
 
 export function isTauri(): boolean {
@@ -61,6 +66,12 @@ export function clearStoredSession(): void {
     sessionStorage.removeItem(LEGACY_AUTH_STORAGE_KEY);
     localStorage.removeItem(LEGACY_AUTH_STORAGE_KEY);
   } catch {}
+}
+
+let lastWebSessionAuthenticatedAt = 0;
+
+export function markWebSessionAuthenticated(): void {
+  lastWebSessionAuthenticatedAt = Date.now();
 }
 
 // ----------------- Closed Connections Tracking -----------------
@@ -123,16 +134,23 @@ export function handleBridgeErrorEvents(cmd: string, args: Record<string, any>, 
     errMsg.includes('Socket closed') ||
     errMsg.includes('transport error');
 
+  const isCommandTimeout =
+    typedErr.code === 'TIMEOUT' ||
+    /^Command '.+' timed out after \d+ms/i.test(errMsg);
+
   // Do NOT trigger global disconnect alert when:
   // 1. It is a connection test (ssh_test_connection)
   // 2. It is an intentional disconnect or store deletion
   // 3. It is an initial connection attempt (ssh_connect)
   // 4. The error is simply that no connection exists for this ID (e.g. un-connected fleet node)
+  // 5. It is an aborted/cancelled request or an individual slow app command client timeout
   const isNotDropEvent =
     cmd === 'ssh_test_connection' ||
     cmd === 'ssh_disconnect' ||
     cmd === 'store_delete_connection' ||
     cmd === 'ssh_connect' ||
+    typedErr.code === 'CANCELLED' ||
+    isCommandTimeout ||
     errMsg.includes('No active SSH connection') ||
     errMsg.includes('Please connect to a server first');
 
@@ -192,6 +210,7 @@ export async function safeInvoke<T>(
   }
 
   // Web / Node.js Backend Mode (e.g. running via node server.js on port 2222 or web preview)
+  const requestStartedAt = Date.now();
   const controller = new AbortController();
   const onExternalAbort = () => controller.abort();
   options?.signal?.addEventListener('abort', onExternalAbort, { once: true });
@@ -211,11 +230,15 @@ export async function safeInvoke<T>(
     });
 
     if (res.status === 401) {
-      clearStoredSession();
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('sshdesktop-session-expired', {
-          detail: { reason: 'Your session has expired (1 hour limit). Please sign in again.' }
-        }));
+      const isPublicAuth = cmd === 'auth_login' || cmd === 'auth_get_status';
+      const supersededByFreshLogin = requestStartedAt < lastWebSessionAuthenticatedAt;
+      if (!isPublicAuth && !supersededByFreshLogin) {
+        clearStoredSession();
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('sshdesktop-session-expired', {
+            detail: { reason: 'Your session has expired (1 hour limit). Please sign in again.' }
+          }));
+        }
       }
       throw parseAppError('SESSION_EXPIRED: Your session has expired (1 hour limit). Please sign in again.', cmd, 401);
     }
@@ -240,11 +263,11 @@ export async function safeInvoke<T>(
     const typedErr = timedOut
       ? new SshDesktopError('TIMEOUT', `Command '${cmd}' timed out after ${effectiveTimeoutMs}ms.`, cmd)
       : parseAppError(err, cmd);
-    console.error(`[SSH Desktop Web IPC] Command '${cmd}' failed:`, typedErr);
-    handleBridgeErrorEvents(cmd, args, typedErr);
     if (typedErr.code === 'CANCELLED') {
       throw typedErr;
     }
+    console.error(`[SSH Desktop Web IPC] Command '${cmd}' failed:`, typedErr);
+    handleBridgeErrorEvents(cmd, args, typedErr);
     const isReadOnlyFallback =
       cmd.endsWith('_list') ||
       cmd.endsWith('_get') ||
@@ -908,9 +931,9 @@ export async function networkBandwidthStats(connId: string): Promise<NetworkBand
   });
 }
 
-export async function packageList(connId: string): Promise<any[]> {
+export async function packageList(connId: string, options?: SafeInvokeOptions): Promise<any[]> {
   try {
-    return await safeInvoke<any[]>('package_list', { connId }, []);
+    return await safeInvoke<any[]>('package_list', { connId }, [], options);
   } catch {
     return [];
   }
@@ -932,17 +955,17 @@ export async function packageUpdate(connId: string): Promise<string> {
   return safeInvoke<string>('package_update', { connId }, 'Updated');
 }
 
-export async function packageUpgradable(connId: string): Promise<any[]> {
+export async function packageUpgradable(connId: string, options?: SafeInvokeOptions): Promise<any[]> {
   try {
-    return await safeInvoke<any[]>('package_upgradable', { connId }, []);
+    return await safeInvoke<any[]>('package_upgradable', { connId }, [], options);
   } catch {
     return [];
   }
 }
 
-export async function packageSearch(connId: string, query: string): Promise<any[]> {
+export async function packageSearch(connId: string, query: string, options?: SafeInvokeOptions): Promise<any[]> {
   try {
-    return await safeInvoke<any[]>('package_search', { connId, query }, []);
+    return await safeInvoke<any[]>('package_search', { connId, query }, [], options);
   } catch {
     return [];
   }
@@ -1483,14 +1506,21 @@ export async function pickKeyFile(): Promise<string | null> {
       const selected = await open({
         multiple: false,
         directory: false,
-        filters: [
-          {
-            name: 'PEM Private Key (*.pem)',
-            extensions: ['pem']
-          }
-        ]
+        filters: SSH_KEY_TAURI_FILTERS
       });
       if (selected && typeof selected === 'string') {
+        if (isPublicKeyFilename(selected)) {
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('sshdesktop:notify', {
+              detail: {
+                title: 'Public Key Selected',
+                message: 'Selected file is a .pub public key. Please select the matching private key file (e.g. id_ed25519, id_rsa, *.pem, *.key, or *.ppk).',
+                type: 'warning'
+              }
+            }));
+          }
+          return null;
+        }
         return selected;
       }
     } catch (e) {
@@ -1499,11 +1529,11 @@ export async function pickKeyFile(): Promise<string | null> {
   }
 
   // Web Browser mode: Open standard browser file selector dialog
-  // Strict PEM only & Zero disk writes: Kept in memory only
+  // Omit accept filter so extensionless OpenSSH keys (id_ed25519, id_rsa) stay selectable on macOS/Linux;
+  // validate strictly by file size and cryptographic private key header in memory (zero server disk writes).
   return new Promise<string | null>((resolve) => {
     const input = document.createElement('input');
     input.type = 'file';
-    input.accept = '.pem';
     input.style.position = 'fixed';
     input.style.left = '-9999px';
     input.style.top = '-9999px';
@@ -1531,12 +1561,12 @@ export async function pickKeyFile(): Promise<string | null> {
         return;
       }
 
-      if (!file.name.toLowerCase().endsWith('.pem')) {
+      if (isPublicKeyFilename(file.name)) {
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('sshdesktop:notify', {
             detail: {
-              title: 'Invalid Key Format',
-              message: 'Only .pem private key files are supported. Please select a valid .pem key.',
+              title: 'Public Key Selected',
+              message: `"${file.name}" is a public key (.pub). Select the matching private key file (e.g. id_ed25519, id_rsa, *.pem, or *.key).`,
               type: 'warning'
             }
           }));
@@ -1553,10 +1583,31 @@ export async function pickKeyFile(): Promise<string | null> {
       // Strictly in-memory: NEVER write or upload key to server disk!
       const reader = new FileReader();
       reader.onload = (e) => {
-        const text = ((e.target?.result as string) || '').trim();
+        const rawText = (e.target?.result as string) || '';
+        const validation = validateSshKeyUpload(file.name, rawText, {
+          mode: isTauri() ? 'desktop' : 'web',
+          fileSizeBytes: file.size
+        });
+        if (!validation.valid) {
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('sshdesktop:notify', {
+              detail: {
+                title: validation.title,
+                message: validation.error,
+                type: 'warning'
+              }
+            }));
+          }
+          if (!resolved) {
+            resolved = true;
+            resolve(null);
+          }
+          cleanup();
+          return;
+        }
         if (!resolved) {
           resolved = true;
-          resolve(text);
+          resolve(validation.normalizedContent);
         }
         cleanup();
       };
@@ -2036,7 +2087,7 @@ export async function openExternalUrl(
     url.includes('0.0.0.0') ||
     /^(https?:\/\/)?(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)/.test(url);
 
-  if (forceGateway || isLocalOrPrivate) {
+  if (forceGateway === true || (forceGateway === undefined && isLocalOrPrivate)) {
     const proxiedUrl = getProxiedBrowserUrl(url, connId);
     window.open(proxiedUrl, '_blank');
     return;
@@ -2169,7 +2220,7 @@ export async function authGetStatus(): Promise<AuthStatusResponse> {
 }
 
 export async function authLogin(username: string, password: string, totpCode?: string): Promise<AuthActionResult> {
-  return safeInvoke<AuthActionResult>('auth_login', {
+  const res = await safeInvoke<AuthActionResult>('auth_login', {
     username,
     password,
     totpCode: totpCode || undefined,
@@ -2180,6 +2231,10 @@ export async function authLogin(username: string, password: string, totpCode?: s
     username,
     message: 'Authentication unavailable',
   });
+  if (res?.success) {
+    markWebSessionAuthenticated();
+  }
+  return res;
 }
 
 export async function authTotpSetup(): Promise<TotpSetupResponse> {
@@ -2494,6 +2549,7 @@ export interface SessionRecordingMeta {
   host: string;
   bytes: number;
   created_at: string;
+  storage_path?: string;
 }
 
 export async function teamList(): Promise<TeamMember[]> {
@@ -2563,20 +2619,24 @@ export async function approvalDecide(
   return safeInvoke<CommandApprovalRecord | null>('approval_decide', { id, decision }, null);
 }
 
-export async function recordingsList(): Promise<SessionRecordingMeta[]> {
-  return safeInvoke<SessionRecordingMeta[]>('recordings_list', {}, []);
+export async function recordingsList(connId?: string): Promise<SessionRecordingMeta[]> {
+  return safeInvoke<SessionRecordingMeta[]>('recordings_list', {
+    ...(connId ? { connId, conn_id: connId } : {}),
+  }, []);
 }
 
 export async function recordingsSave(
   title: string,
   host: string,
   contentCast: string,
+  connId?: string,
 ): Promise<SessionRecordingMeta> {
   return safeInvoke<SessionRecordingMeta>('recordings_save', {
     title,
     host,
     contentCast,
     content_cast: contentCast,
+    ...(connId ? { connId, conn_id: connId } : {}),
   }, {
     id: '',
     title,
@@ -2586,12 +2646,18 @@ export async function recordingsSave(
   });
 }
 
-export async function recordingsGet(id: string): Promise<string> {
-  return safeInvoke<string>('recordings_get', { id }, '');
+export async function recordingsGet(id: string, connId?: string): Promise<string> {
+  return safeInvoke<string>('recordings_get', {
+    id,
+    ...(connId ? { connId, conn_id: connId } : {}),
+  }, '');
 }
 
-export async function recordingsDelete(id: string): Promise<boolean> {
-  return safeInvoke<boolean>('recordings_delete', { id }, true);
+export async function recordingsDelete(id: string, connId?: string): Promise<boolean> {
+  return safeInvoke<boolean>('recordings_delete', {
+    id,
+    ...(connId ? { connId, conn_id: connId } : {}),
+  }, true);
 }
 
 export async function sshRotateServerKey(

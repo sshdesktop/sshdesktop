@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { appAlert } from '../../../lib/app-dialog';
 import {
   Table,
   Play,
@@ -497,7 +498,7 @@ export const PostgresStudio: React.FC<PostgresStudioProps> = ({ profile, onDisco
     if (!selectedTable) return;
     const pkCol = structureCols.find(c => c.isPrimaryKey) || structureCols[0];
     if (!pkCol) {
-      alert('Cannot delete row: no primary key identified.');
+      appAlert('Cannot delete row: no primary key identified.');
       return;
     }
     const val = row[pkCol.name];
@@ -508,7 +509,7 @@ export const PostgresStudio: React.FC<PostgresStudioProps> = ({ profile, onDisco
       await dbExecuteQuery(profile.id, `DELETE FROM ${tblId} WHERE ${colId} = ${whereVal};`);
       loadTableDataGrid(selectedTable);
     } catch (e: any) {
-      alert(`Delete Error: ${e?.message || e}`);
+      appAlert(`Delete Error: ${e?.message || e}`);
     }
   };
 
@@ -517,7 +518,7 @@ export const PostgresStudio: React.FC<PostgresStudioProps> = ({ profile, onDisco
       await dbExecuteQuery(profile.id, `TRUNCATE TABLE ${escapeSqlIdentifier(tbl, 'postgresql')} CASCADE;`);
       loadTableDataGrid(tbl);
     } catch (e: any) {
-      alert(`Truncate Error: ${e?.message || e}`);
+      appAlert(`Truncate Error: ${e?.message || e}`);
     }
   };
 
@@ -527,7 +528,7 @@ export const PostgresStudio: React.FC<PostgresStudioProps> = ({ profile, onDisco
       loadPostgresSchema();
       if (selectedTable === tbl) setSelectedTable(null);
     } catch (e: any) {
-      alert(`Drop Table Error: ${e?.message || e}`);
+      appAlert(`Drop Table Error: ${e?.message || e}`);
     }
   };
 
@@ -548,7 +549,7 @@ export const PostgresStudio: React.FC<PostgresStudioProps> = ({ profile, onDisco
       loadPostgresSchema();
       if (selectedTable === name) setSelectedTable(null);
     } catch (e: any) {
-      alert(`Drop ${type} Error: ${e?.message || e}`);
+      appAlert(`Drop ${type} Error: ${e?.message || e}`);
     }
   };
 
@@ -556,7 +557,7 @@ export const PostgresStudio: React.FC<PostgresStudioProps> = ({ profile, onDisco
     try {
       const ddl = await dbGetObjectDefinition(profile.id, type, name, currentDb);
       if (!ddl || ddl.trim().length === 0) {
-        alert(`Server did not return live DDL for ${type} "${name}".`);
+        appAlert(`Server did not return live DDL for ${type} "${name}".`);
         return;
       }
 
@@ -576,7 +577,7 @@ export const PostgresStudio: React.FC<PostgresStudioProps> = ({ profile, onDisco
       setActiveTabId(newId);
       setActiveTab('editor');
     } catch (err: any) {
-      alert(`Failed to load definition for ${type} ${name}: ${err?.message || err}`);
+      appAlert(`Failed to load definition for ${type} ${name}: ${err?.message || err}`);
     }
   };
 
@@ -606,7 +607,7 @@ export const PostgresStudio: React.FC<PostgresStudioProps> = ({ profile, onDisco
       loadPostgresSchema();
       if (selectedTable === oldName) setSelectedTable(newName);
     } catch (e: any) {
-      alert(`Rename Table Error: ${e?.message || e}`);
+      appAlert(`Rename Table Error: ${e?.message || e}`);
     }
   };
 

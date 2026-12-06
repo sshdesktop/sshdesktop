@@ -10,6 +10,7 @@ process.env.SSHDESKTOP_DATA_DIR = tempDataDir;
 
 const {
   backendServer,
+  frontendServer,
   base32Decode,
   computeTotpAt,
 } = await import('../server.js');
@@ -18,7 +19,12 @@ await new Promise((resolve) => backendServer.listen(0, '127.0.0.1', resolve));
 const { port } = backendServer.address();
 const BASE = `http://127.0.0.1:${port}`;
 
+await new Promise((resolve) => frontendServer.listen(0, '127.0.0.1', resolve));
+const { port: frontendPort } = frontendServer.address();
+const FRONTEND_BASE = `http://127.0.0.1:${frontendPort}`;
+
 test.after(() => {
+  frontendServer.close();
   backendServer.close();
 });
 
@@ -138,10 +144,13 @@ test('HTTP Integration: Full admin login, HttpOnly cookie, TOTP 2FA, team RBAC, 
   const apDecided = await invokeHttp('approval_decide', { id: apReq.json.result.id, decision: 'approved' }, { cookie: adminCookie });
   assert.equal(apDecided.json.result.status, 'approved');
 
-  const savedCast = await invokeHttp('recordings_save', { title: 'Audit Test', host: 'prod-1', content_cast: '{"version":2}\n[0.1,"o","id\\r\\n"]\n' }, { cookie: adminCookie });
-  assert.equal(savedCast.status, 200);
-  const loadedCast = await invokeHttp('recordings_get', { id: savedCast.json.result.id }, { cookie: adminCookie });
-  assert.match(loadedCast.json.result, /"version":2/);
+  // Terminal .cast recordings fail closed when no SSH server is connected (must store on remote ~/.sshdesktop/recordings)
+  const listNoConn = await invokeHttp('recordings_list', { connId: 'missing-server' }, { cookie: adminCookie });
+  assert.equal(listNoConn.status, 200);
+  assert.deepEqual(listNoConn.json.result, []);
+  const saveNoConn = await invokeHttp('recordings_save', { title: 'Audit Test', host: 'prod-1', content_cast: '{"version":2}\n[0.1,"o","id\\r\\n"]\n' }, { cookie: adminCookie });
+  assert.notEqual(saveNoConn.status, 200);
+  assert.match(String(saveNoConn.json.error || ''), /No active SSH connection/i);
 
   // SIEM export in CEF, Syslog, and NDJSON formats
   const cefExport = await invokeHttp('audit_export_siem', { format: 'cef' }, { cookie: adminCookie });
@@ -164,4 +173,54 @@ test('HTTP Integration: Full admin login, HttpOnly cookie, TOTP 2FA, team RBAC, 
   const unknownCmd = await invokeHttp('nonexistent_cmd_xyz', {}, { cookie: adminCookie });
   assert.equal(unknownCmd.status, 400);
   assert.match(unknownCmd.json.error, /UNKNOWN_COMMAND/);
+});
+
+test('HTTP Integration: 1-hour session expiry clears stale cookies and allows clean re-login', async () => {
+  const staleCookie = 'sshdesktop_session=expired-tok-1h; __ssh_session=dead-gw-sess; __ssh_browser_gw=%2Fs%2Fdead-gw-sess';
+
+  // 1. Expired session on protected endpoint returns 401 and expires all stale cookies
+  const expiredCall = await invokeHttp('policy_get_mode', {}, { cookie: staleCookie });
+  assert.equal(expiredCall.status, 401);
+  assert.equal(expiredCall.json.code, 'SESSION_EXPIRED');
+  const expiredSetCookies = expiredCall.headers.getSetCookie();
+  assert.ok(expiredSetCookies.some((c) => c.startsWith('sshdesktop_session=;') && /Max-Age=0/i.test(c)));
+  assert.ok(expiredSetCookies.some((c) => c.startsWith('__ssh_browser_gw=;') && /Max-Age=0/i.test(c)));
+
+  // 2. auth_get_status with dead cookie clears stale session cookies cleanly
+  const statusRes = await invokeHttp('auth_get_status', {}, { cookie: staleCookie });
+  assert.equal(statusRes.status, 200);
+  assert.equal(statusRes.json.result.is_authenticated, false);
+  const statusCookies = statusRes.headers.getSetCookie();
+  assert.ok(statusCookies.some((c) => c.startsWith('sshdesktop_session=;') && /Max-Age=0/i.test(c)));
+  assert.ok(statusCookies.some((c) => c.startsWith('__ssh_browser_gw=;') && /Max-Age=0/i.test(c)));
+
+  // 3. Frontend root with stale __ssh_browser_gw cookie / gateway referer must not 302 redirect into a dead gateway
+  const rootRes = await fetch(`${FRONTEND_BASE}/`, {
+    redirect: 'manual',
+    headers: {
+      Cookie: staleCookie,
+      Referer: `${FRONTEND_BASE}/s/dead-gw-sess/index.html`,
+      'Sec-Fetch-Dest': 'iframe',
+    },
+  });
+  assert.notEqual(rootRes.status, 302);
+
+  // 4. Re-login succeeds even if browser still holds stale cookies, and replaces session cookie cleanly
+  const reloginRes = await invokeHttp(
+    'auth_login',
+    { username: 'auditor1', password: 'AuditorPassword!2026' },
+    { cookie: staleCookie },
+  );
+  assert.equal(reloginRes.status, 200);
+  assert.equal(reloginRes.json.result.success, true);
+  assert.equal(reloginRes.json.result.expires_in_seconds, 3600);
+  const reloginCookies = reloginRes.headers.getSetCookie();
+  const freshSessionCookie = reloginCookies.find((c) => c.startsWith('sshdesktop_session=') && !c.startsWith('sshdesktop_session=;'));
+  assert.ok(freshSessionCookie, 'Re-login must issue a fresh non-empty sshdesktop_session cookie');
+  assert.match(freshSessionCookie, /SameSite=Strict/i);
+  assert.ok(reloginCookies.some((c) => c.startsWith('__ssh_browser_gw=;') && /Max-Age=0/i.test(c)));
+
+  // 5. Protected command works immediately with the newly issued session cookie
+  const afterRelogin = await invokeHttp('policy_get_mode', {}, { cookie: freshSessionCookie.split(';')[0] });
+  assert.equal(afterRelogin.status, 200);
 });

@@ -10,8 +10,8 @@ body:
     id: version
     attributes:
       label: SSH Desktop Version / Commit
-      description: What version of SSH Desktop are you using? (e.g. v2.4.2, commit hash)
-      placeholder: "v2.4.2"
+      description: What version of SSH Desktop are you using? (e.g. v1.0.0, commit hash)
+      placeholder: "v1.0.0"
     validations:
       required: true
   - type: dropdown

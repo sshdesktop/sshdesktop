@@ -1178,10 +1178,10 @@ export default function TerminalApp() {
 
   const refreshRecordingsCount = useCallback(async () => {
     try {
-      const list = await recordingsList();
+      const list = await recordingsList(activeTabConnId);
       setRecordingsCount(Array.isArray(list) ? list.length : 0);
     } catch {}
-  }, []);
+  }, [activeTabConnId]);
 
   useEffect(() => {
     refreshRecordingsCount();
@@ -1210,7 +1210,8 @@ export default function TerminalApp() {
       return;
     }
     const currentTab = tabs.find((t) => t.id === activeTab);
-    const conn = connections.find((c) => c.id === (currentTab?.connId || activeConnectionId));
+    const targetConnId = currentTab?.connId || activeConnectionId;
+    const conn = connections.find((c) => c.id === targetConnId);
     const hostLabel = conn?.name || conn?.host || 'localhost';
     const header = JSON.stringify({
       version: 2,
@@ -1221,11 +1222,12 @@ export default function TerminalApp() {
     });
     const castContent = [header, ...rec.frames.map((f) => JSON.stringify(f))].join('\n') + '\n';
     try {
-      const saved = await recordingsSave(`SSH Session (${hostLabel})`, hostLabel, castContent);
+      const saved = await recordingsSave(`SSH Session (${hostLabel})`, hostLabel, castContent, targetConnId);
       const byteCount = saved?.bytes ?? castContent.length;
       const recId = saved?.id ? saved.id.slice(0, 8) : 'done';
-      inst?.term.writeln(`\r\n\x1b[32m[Session recording saved cleanly (${byteCount} bytes, id=${recId})]\x1b[0m`);
-      inst?.term.writeln(`\x1b[36m[Tip: Click 'Recordings' in the toolbar to play or export session recordings]\x1b[0m\r\n`);
+      const storageHint = saved?.storage_path ? ` at ${saved.storage_path}` : ' in ~/.sshdesktop/recordings';
+      inst?.term.writeln(`\r\n\x1b[32m[Session recording saved cleanly (${byteCount} bytes, id=${recId})${storageHint}]\x1b[0m`);
+      inst?.term.writeln(`\x1b[36m[Tip: Click 'Recordings' in the toolbar to play or export session recordings stored on this server]\x1b[0m\r\n`);
       refreshRecordingsCount();
       setShowRecordingsModal(true);
     } catch (err: any) {
@@ -2171,6 +2173,7 @@ export default function TerminalApp() {
       {/* Terminal Session Recordings Player & Audit Modal */}
       <TerminalRecordingsModal
         isOpen={showRecordingsModal}
+        connId={activeTabConnId}
         onClose={() => {
           setShowRecordingsModal(false);
           refreshRecordingsCount();

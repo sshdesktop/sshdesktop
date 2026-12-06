@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# SSH Desktop 2.0 - Linux Package Generator
+# SSH Desktop 1.0.0 - Linux Package Generator
 # Generates: .deb (Ubuntu/Debian), .rpm (Fedora/RHEL/Rocky), and .tar.gz (Portable)
 # ==============================================================================
 
@@ -8,11 +8,11 @@ set -e
 
 APP_NAME="ssh-desktop"
 APP_TITLE="SSH Desktop"
-VERSION="2.4.2"
+VERSION="1.0.0"
 ARCH="amd64"
 RPM_ARCH="x86_64"
 DESCRIPTION="SSH Desktop macOS Edition for Linux Remote Server Administration"
-HOMEPAGE="https://github.com/sshdesktop/sshdesktop"
+HOMEPAGE="https://sshdesktop.com"
 
 OUTPUT_DIR="$(pwd)/dist-packages"
 BUILD_ROOT="$(pwd)/target/linux-packages"
@@ -184,7 +184,7 @@ fi
 if command -v ufw >/dev/null 2>&1; then
   ufw allow 2222/tcp comment 'SSH Desktop' >/dev/null 2>&1 || true
 fi
-echo "🎉 SSH Desktop v2.4.0 installed! Run 'sshdesktop' or 'systemctl start sshdesktop'"
+echo "🎉 SSH Desktop v${VERSION} installed! Run 'sshdesktop' or 'systemctl start sshdesktop'"
 EOF
 chmod 755 "${DEB_DIR}/DEBIAN/postinst"
 
@@ -248,11 +248,11 @@ cp ${DEB_DIR}/etc/systemd/system/sshdesktop.service %{buildroot}/etc/systemd/sys
 chmod +x /usr/local/bin/sshdesktop
 systemctl daemon-reload 2>/dev/null || true
 firewall-cmd --permanent --add-port=2222/tcp 2>/dev/null && firewall-cmd --reload 2>/dev/null || true
-echo "🎉 SSH Desktop v2.4.0 installed! Run 'sshdesktop' or 'systemctl start sshdesktop'"
+echo "🎉 SSH Desktop v${VERSION} installed! Run 'sshdesktop' or 'systemctl start sshdesktop'"
 
 %changelog
-* Mon Oct 19 2026 SSH Desktop Team <support@sshdesktop.app> - 2.4.0-1
-- Release v2.4.0 with Port 2222 Architecture, API Studio, and OS Hub
+* Fri Dec 04 2026 SSH Desktop Team <support@sshdesktop.com> - 1.0.0-1
+- Initial v1.0.0 production release for https://sshdesktop.com
 EOF
 
 if command -v rpmbuild >/dev/null 2>&1; then

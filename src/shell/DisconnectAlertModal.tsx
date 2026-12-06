@@ -124,6 +124,7 @@ export default function DisconnectAlertModal() {
         keepalive_interval_sec: activeServer.keepalive_interval_sec,
         proxy_jump: activeServer.proxy_jump,
         tags: activeServer.tags || [],
+        tcp_only: true,
       });
       setProbeStatus(ok ? 'reachable' : 'unreachable');
     } catch {

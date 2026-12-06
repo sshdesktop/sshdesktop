@@ -341,7 +341,7 @@ jobs:
             --license Apache-2.0 \
             --maintainer "SSH Desktop Contributors" \
             --description "SSH Desktop standalone Linux server" \
-            --url "https://github.com/sshdesktop/sshdesktop" \
+            --url "https://sshdesktop.com" \
             --depends libc6 \
             --depends libstdc++6 \
             --depends libgcc-s1 \
@@ -370,7 +370,7 @@ jobs:
             --license Apache-2.0 \
             --maintainer "SSH Desktop Contributors" \
             --description "SSH Desktop standalone Linux server" \
-            --url "https://github.com/sshdesktop/sshdesktop" \
+            --url "https://sshdesktop.com" \
             --depends glibc \
             --depends libstdc++ \
             --depends libgcc \
@@ -413,13 +413,267 @@ jobs:
           retention-days: 7
 
   # ============================================================
-  # RELEASE: 10 DESKTOP + 4 SERVER = 14 INSTALLERS
+  # DOCKER: Hardened Multi-Arch Container (linux/amd64 + linux/arm64)
+  # ============================================================
+  docker-build:
+    name: Docker Image - ${{ matrix.arch }}
+    needs:
+      - verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            os: ubuntu-22.04
+          - arch: arm64
+            platform: linux/arm64
+            os: ubuntu-22.04-arm
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Resolve release version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./package.json').version")"
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          if [ -z "$VERSION" ] || [ "$VERSION" != "$TAG_VERSION" ]; then
+            echo "ERROR: package.json version ($VERSION) does not match tag ($TAG_VERSION)"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Check Docker Hub credentials
+        id: creds
+        shell: bash
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -n "${DOCKERHUB_USERNAME:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ]; then
+            echo "dockerhub_enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "dockerhub_enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Notice: DOCKERHUB_USERNAME / DOCKERHUB_TOKEN not configured; publishing to GHCR only."
+          fi
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Login to Docker Hub
+        if: steps.creds.outputs.dockerhub_enabled == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build container image for security scan
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: sshdesktop-scan:${{ matrix.arch }}
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            VCS_REF=${{ github.sha }}
+            BUILD_DATE=${{ steps.meta.outputs.build_date }}
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
+
+      - name: Smoke test hardened container runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="sshdesktop-scan:${{ matrix.arch }}"
+          docker run --rm --entrypoint /usr/bin/sshdesktop-server "$IMAGE" --version | grep -F "sshdesktop ${{ steps.meta.outputs.version }}"
+          RUNTIME_UID="$(docker run --rm --entrypoint /usr/bin/id "$IMAGE" -u)"
+          test "$RUNTIME_UID" = "10001"
+          echo "Verified non-root UID $RUNTIME_UID and CLI --version output."
+
+      - name: Run Trivy container vulnerability scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: sshdesktop-scan:${{ matrix.arch }}
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+
+      - name: Push GHCR architecture digest with SBOM and provenance
+        id: push_ghcr
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=ghcr.io/sshdesktop/sshdesktop,push-by-digest=true,name-canonical=true,push=true
+          provenance: mode=max
+          sbom: true
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            VCS_REF=${{ github.sha }}
+            BUILD_DATE=${{ steps.meta.outputs.build_date }}
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+
+      - name: Push Docker Hub architecture digest with SBOM and provenance
+        if: steps.creds.outputs.dockerhub_enabled == 'true'
+        id: push_hub
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=docker.io/sshdesktop/sshdesktop,push-by-digest=true,name-canonical=true,push=true
+          provenance: mode=max
+          sbom: true
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            VCS_REF=${{ github.sha }}
+            BUILD_DATE=${{ steps.meta.outputs.build_date }}
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+
+      - name: Export pushed image digests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p digests
+          printf '%s\n' "${{ steps.push_ghcr.outputs.digest }}" > "digests/ghcr-${{ matrix.arch }}.txt"
+          if [ "${{ steps.creds.outputs.dockerhub_enabled }}" = "true" ]; then
+            printf '%s\n' "${{ steps.push_hub.outputs.digest }}" > "digests/hub-${{ matrix.arch }}.txt"
+          fi
+
+      - name: Upload Docker image digests
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-digest-${{ matrix.arch }}
+          path: digests/*
+          if-no-files-found: error
+          retention-days: 7
+
+  docker-manifest:
+    name: Docker Multi-Arch Manifest
+    needs:
+      - docker-build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download Docker digests
+        uses: actions/download-artifact@v4
+        with:
+          path: digests
+          pattern: docker-digest-*
+          merge-multiple: true
+
+      - name: Check Docker Hub credentials
+        id: creds
+        shell: bash
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -n "${DOCKERHUB_USERNAME:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ] && [ -s digests/hub-amd64.txt ] && [ -s digests/hub-arm64.txt ]; then
+            echo "dockerhub_enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "dockerhub_enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Login to Docker Hub
+        if: steps.creds.outputs.dockerhub_enabled == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifests
+        shell: bash
+        env:
+          DOCKERHUB_ENABLED: ${{ steps.creds.outputs.dockerhub_enabled }}
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./package.json').version")"
+          CORE_VERSION="${VERSION%%-*}"
+          MINOR="${CORE_VERSION%.*}"
+          MAJOR="${CORE_VERSION%%.*}"
+
+          publish_manifest() {
+            local repo="$1"
+            local prefix="$2"
+            local amd64_digest arm64_digest
+            amd64_digest="$(tr -d '[:space:]' < "digests/${prefix}-amd64.txt")"
+            arm64_digest="$(tr -d '[:space:]' < "digests/${prefix}-arm64.txt")"
+
+            local tag_args=(
+              -t "${repo}:${VERSION}"
+              -t "${repo}:v${VERSION}"
+            )
+            if [ "$VERSION" = "$CORE_VERSION" ]; then
+              tag_args+=(
+                -t "${repo}:${MINOR}"
+                -t "${repo}:${MAJOR}"
+                -t "${repo}:latest"
+              )
+            fi
+
+            docker buildx imagetools create \
+              "${tag_args[@]}" \
+              "${repo}@${amd64_digest}" \
+              "${repo}@${arm64_digest}"
+            docker buildx imagetools inspect "${repo}:${VERSION}"
+          }
+
+          publish_manifest "ghcr.io/sshdesktop/sshdesktop" "ghcr"
+          if [ "$DOCKERHUB_ENABLED" = "true" ]; then
+            publish_manifest "docker.io/sshdesktop/sshdesktop" "hub"
+          fi
+
+  # ============================================================
+  # RELEASE: 10 DESKTOP + 4 SERVER = 14 INSTALLERS + DOCKER
   # ============================================================
   release:
     name: Publish SSH Desktop Release
     needs:
       - desktop
       - linux-server
+      - docker-manifest
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -574,14 +828,40 @@ jobs:
           echo ""
           echo "SHA256SUMS.txt generated successfully."
 
+      - name: Generate release notes header
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const tag = (process.env.GITHUB_REF_NAME || "").replace(/^v/, "");
+            const md = [
+              "### Docker Container Images (Multi-Arch `linux/amd64` & `linux/arm64`)",
+              "",
+              "```bash",
+              "# GitHub Container Registry",
+              `docker pull ghcr.io/sshdesktop/sshdesktop:${tag}`,
+              "",
+              "# Docker Hub",
+              `docker pull sshdesktop/sshdesktop:${tag}`,
+              "",
+              "# Quick Run (Port 2222 + Persistent Volume)",
+              `docker run -d --name sshdesktop --restart unless-stopped -p 2222:2222 -v sshdesktop_data:/var/lib/sshdesktop sshdesktop/sshdesktop:${tag}`,
+              "```",
+              ""
+            ].join("\n");
+            fs.writeFileSync("release-notes.md", md, "utf8");
+          '
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           name: SSH Desktop ${{ github.ref_name }}
           tag_name: ${{ github.ref_name }}
           files: release-files/*
+          body_path: release-notes.md
           draft: false
-          prerelease: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

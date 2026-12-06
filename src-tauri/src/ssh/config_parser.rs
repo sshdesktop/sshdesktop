@@ -390,9 +390,15 @@ pub async fn ssh_config_save_host(entry: SshConfigHost) -> Result<(), String> {
         return Err("Invalid SSH username.".into());
     }
     if entry.raw_identity_file.as_deref().or(entry.identity_file.as_deref())
-        .map(|v| v.trim().is_empty() || has_control(v)).unwrap_or(false)
+        .map(|v| {
+            let trimmed = v.trim();
+            trimmed.is_empty()
+                || has_control(v)
+                || trimmed.contains("PRIVATE KEY")
+                || trimmed.contains("PuTTY-User-Key-File")
+        }).unwrap_or(false)
     {
-        return Err("Invalid SSH identity file path.".into());
+        return Err("Invalid SSH identity file path (pass a key file path, not inline key content).".into());
     }
     if entry.proxy_jump.as_deref()
         .map(|v| {

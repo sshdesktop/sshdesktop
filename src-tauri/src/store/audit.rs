@@ -826,102 +826,223 @@ pub struct SessionRecordingMeta {
     pub host: String,
     pub bytes: usize,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_path: Option<String>,
 }
 
-fn recordings_dir() -> PathBuf {
-    let dir = get_sshdesktop_dir().join("recordings");
-    let _ = fs::create_dir_all(&dir);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+const REMOTE_REC_DIR_SHELL: &str =
+    r#"REC_HOME="${HOME:-$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6)}"; [ -n "$REC_HOME" ] || REC_HOME="/home/$(id -un)"; REC_DIR="${REC_HOME%/}/.sshdesktop/recordings""#;
+
+const REMOTE_BASE64_DECODE: &str =
+    "(if base64 -d </dev/null >/dev/null 2>&1; then base64 -d; else base64 -D; fi)";
+
+fn wrap_base64_utf8(text: &str) -> Vec<u8> {
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    let mut wrapped = String::with_capacity(encoded.len() + encoded.len() / 76 + 2);
+    for chunk in encoded.as_bytes().chunks(76) {
+        if !wrapped.is_empty() {
+            wrapped.push('\n');
+        }
+        wrapped.push_str(std::str::from_utf8(chunk).unwrap_or(""));
     }
-    dir
+    wrapped.into_bytes()
 }
 
-fn recordings_index_path() -> PathBuf {
-    recordings_dir().join("index.json")
+fn validate_recording_id(id: &str) -> Result<String, String> {
+    let clean = id.trim();
+    if clean.len() < 8
+        || clean.len() > 64
+        || !clean.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err("Invalid recording ID.".into());
+    }
+    Ok(clean.to_string())
+}
+
+fn resolve_recording_conn_id(state: &crate::AppState, conn_id: Option<String>) -> Option<String> {
+    let requested = conn_id.unwrap_or_default().trim().to_string();
+    let map = state.connections.lock();
+    if !requested.is_empty() && requested != "default" {
+        return map.get(&requested).filter(|c| c.connected).map(|c| c.id.clone());
+    }
+    if let Some(c) = map.get("default").filter(|c| c.connected) {
+        return Some(c.id.clone());
+    }
+    let connected: Vec<String> = map
+        .iter()
+        .filter(|(k, c)| k.as_str() != "default" && c.connected)
+        .map(|(_, c)| c.id.clone())
+        .collect();
+    if connected.len() == 1 {
+        Some(connected[0].clone())
+    } else {
+        None
+    }
+}
+
+async fn read_remote_recording_index(
+    state: &crate::AppState,
+    conn_id: &str,
+) -> Result<Vec<SessionRecordingMeta>, String> {
+    let cmd = format!(
+        "{}; if [ -f \"$REC_DIR/index.json\" ]; then cat -- \"$REC_DIR/index.json\"; else echo \"[]\"; fi",
+        REMOTE_REC_DIR_SHELL
+    );
+    let (stdout, code) = crate::ssh::exec::run_cmd(state, conn_id, &cmd).await;
+    if code != 0 {
+        return Err(if stdout.is_empty() {
+            "Failed to read remote recordings index.".into()
+        } else {
+            stdout
+        });
+    }
+    Ok(serde_json::from_str::<Vec<SessionRecordingMeta>>(stdout.trim()).unwrap_or_default())
+}
+
+async fn write_remote_recording_index(
+    state: &crate::AppState,
+    conn_id: &str,
+    index: &[SessionRecordingMeta],
+) -> Result<(), String> {
+    let json_text = serde_json::to_string_pretty(index).unwrap_or_else(|_| "[]".into());
+    let b64 = wrap_base64_utf8(&json_text);
+    let cmd = format!(
+        "{}; mkdir -p -- \"$REC_DIR\" && chmod 700 \"$REC_DIR\" 2>/dev/null || true; TMP_IDX=\"$REC_DIR/.index.json.tmp.$$\"; umask 077 && ({} > \"$TMP_IDX\" && mv -f -- \"$TMP_IDX\" \"$REC_DIR/index.json\") || {{ rm -f -- \"$TMP_IDX\"; exit 1; }}",
+        REMOTE_REC_DIR_SHELL, REMOTE_BASE64_DECODE
+    );
+    let (out, code) = crate::ssh::exec::run_cmd_with_stdin(state, conn_id, &cmd, &b64).await;
+    if code != 0 {
+        return Err(format!("Failed to update remote recordings index: {}", out));
+    }
+    Ok(())
 }
 
 #[tauri::command]
-pub async fn recordings_list() -> Result<Vec<SessionRecordingMeta>, String> {
-    let Ok(raw) = fs::read_to_string(recordings_index_path()) else {
+pub async fn recordings_list(
+    state: tauri::State<'_, crate::AppState>,
+    conn_id: Option<String>,
+) -> Result<Vec<SessionRecordingMeta>, String> {
+    let Some(target_conn_id) = resolve_recording_conn_id(&state, conn_id) else {
         return Ok(Vec::new());
     };
-    let mut list = serde_json::from_str::<Vec<SessionRecordingMeta>>(&raw).unwrap_or_default();
+    let Ok(mut list) = read_remote_recording_index(&state, &target_conn_id).await else {
+        return Ok(Vec::new());
+    };
     list.reverse();
     Ok(list)
 }
 
 #[tauri::command]
 pub async fn recordings_save(
+    state: tauri::State<'_, crate::AppState>,
     title: String,
     host: String,
     content_cast: String,
+    conn_id: Option<String>,
 ) -> Result<SessionRecordingMeta, String> {
-    if content_cast.len() > 10 * 1024 * 1024 {
-        return Err("Session recording exceeds 10 MiB limit.".into());
+    let target_conn_id = resolve_recording_conn_id(&state, conn_id)
+        .ok_or_else(|| "No active SSH connection. Connect to a server before saving terminal recordings.".to_string())?;
+    if content_cast.is_empty() || content_cast.len() > 10 * 1024 * 1024 {
+        return Err("Session recording empty or exceeds 10 MiB limit.".into());
     }
     let id = uuid::Uuid::new_v4().to_string();
-    let cast_path = recordings_dir().join(format!("{}.cast", id));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new()
-            .write(true).create_new(true).mode(0o600)
-            .open(&cast_path)
-            .map_err(|e| format!("Failed to save recording file: {}", e))?;
-        f.write_all(content_cast.as_bytes()).map_err(|e| e.to_string())?;
+    let cast_b64 = wrap_base64_utf8(&content_cast);
+    let save_cmd = format!(
+        "{}; mkdir -p -- \"$REC_DIR\" && chmod 700 \"$REC_DIR\" 2>/dev/null || true; CAST_FILE=\"$REC_DIR/{id}.cast\"; TMP_CAST=\"$REC_DIR/.{id}.cast.tmp.$$\"; umask 077 && ({} > \"$TMP_CAST\" && mv -f -- \"$TMP_CAST\" \"$CAST_FILE\") || {{ rm -f -- \"$TMP_CAST\"; exit 1; }}; printf \"%s\\n\" \"$CAST_FILE\"",
+        REMOTE_REC_DIR_SHELL,
+        REMOTE_BASE64_DECODE,
+        id = id
+    );
+    let (save_out, save_code) =
+        crate::ssh::exec::run_cmd_with_stdin(&state, &target_conn_id, &save_cmd, &cast_b64).await;
+    if save_code != 0 {
+        return Err(format!("Failed to save recording on remote server: {}", save_out));
     }
-    #[cfg(not(unix))]
-    {
-        fs::write(&cast_path, &content_cast).map_err(|e| format!("Failed to save recording file: {}", e))?;
-    }
+    let storage_path = save_out
+        .lines()
+        .last()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("~/.sshdesktop/recordings/{}.cast", id));
+
     let meta = SessionRecordingMeta {
         id: id.clone(),
         title: title.trim().chars().take(128).collect(),
         host: host.trim().chars().take(128).collect(),
         bytes: content_cast.len(),
         created_at: chrono::Utc::now().to_rfc3339(),
+        storage_path: Some(storage_path),
     };
-    let mut index = fs::read_to_string(recordings_index_path())
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<SessionRecordingMeta>>(&s).ok())
+    let mut index = read_remote_recording_index(&state, &target_conn_id)
+        .await
         .unwrap_or_default();
     index.push(meta.clone());
     if index.len() > 200 {
         index = index.split_off(index.len() - 200);
     }
-    let _ = fs::write(recordings_index_path(), serde_json::to_string_pretty(&index).unwrap_or_default());
-    append_audit_event("recordings_save", "desktop-user", &meta.host, "ok", Some(format!("id={} bytes={}", id, meta.bytes)));
+    write_remote_recording_index(&state, &target_conn_id, &index).await?;
+    append_audit_event(
+        "recordings_save",
+        "desktop-user",
+        &meta.host,
+        "ok",
+        Some(format!("id={} bytes={}", id, meta.bytes)),
+    );
     Ok(meta)
 }
 
 #[tauri::command]
-pub async fn recordings_get(id: String) -> Result<String, String> {
-    let clean_id = id.trim();
-    if clean_id.is_empty() || !clean_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-        return Err("Invalid recording ID.".into());
+pub async fn recordings_get(
+    state: tauri::State<'_, crate::AppState>,
+    id: String,
+    conn_id: Option<String>,
+) -> Result<String, String> {
+    let target_conn_id = resolve_recording_conn_id(&state, conn_id)
+        .ok_or_else(|| "No active SSH connection. Connect to the server that owns this recording.".to_string())?;
+    let clean_id = validate_recording_id(&id)?;
+    let get_cmd = format!(
+        "{}; CAST_FILE=\"$REC_DIR/{id}.cast\"; if [ ! -f \"$CAST_FILE\" ]; then exit 2; fi; cat -- \"$CAST_FILE\" 2>/dev/null",
+        REMOTE_REC_DIR_SHELL,
+        id = clean_id
+    );
+    let (stdout, code) = crate::ssh::exec::run_cmd(&state, &target_conn_id, &get_cmd).await;
+    if code == 2 {
+        return Err("Recording not found on connected server.".into());
     }
-    let path = recordings_dir().join(format!("{}.cast", clean_id));
-    fs::read_to_string(&path).map_err(|e| format!("Recording not found: {}", e))
+    if code != 0 {
+        return Err(if stdout.is_empty() {
+            "Failed to read recording from remote server.".into()
+        } else {
+            stdout
+        });
+    }
+    Ok(stdout)
 }
 
 #[tauri::command]
-pub async fn recordings_delete(id: String) -> Result<bool, String> {
-    let clean_id = id.trim();
-    if clean_id.is_empty() || !clean_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-        return Err("Invalid recording ID.".into());
+pub async fn recordings_delete(
+    state: tauri::State<'_, crate::AppState>,
+    id: String,
+    conn_id: Option<String>,
+) -> Result<bool, String> {
+    let target_conn_id = resolve_recording_conn_id(&state, conn_id)
+        .ok_or_else(|| "No active SSH connection. Connect to the server that owns this recording.".to_string())?;
+    let clean_id = validate_recording_id(&id)?;
+    let del_cmd = format!(
+        "{}; rm -f -- \"$REC_DIR/{id}.cast\"",
+        REMOTE_REC_DIR_SHELL,
+        id = clean_id
+    );
+    let (del_out, del_code) = crate::ssh::exec::run_cmd(&state, &target_conn_id, &del_cmd).await;
+    if del_code != 0 {
+        return Err(format!("Failed to delete recording on remote server: {}", del_out));
     }
-    let cast_path = recordings_dir().join(format!("{}.cast", clean_id));
-    let _ = fs::remove_file(cast_path);
-
-    let mut index: Vec<SessionRecordingMeta> = fs::read_to_string(recordings_index_path())
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
+    let mut index = read_remote_recording_index(&state, &target_conn_id)
+        .await
         .unwrap_or_default();
     index.retain(|r| r.id != clean_id);
-    let _ = fs::write(recordings_index_path(), serde_json::to_string_pretty(&index).unwrap_or_default());
+    write_remote_recording_index(&state, &target_conn_id, &index).await?;
     Ok(true)
 }
 

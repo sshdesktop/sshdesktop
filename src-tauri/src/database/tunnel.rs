@@ -182,6 +182,7 @@ pub async fn setup_ssh_tunnel(
              .arg("-P").arg(conn.config.port.to_string())
              .arg("-L").arg(format!("{}:{}:{}", local_port, target_host, target_port))
              .arg("-l").arg(&conn.config.username);
+            crate::ssh::connection::apply_plink_trusted_hostkeys(&mut c, &conn.config.host, conn.config.port);
             if let Some(ppk) = selected_key_path {
                 c.arg("-i").arg(ppk);
             }
@@ -195,6 +196,7 @@ pub async fn setup_ssh_tunnel(
     c.kill_on_drop(true);
             #[cfg(windows)]
             c.creation_flags(0x08000000); // CREATE_NO_WINDOW
+            crate::ssh::connection::apply_isolated_ssh_config(&mut c, conn.config.proxy_jump.as_deref());
             c.arg("-N")
              .arg("-p").arg(conn.config.port.to_string())
              .arg("-L").arg(format!("{}:{}:{}", local_port, target_host, target_port))

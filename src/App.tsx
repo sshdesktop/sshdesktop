@@ -1,12 +1,16 @@
 import React, { useEffect } from 'react';
 import { useConnectionStore, useWindowStore, useSettingsStore, useNotificationStore } from './lib/store';
-import { isTauri, storeSaveConnection, settingsGet, isConnectionClosed } from './lib/tauri-bridge';
+import { isTauri, storeSaveConnection, settingsGet, isConnectionClosed, markWebSessionAuthenticated } from './lib/tauri-bridge';
 import ConnectionScreen from './pages/ConnectionScreen';
 import Desktop from './shell/Desktop';
 import DisconnectAlertModal from './shell/DisconnectAlertModal';
 import AlertToastContainer from './components/AlertToastContainer';
 import NotificationCenterDrawer from './shell/NotificationCenterDrawer';
+import SoftwareUpdateModal from './components/SoftwareUpdateModal';
+import AppDialogModal from './components/AppDialogModal';
+import HostKeyVerifyModal from './components/HostKeyVerifyModal';
 import WebAuthGate, { isWebAuthenticated } from './shell/WebAuthGate';
+import { checkForUpdates } from './lib/update-checker';
 
 export default function App() {
   const isNative = isTauri();
@@ -21,18 +25,28 @@ export default function App() {
     }
   }, [isAuthenticated]);
 
+  const expireWebSession = React.useCallback(() => {
+    if (isTauri()) return;
+    setIsAuthenticated(false);
+    // Clear transient runtime SSH desktop/terminal state because backend destroyed session sockets on expiry
+    useConnectionStore.setState({ activeConnectionId: null, connectedServers: new Map() });
+  }, []);
+
+  const handleAuthenticated = React.useCallback(() => {
+    markWebSessionAuthenticated();
+    setIsAuthenticated(true);
+  }, []);
+
   // Automatically enforce session timeout for web mode (native desktop mode does not expire)
   useEffect(() => {
     const handleSessionExpired = () => {
-      if (!isTauri()) {
-        setIsAuthenticated(false);
-      }
+      expireWebSession();
     };
     window.addEventListener('sshdesktop-session-expired', handleSessionExpired);
 
     const interval = setInterval(() => {
       if (!isTauri() && !isWebAuthenticated()) {
-        setIsAuthenticated(false);
+        expireWebSession();
       }
     }, 15000);
 
@@ -40,27 +54,46 @@ export default function App() {
       window.removeEventListener('sshdesktop-session-expired', handleSessionExpired);
       clearInterval(interval);
     };
-  }, []);
+  }, [expireWebSession]);
   const activeConnectionId = useConnectionStore((state) => state.activeConnectionId);
   const theme = useSettingsStore((state) => state.theme);
   const launchingAppId = useWindowStore((state) => state.launchingAppId);
 
+  // Load persisted settings once authenticated (Tauri immediately, Web after login)
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    settingsGet()
+      .then((saved: any) => {
+        if (saved && typeof saved === 'object') {
+          useSettingsStore.getState().hydrateFromBackend(saved);
+        }
+      })
+      .catch(() => {});
+  }, [isAuthenticated]);
+
+  // Check for application updates every time SSH Desktop opens and display modal if newer version exists
+  const startupUpdateCheckedRef = React.useRef(false);
+  useEffect(() => {
+    if (!isAuthenticated || startupUpdateCheckedRef.current) return;
+    startupUpdateCheckedRef.current = true;
+    const timer = setTimeout(() => {
+      checkForUpdates(false)
+        .then((res) => {
+          if (res.hasUpdate && !res.isSnoozed && !res.isSkipped && res.manifest) {
+            window.dispatchEvent(
+              new CustomEvent('sshdesktop:open-update-modal', {
+                detail: { manifest: res.manifest },
+              })
+            );
+          }
+        })
+        .catch(() => {});
+    }, 1200);
+    return () => clearTimeout(timer);
+  }, [isAuthenticated]);
+
   // Sync connections to backend disk storage & auto-restore backend session on boot
   useEffect(() => {
-    // Auto-create & load settings from ~/.sshdesktop/settings.json
-    settingsGet().then((saved: any) => {
-      if (saved && typeof saved === 'object') {
-        const toUpdate: any = {};
-        if (saved.theme) toUpdate.theme = saved.theme;
-        if (saved.wallpaper) toUpdate.wallpaper = saved.wallpaper;
-        if (saved.dock_position) toUpdate.dockPosition = saved.dock_position;
-        if (saved.terminal_font_size) toUpdate.terminalFontSize = saved.terminal_font_size;
-        if (saved.editor_font_size) toUpdate.editorFontSize = saved.editor_font_size;
-        if (Object.keys(toUpdate).length > 0) {
-          useSettingsStore.getState().updateSettings(toUpdate);
-        }
-      }
-    }).catch(() => {});
     const { connections, activeConnectionId, connect } = useConnectionStore.getState();
     if (connections.length > 0) {
       for (const c of connections) {
@@ -284,12 +317,15 @@ export default function App() {
         return;
       }
 
-      // Intercept browser "Print" (Ctrl+P / Cmd+P)
+      // Intercept browser "Print" (Ctrl+P / Cmd+P) without blocking Code Editor Quick Open
       if (isCtrlOrMeta && key === 'p') {
         const target = e.target as HTMLElement | null;
         if (!target?.closest('.spotlight-search')) {
           e.preventDefault();
-          e.stopPropagation();
+          const isEditorFocused = Boolean(target?.closest('.code-editor, .monaco-editor'));
+          if (!isEditorFocused) {
+            e.stopPropagation();
+          }
         }
         return;
       }
@@ -314,7 +350,13 @@ export default function App() {
   const isLight = theme === 'light' || (theme === 'auto' && !window.matchMedia('(prefers-color-scheme: dark)').matches);
 
   if (!isAuthenticated) {
-    return <WebAuthGate onAuthenticated={() => setIsAuthenticated(true)} />;
+    return (
+      <>
+        <WebAuthGate onAuthenticated={handleAuthenticated} />
+        <AppDialogModal />
+        <HostKeyVerifyModal />
+      </>
+    );
   }
 
   return (
@@ -324,6 +366,9 @@ export default function App() {
         <DisconnectAlertModal />
         <AlertToastContainer />
         <NotificationCenterDrawer />
+        <SoftwareUpdateModal />
+        <AppDialogModal />
+        <HostKeyVerifyModal />
       </div>
     </div>
   );

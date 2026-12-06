@@ -262,17 +262,40 @@ export const ALL_LANGUAGES: LanguageDefinition[] = [
   {
     id: 'ini',
     label: 'INI / Config / Properties',
-    aliases: ['conf', 'cfg', 'properties', 'env', 'dotenv'],
-    extensions: ['.ini', '.cfg', '.conf', '.properties', '.env', '.env.example', '.env.local', '.env.production', '.editorconfig', '.gitconfig'],
-    filenames: ['.env', 'nginx.conf', 'apache2.conf', 'httpd.conf', '.editorconfig', '.gitconfig'],
+    aliases: ['conf', 'cfg', 'properties'],
+    extensions: ['.ini', '.cfg', '.conf', '.properties', '.editorconfig', '.gitconfig'],
+    filenames: ['apache2.conf', 'httpd.conf', '.editorconfig', '.gitconfig'],
     category: 'Data & Config',
   },
   {
-    id: 'ini',
+    id: 'toml',
     label: 'TOML',
-    aliases: ['toml', 'cargo', 'pyproject'],
+    aliases: ['cargo', 'pyproject'],
     extensions: ['.toml'],
-    filenames: ['Cargo.toml', 'pyproject.toml'],
+    filenames: ['Cargo.toml', 'pyproject.toml', 'poetry.lock'],
+    category: 'Data & Config',
+  },
+  {
+    id: 'dotenv',
+    label: 'Environment (.env)',
+    aliases: ['env', 'dotenv'],
+    extensions: ['.env', '.env.example', '.env.local', '.env.production', '.env.development'],
+    filenames: ['.env', '.env.example', '.env.local', '.env.production'],
+    category: 'Data & Config',
+  },
+  {
+    id: 'nginx',
+    label: 'Nginx Config',
+    aliases: ['ngx'],
+    extensions: ['.nginx'],
+    filenames: ['nginx.conf'],
+    category: 'Data & Config',
+  },
+  {
+    id: 'systemd',
+    label: 'Systemd Unit',
+    aliases: ['service', 'unit'],
+    extensions: ['.service', '.socket', '.timer', '.mount', '.target', '.path'],
     category: 'Data & Config',
   },
   {
@@ -484,6 +507,7 @@ export function detectLanguage(filename: string): string {
   if (!filename) return 'plaintext';
 
   // Extract basename (handle paths like /etc/nginx/nginx.conf)
+  const normPath = filename.replace(/\\/g, '/').toLowerCase();
   const base = filename.split('/').pop()?.split('\\').pop() || filename;
   const lowerBase = base.toLowerCase();
 
@@ -494,11 +518,14 @@ export function detectLanguage(filename: string): string {
     }
   }
 
-  // 2. Specific well-known Linux / Server filenames
-  if (lowerBase === 'dockerfile' || lowerBase.startsWith('dockerfile.')) return 'dockerfile';
+  // 2. Specific well-known Linux / Server filenames & paths
+  if (lowerBase === 'dockerfile' || lowerBase.startsWith('dockerfile.') || lowerBase === 'containerfile') return 'dockerfile';
   if (lowerBase === 'makefile' || lowerBase === 'gnumakefile') return 'shell';
-  if (lowerBase.startsWith('.env')) return 'ini';
+  if (lowerBase === '.env' || lowerBase.startsWith('.env.')) return 'dotenv';
   if (lowerBase === '.gitignore' || lowerBase === '.npmignore' || lowerBase === '.dockerignore') return 'shell';
+  if (lowerBase === 'nginx.conf' || (normPath.includes('/nginx/') && lowerBase.endsWith('.conf'))) return 'nginx';
+  if (/\.(service|socket|timer|mount|target|path)$/.test(lowerBase)) return 'systemd';
+  if (lowerBase.endsWith('.toml')) return 'toml';
   if (lowerBase.endsWith('.conf') || lowerBase.endsWith('.cfg') || lowerBase.endsWith('.ini')) return 'ini';
   if (lowerBase === 'cargo.lock' || lowerBase === 'package-lock.json') return 'json';
 
@@ -580,4 +607,45 @@ export function searchLanguages(query: string): LanguageDefinition[] {
   results.sort((a, b) => b.score - a.score || a.lang.label.localeCompare(b.lang.label));
 
   return results.map(r => r.lang);
+}
+
+// ─── Monaco Helper Utilities ──────────────────────────────────────────
+const WORKER_LANGUAGES = new Set([
+  'typescript',
+  'javascript',
+  'css',
+  'scss',
+  'less',
+  'html',
+  'json',
+]);
+
+export function supportsBuiltInWorker(languageId: string): boolean {
+  return WORKER_LANGUAGES.has((languageId || '').toLowerCase());
+}
+
+export function getLanguageCommentPrefix(languageId: string): { line?: string; block?: [string, string] } {
+  const id = (languageId || '').toLowerCase();
+  if (['python', 'ruby', 'shell', 'yaml', 'dockerfile', 'perl', 'r', 'elixir', 'toml', 'dotenv', 'nginx', 'systemd', 'ini', 'tcl', 'julia', 'hcl', 'powershell', 'azcli'].includes(id)) {
+    return { line: '#' };
+  }
+  if (['sql', 'pgsql', 'mysql', 'lua'].includes(id)) {
+    return { line: '--', block: ['/*', '*/'] };
+  }
+  if (['html', 'xml', 'markdown', 'mdx'].includes(id)) {
+    return { block: ['<!--', '-->'] };
+  }
+  if (['css', 'scss', 'less'].includes(id)) {
+    return { line: id === 'css' ? undefined : '//', block: ['/*', '*/'] };
+  }
+  if (['clojure', 'scheme'].includes(id)) {
+    return { line: ';' };
+  }
+  if (id === 'bat') {
+    return { line: 'REM' };
+  }
+  if (id === 'plaintext') {
+    return {};
+  }
+  return { line: '//', block: ['/*', '*/'] };
 }

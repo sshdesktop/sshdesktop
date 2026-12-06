@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { appAlert } from '../../../lib/app-dialog';
 import {
   Table,
   Play,
@@ -458,7 +459,7 @@ export const MysqlStudio: React.FC<MysqlStudioProps> = ({ profile, onDisconnect 
     if (!selectedTable) return;
     const pkCol = structureCols.find(c => c.isPrimaryKey) || structureCols[0];
     if (!pkCol) {
-      alert('Cannot delete row: no primary key column defined.');
+      appAlert('Cannot delete row: no primary key column defined.');
       return;
     }
     const val = row[pkCol.name];
@@ -469,7 +470,7 @@ export const MysqlStudio: React.FC<MysqlStudioProps> = ({ profile, onDisconnect 
       await dbExecuteQuery(profile.id, `DELETE FROM ${tblId} WHERE ${colId} = ${whereVal};`);
       loadTableDataGrid(selectedTable);
     } catch (e: any) {
-      alert(`Delete Error: ${e?.message || e}`);
+      appAlert(`Delete Error: ${e?.message || e}`);
     }
   };
 
@@ -478,7 +479,7 @@ export const MysqlStudio: React.FC<MysqlStudioProps> = ({ profile, onDisconnect 
       await dbExecuteQuery(profile.id, `TRUNCATE TABLE ${escapeSqlIdentifier(tbl, 'mysql')};`);
       loadTableDataGrid(tbl);
     } catch (e: any) {
-      alert(`Truncate Error: ${e?.message || e}`);
+      appAlert(`Truncate Error: ${e?.message || e}`);
     }
   };
 
@@ -488,7 +489,7 @@ export const MysqlStudio: React.FC<MysqlStudioProps> = ({ profile, onDisconnect 
       loadMysqlSchema();
       if (selectedTable === tbl) setSelectedTable(null);
     } catch (e: any) {
-      alert(`Drop Table Error: ${e?.message || e}`);
+      appAlert(`Drop Table Error: ${e?.message || e}`);
     }
   };
 
@@ -509,7 +510,7 @@ export const MysqlStudio: React.FC<MysqlStudioProps> = ({ profile, onDisconnect 
       loadMysqlSchema();
       if (selectedTable === name) setSelectedTable(null);
     } catch (e: any) {
-      alert(`Drop ${type} Error: ${e?.message || e}`);
+      appAlert(`Drop ${type} Error: ${e?.message || e}`);
     }
   };
 
@@ -517,7 +518,7 @@ export const MysqlStudio: React.FC<MysqlStudioProps> = ({ profile, onDisconnect 
     try {
       const ddl = await dbGetObjectDefinition(profile.id, type, name, currentDb);
       if (!ddl || ddl.trim().length === 0) {
-        alert(`Server did not return live DDL for ${type} "${name}". Check SHOW CREATE permissions.`);
+        appAlert(`Server did not return live DDL for ${type} "${name}". Check SHOW CREATE permissions.`);
         return;
       }
 
@@ -537,7 +538,7 @@ export const MysqlStudio: React.FC<MysqlStudioProps> = ({ profile, onDisconnect 
       setActiveTabId(newId);
       setActiveTab('editor');
     } catch (err: any) {
-      alert(`Failed to load definition for ${type} ${name}: ${err?.message || err}`);
+      appAlert(`Failed to load definition for ${type} ${name}: ${err?.message || err}`);
     }
   };
 
@@ -567,7 +568,7 @@ export const MysqlStudio: React.FC<MysqlStudioProps> = ({ profile, onDisconnect 
       loadMysqlSchema();
       if (selectedTable === oldName) setSelectedTable(newName);
     } catch (e: any) {
-      alert(`Rename Table Error: ${e?.message || e}`);
+      appAlert(`Rename Table Error: ${e?.message || e}`);
     }
   };
 

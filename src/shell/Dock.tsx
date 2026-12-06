@@ -106,7 +106,7 @@ const DOCK_EDGE_CONFIG: Record<DockPosition, DockEdgeVisualConfig> = {
   },
 };
 
-const DOCK_POSITIONS: readonly DockPosition[] = ['left', 'bottom', 'right', 'top'];
+const DOCK_POSITIONS: readonly DockPosition[] = ['bottom', 'left', 'right', 'top'];
 
 export default function Dock({
   onToggleLauncher,

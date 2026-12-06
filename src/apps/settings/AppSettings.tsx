@@ -517,24 +517,6 @@ export default function AppSettings() {
     }
   };
 
-  // Auto-sync debounced when settings change in AppSettings if autoSyncServer is enabled
-  const autoSyncTimerRef = useRef<any>(null);
-  useEffect(() => {
-    if (!autoSyncServer || !activeConnectionId || !userHome) return;
-    if (autoSyncTimerRef.current) clearTimeout(autoSyncTimerRef.current);
-    autoSyncTimerRef.current = setTimeout(() => {
-      saveSettingsToServer(
-        activeConnectionId,
-        userHome,
-        useSettingsStore.getState(),
-        { username: username || activeServer?.username || 'user' }
-      ).catch(() => {});
-    }, 1500);
-    return () => {
-      if (autoSyncTimerRef.current) clearTimeout(autoSyncTimerRef.current);
-    };
-  }, [theme, accentColor, wallpaper, dockPosition, autoHideDock, terminalFontSize, autoSyncServer, activeConnectionId, userHome, username, activeServer?.username]);
-
   // Server Date & Time States
   const [serverLocalTime, setServerLocalTime] = useState<string>('Loading...');
   const [serverTimezone, setServerTimezone] = useState<string>('UTC');
@@ -775,10 +757,13 @@ export default function AppSettings() {
       teamList().then((list) => setTeamMembers(Array.isArray(list) ? list : [])).catch(() => {});
       ssoGetConfig().then(setSsoCfg).catch(() => {});
       approvalList().then((list) => setApprovals(Array.isArray(list) ? list : [])).catch(() => {});
-      recordingsList().then((list) => setRecordings(Array.isArray(list) ? list : [])).catch(() => {});
+      setRecordings([]);
+      recordingsList(activeConnectionId || undefined)
+        .then((list) => setRecordings(Array.isArray(list) ? list : []))
+        .catch(() => setRecordings([]));
       auditVerifyChain().then(setAuditVerification).catch(() => {});
     }
-  }, [activeTab]);
+  }, [activeTab, activeConnectionId]);
 
   const handleAddTeamMember = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -852,7 +837,7 @@ export default function AppSettings() {
 
   const handleDownloadRecording = async (meta: SessionRecordingMeta) => {
     try {
-      const cast = await recordingsGet(meta.id);
+      const cast = await recordingsGet(meta.id, activeConnectionId || undefined);
       const blob = new Blob([cast], { type: 'application/x-asciicast' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -2206,8 +2191,8 @@ export default function AppSettings() {
                   </div>
                   <div className="grid grid-cols-4 gap-1.5 bg-[#12121e] p-1.5 rounded-xl border border-white/10 text-xs">
                     {([
-                      { id: 'left', label: 'Left', barClass: 'left-1 top-1.5 bottom-1.5 w-1' },
                       { id: 'bottom', label: 'Bottom', barClass: 'bottom-1 left-1.5 right-1.5 h-1' },
+                      { id: 'left', label: 'Left', barClass: 'left-1 top-1.5 bottom-1.5 w-1' },
                       { id: 'right', label: 'Right', barClass: 'right-1 top-1.5 bottom-1.5 w-1' },
                       { id: 'top', label: 'Top', barClass: 'top-1.5 left-1.5 right-1.5 h-1' },
                     ] as const).map(pos => {
@@ -2900,6 +2885,17 @@ export default function AppSettings() {
 
                 <div className="w-full bg-[#14141e] p-4 rounded-2xl border border-white/10 text-xs text-gray-300 space-y-2 text-left font-mono">
                   <div className="flex justify-between">
+                    <span className="text-gray-500">Official Web App:</span>
+                    <a
+                      href="https://sshdesktop.com"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-blue-400 hover:text-blue-300 underline"
+                    >
+                      https://sshdesktop.com
+                    </a>
+                  </div>
+                  <div className="flex justify-between">
                     <span className="text-gray-500">Connected Server:</span>
                     <span className="text-white font-bold">{activeServer?.name || activeServer?.host || 'localhost'}</span>
                   </div>
@@ -2920,7 +2916,7 @@ export default function AppSettings() {
                 <div className="w-full bg-[#14141e] p-4 rounded-2xl border border-white/10 text-xs text-left space-y-3">
                   <div className="font-bold text-white flex items-center justify-between">
                     <span>Workspace Governance &amp; Recovery</span>
-                    <span className="text-[10px] text-gray-400 font-normal">v2.4.2 Enterprise</span>
+                    <span className="text-[10px] text-gray-400 font-normal">v1.0.0 Enterprise</span>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <button
@@ -3372,10 +3368,13 @@ export default function AppSettings() {
       <TerminalRecordingsModal
         isOpen={showRecordingsModal}
         initialSelectedId={selectedPlayRecordingId}
+        connId={activeConnectionId || undefined}
         onClose={() => {
           setShowRecordingsModal(false);
           setSelectedPlayRecordingId(null);
-          recordingsList().then((list) => setRecordings(Array.isArray(list) ? list : [])).catch(() => {});
+          recordingsList(activeConnectionId || undefined)
+            .then((list) => setRecordings(Array.isArray(list) ? list : []))
+            .catch(() => setRecordings([]));
         }}
       />
     </div>

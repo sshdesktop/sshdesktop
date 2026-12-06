@@ -94,21 +94,32 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use crate::AppState;
 
+fn default_ssh_port() -> u16 {
+    22
+}
+
+fn default_ssh_username() -> String {
+    "root".to_string()
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ConnectionConfig {
     #[serde(default)]
     pub id: Option<String>,
+    #[serde(default)]
     pub name: String,
     pub host: String,
+    #[serde(default = "default_ssh_port")]
     pub port: u16,
+    #[serde(default = "default_ssh_username")]
     pub username: String,
     #[serde(default)]
     pub password: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "privateKeyPath")]
     pub private_key_path: Option<String>,
     #[serde(default)]
     pub passphrase: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "authMethod")]
     pub auth_method: Option<String>,
     #[serde(default)]
     pub color: Option<String>,
@@ -116,11 +127,11 @@ pub struct ConnectionConfig {
     pub group: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
-    #[serde(default)]
+    #[serde(default, alias = "keepaliveIntervalSec")]
     pub keepalive_interval_sec: Option<u32>,
-    #[serde(default)]
+    #[serde(default, alias = "proxyJump")]
     pub proxy_jump: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "tcpOnly")]
     pub tcp_only: Option<bool>,
 }
 
@@ -420,6 +431,22 @@ pub fn write_secure_private_key(path: &std::path::Path, data: &[u8]) -> Result<(
     }
 }
 
+/// Isolate explicit OpenSSH CLI connections from user ~/.ssh/config syntax issues
+/// when ProxyJump is not used, preventing malformed unrelated entries from failing connects.
+pub fn apply_isolated_ssh_config(cmd: &mut tokio::process::Command, proxy_jump: Option<&str>) {
+    if proxy_jump.map(|v| v.trim().is_empty()).unwrap_or(true) {
+        cmd.arg("-F").arg(if cfg!(windows) { "NUL" } else { "/dev/null" });
+    }
+}
+
+/// Forward explicit trusted host key fingerprints from ~/.ssh/known_hosts to PuTTY/Plink
+/// via `-hostkey` so `-batch` mode works after OpenSSH/russh already trusted the server.
+pub fn apply_plink_trusted_hostkeys(cmd: &mut tokio::process::Command, host: &str, port: u16) {
+    for fp in crate::ssh::known_hosts::get_trusted_hostkey_fingerprints(host, port) {
+        cmd.arg("-hostkey").arg(fp);
+    }
+}
+
 pub fn resolve_key_path(key_input: &str) -> Option<String> {
     let trimmed = key_input.trim();
     if trimmed.is_empty() {
@@ -660,8 +687,9 @@ pub async fn ssh_connect(state: tauri::State<'_, AppState>, mut config: Connecti
                     .arg("-l")
                     .arg(user)
                     .arg("-i")
-                    .arg(key_path)
-                    .arg(host)
+                    .arg(key_path);
+                apply_plink_trusted_hostkeys(&mut cmd, host, config.port);
+                cmd.arg(host)
                     .arg("echo sshdesktop-connected")
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped());
@@ -709,6 +737,7 @@ pub async fn ssh_connect(state: tauri::State<'_, AppState>, mut config: Connecti
     ssh_test.kill_on_drop(true);
             #[cfg(windows)]
             ssh_test.creation_flags(0x08000000); // CREATE_NO_WINDOW
+            apply_isolated_ssh_config(&mut ssh_test, config.proxy_jump.as_deref());
 
             ssh_test
                 .arg("-p")
@@ -779,8 +808,9 @@ pub async fn ssh_connect(state: tauri::State<'_, AppState>, mut config: Connecti
                     .arg("-P")
                     .arg(&port)
                     .arg("-l")
-                    .arg(user)
-                    .arg("-pwfile")
+                    .arg(user);
+                apply_plink_trusted_hostkeys(&mut cmd, host, config.port);
+                cmd.arg("-pwfile")
                     .arg(password_file.path())
                     .arg(host)
                     .arg("echo sshdesktop-connected")
@@ -1076,22 +1106,52 @@ pub async fn ssh_list_connections(state: tauri::State<'_, AppState>) -> Result<V
 }
 
 async fn probe_tcp_reachability(host: &str, port: u16) -> Result<bool, String> {
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(4),
-        tokio::net::TcpStream::connect((host, port)),
-    )
-    .await
-    {
-        Ok(Ok(stream)) => {
-            drop(stream);
-            Ok(true)
-        }
+    let clean_host = host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .unwrap_or_else(|| host.trim());
+
+    let deadline = std::time::Duration::from_secs(4);
+    let addrs = match tokio::time::timeout(deadline, tokio::net::lookup_host((clean_host, port))).await {
+        Ok(Ok(resolved)) => resolved.collect::<Vec<_>>(),
         Ok(Err(e)) => {
-            log::debug!("SSH Desktop: TCP reachability probe failed for {}:{}: {}", host, port, e);
-            Ok(false)
+            log::debug!("SSH Desktop: DNS lookup failed for {}:{}: {}", clean_host, port, e);
+            return Ok(false);
         }
         Err(_) => {
-            log::debug!("SSH Desktop: TCP reachability probe timed out for {}:{}", host, port);
+            log::debug!("SSH Desktop: DNS lookup timed out for {}:{}", clean_host, port);
+            return Ok(false);
+        }
+    };
+
+    if addrs.is_empty() {
+        return Ok(false);
+    }
+
+    // Race all resolved IPv4/IPv6 socket addresses concurrently so an unreachable
+    // IPv6/secondary record cannot stall or fail a reachable IPv4 server.
+    let mut set = tokio::task::JoinSet::new();
+    for addr in addrs {
+        set.spawn(async move { tokio::net::TcpStream::connect(addr).await });
+    }
+
+    let race_result = tokio::time::timeout(deadline, async {
+        while let Some(res) = set.join_next().await {
+            if let Ok(Ok(stream)) = res {
+                drop(stream);
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+
+    set.abort_all();
+    match race_result {
+        Ok(ok) => Ok(ok),
+        Err(_) => {
+            log::debug!("SSH Desktop: TCP reachability probe timed out for {}:{}", clean_host, port);
             Ok(false)
         }
     }
@@ -1099,10 +1159,13 @@ async fn probe_tcp_reachability(host: &str, port: u16) -> Result<bool, String> {
 
 #[tauri::command]
 pub async fn ssh_test_connection(mut config: ConnectionConfig) -> Result<bool, String> {
-    validate_ssh_target(&config.host, config.port, &config.username)?;
-    if config.host.is_empty() || config.port == 0 {
-        return Err("Invalid host or port configuration".into());
+    if config.port == 0 {
+        config.port = 22;
     }
+    if config.username.trim().is_empty() {
+        config.username = "root".to_string();
+    }
+    validate_ssh_target(&config.host, config.port, &config.username)?;
 
     let has_proxy = config
         .proxy_jump
@@ -1122,8 +1185,14 @@ pub async fn ssh_test_connection(mut config: ConnectionConfig) -> Result<bool, S
 
     // Pre-flight port reachability probes test TCP connectivity directly without
     // requiring SSH credentials (prevents active password/passphrase hosts from
-    // showing Offline when probing port 22).
-    if (config.tcp_only == Some(true) || !has_creds) && !has_proxy {
+    // showing Offline when probing port 22). For ProxyJump profiles in tcp_only
+    // mode, verify TCP reachability of the bastion jump host.
+    if config.tcp_only == Some(true) || (!has_creds && !has_proxy) {
+        if has_proxy {
+            let (jump_host, jump_port, _) =
+                parse_and_validate_proxy_jump(config.proxy_jump.as_deref().unwrap_or_default())?;
+            return probe_tcp_reachability(&jump_host, jump_port).await;
+        }
         return probe_tcp_reachability(&config.host, config.port).await;
     }
 
@@ -1222,8 +1291,9 @@ pub async fn ssh_test_connection(mut config: ConnectionConfig) -> Result<bool, S
             cmd.arg("-batch")
                 .arg("-ssh")
                 .arg("-P").arg(&port)
-                .arg("-l").arg(user)
-                .arg("-i").arg(key_path)
+                .arg("-l").arg(user);
+            apply_plink_trusted_hostkeys(&mut cmd, host, config.port);
+            cmd.arg("-i").arg(key_path)
                 .arg(host)
                 .arg("echo sshdesktop-ok");
             if let Ok(Ok(res)) = tokio::time::timeout(std::time::Duration::from_secs(8), cmd.output()).await {
@@ -1247,8 +1317,9 @@ pub async fn ssh_test_connection(mut config: ConnectionConfig) -> Result<bool, S
                 cmd.arg("-ssh")
                     .arg("-batch")
                     .arg("-P").arg(&port)
-                    .arg("-l").arg(user)
-                    .arg("-pwfile").arg(password_file.path())
+                    .arg("-l").arg(user);
+                apply_plink_trusted_hostkeys(&mut cmd, host, config.port);
+                cmd.arg("-pwfile").arg(password_file.path())
                     .arg(host)
                     .arg("echo sshdesktop-ok");
                 if let Ok(Ok(res)) = tokio::time::timeout(std::time::Duration::from_secs(8), cmd.output()).await {
@@ -1266,6 +1337,7 @@ pub async fn ssh_test_connection(mut config: ConnectionConfig) -> Result<bool, S
     cmd.kill_on_drop(true);
         #[cfg(windows)]
         cmd.creation_flags(0x08000000);
+        apply_isolated_ssh_config(&mut cmd, config.proxy_jump.as_deref());
         cmd.arg("-p").arg(&port)
             .arg("-o").arg("StrictHostKeyChecking=yes")
             .arg("-o").arg("BatchMode=yes")
@@ -1585,6 +1657,37 @@ mod tests {
         let config_pj: ConnectionConfig = serde_json::from_str(json_with_pj).unwrap();
         assert_eq!(config_pj.keepalive_interval_sec, Some(30));
         assert_eq!(config_pj.proxy_jump.as_deref(), Some("bastion.corp.net:2222"));
+
+        // Minimal port-22 probe payload without name/username/port must also deserialize cleanly
+        let probe_json = r#"{"host":"127.0.0.1","tcpOnly":true}"#;
+        let probe_cfg: ConnectionConfig = serde_json::from_str(probe_json).unwrap();
+        assert_eq!(probe_cfg.host, "127.0.0.1");
+        assert_eq!(probe_cfg.port, 22);
+        assert_eq!(probe_cfg.username, "root");
+        assert_eq!(probe_cfg.tcp_only, Some(true));
+
+        // Exact dashboard handleProbeSingleHost payload (uses snake_case tcp_only without duplicate alias)
+        let dashboard_probe_json = r#"{"id":"srv-1","name":"prod","host":"10.0.0.5","port":22,"username":"ubuntu","tags":[],"tcp_only":true}"#;
+        let dashboard_cfg: ConnectionConfig = serde_json::from_str(dashboard_probe_json).unwrap();
+        assert_eq!(dashboard_cfg.tcp_only, Some(true));
+        assert_eq!(dashboard_cfg.host, "10.0.0.5");
+    }
+
+    #[tokio::test]
+    async fn probe_tcp_reachability_detects_live_and_closed_listeners() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let accept_task = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+
+        let reachable = probe_tcp_reachability("127.0.0.1", port).await.unwrap();
+        assert!(reachable, "Active listener must report reachable");
+
+        let _ = accept_task.await;
+        let closed = probe_tcp_reachability("127.0.0.1", port).await.unwrap();
+        assert!(!closed, "Closed listener must report unreachable");
     }
 }
 

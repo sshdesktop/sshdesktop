@@ -23,7 +23,15 @@ import { MainWindowControls } from '../components/MainWindowControls';
 import { notifyError, notifyInfo } from '../components/alert-utils';
 import HomeDashboardView, { type ProbeStatus } from './components/HomeDashboardView';
 import OnboardingGuideModal from '../components/OnboardingGuideModal';
+import { AppleMenuIcon } from '../components/AppleMenuIcon';
+import { CURRENT_VERSION } from '../lib/update-checker';
 import type { SavedConnection } from '../lib/types';
+import {
+  detectSshKeyMetadata,
+  getSupportedSshKeyFormatsLabel,
+  isPpkContentOrPath,
+  readAndValidateUploadedSshKeyFile,
+} from '../lib/ssh-key-utils';
 
 interface UploadedKeyInfo {
   name: string;
@@ -41,6 +49,7 @@ interface ProfileFormData {
   authMethod: 'password' | 'key';
   password: string;
   privateKeyPath: string;
+  passphrase?: string;
   saveToSshConfig?: boolean;
   proxy_jump?: string;
   keepalive_interval_sec?: number;
@@ -73,11 +82,13 @@ export default function ConnectionScreen() {
     authMethod: 'password',
     password: '',
     privateKeyPath: '',
+    passphrase: '',
     proxy_jump: '',
     keepalive_interval_sec: 15,
     group: 'Servers',
     tags: '',
   });
+  const [isDraggingModalKey, setIsDraggingModalKey] = useState(false);
 
   const [showImportModal, setShowImportModal] = useState(false);
   const [showAppleMenu, setShowAppleMenu] = useState(false);
@@ -97,21 +108,26 @@ export default function ConnectionScreen() {
   // Enterprise Delete Profile Confirmation State
   const [profileToDelete, setProfileToDelete] = useState<{ id: string; name: string; host: string; port?: number; username?: string } | null>(null);
 
-  const handleConfirmDeleteProfile = () => {
-    if (!profileToDelete) return;
-    const targetId = profileToDelete.id;
-    removeConnection(targetId);
-    if (selectedId === targetId) {
-      const remaining = connections.filter(c => c.id !== targetId);
-      setSelectedId(remaining[0]?.id || null);
-    }
-    setProfileToDelete(null);
-    if (modalForm.id === targetId) {
-      setProfileModalOpen(false);
-    }
+  // Infrastructure Hub Probe State
+  const [probeStatuses, setProbeStatuses] = useState<Record<string, ProbeStatus>>({});
+  const [isProbingAll, setIsProbingAll] = useState(false);
+  const probedSignaturesRef = useRef<Map<string, string>>(new Map());
+
+  const getConnectionProbeSignature = (conn: SavedConnection): string => {
+    const cleanHost = (conn.host || '').trim();
+    const targetPort = Number(conn.port) || 22;
+    const bastion = (conn.proxy_jump || (conn as any).proxyJump || '').trim();
+    return `${cleanHost}:${targetPort}:${bastion}`;
   };
 
   const handleDeleteConnection = (connId: string) => {
+    probedSignaturesRef.current.delete(connId);
+    setProbeStatuses(prev => {
+      if (!(connId in prev)) return prev;
+      const next = { ...prev };
+      delete next[connId];
+      return next;
+    });
     removeConnection(connId);
     if (selectedId === connId) {
       const remaining = connections.filter(c => c.id !== connId);
@@ -119,18 +135,25 @@ export default function ConnectionScreen() {
     }
   };
 
+  const handleConfirmDeleteProfile = () => {
+    if (!profileToDelete) return;
+    const targetId = profileToDelete.id;
+    handleDeleteConnection(targetId);
+    setProfileToDelete(null);
+    if (modalForm.id === targetId) {
+      setProfileModalOpen(false);
+    }
+  };
+
   // Pre-flight connection probe state
   const [isTestingProbe, setIsTestingProbe] = useState(false);
   const [probeResult, setProbeResult] = useState<{ status: 'idle' | 'success' | 'failed'; latency?: number; message?: string }>({ status: 'idle' });
-
-  // Infrastructure Hub Probe State
-  const [probeStatuses, setProbeStatuses] = useState<Record<string, ProbeStatus>>({});
-  const [isProbingAll, setIsProbingAll] = useState(false);
 
   // Probe single host for dashboard (port-22 TCP reachability without requiring auth creds)
   const handleProbeSingleHost = async (conn: SavedConnection): Promise<'online' | 'offline'> => {
     const cleanHost = (conn.host || '').trim();
     const targetPort = Number(conn.port) || 22;
+    probedSignaturesRef.current.set(conn.id, getConnectionProbeSignature(conn));
     if (!cleanHost) {
       setProbeStatuses(prev => ({
         ...prev,
@@ -145,14 +168,14 @@ export default function ConnectionScreen() {
     const startTime = performance.now();
     try {
       const ok = await sshTestConnection({
+        id: conn.id,
+        name: conn.name || cleanHost,
         host: cleanHost,
         port: targetPort,
-        username: conn.username || 'root',
-        proxy_jump: conn.proxy_jump || (conn as any).proxyJump,
-        password: conn.password || undefined,
-        private_key_path: conn.privateKeyPath || (conn as any).private_key_path || undefined,
+        username: (conn.username || '').trim() || 'root',
+        proxy_jump: conn.proxy_jump || (conn as any).proxyJump || undefined,
+        tags: conn.tags || [],
         tcp_only: true,
-        tcpOnly: true,
       });
       const latency = Math.round(performance.now() - startTime);
       setProbeStatuses(prev => ({
@@ -160,7 +183,7 @@ export default function ConnectionScreen() {
         [conn.id]: {
           status: ok ? 'online' : 'offline',
           latency,
-          message: ok ? `Port ${targetPort} reachable (${latency}ms)` : `Port ${targetPort} unreachable`
+          message: ok ? `Online — Port ${targetPort} reachable (${latency}ms)` : `Port ${targetPort} unreachable`
         }
       }));
       return ok ? 'online' : 'offline';
@@ -174,33 +197,69 @@ export default function ConnectionScreen() {
     }
   };
 
+  // Auto-probe all servers on application open and whenever a server is added, imported, or edited
+  useEffect(() => {
+    const activeIds = new Set(connections.map(c => c.id));
+    for (const key of Array.from(probedSignaturesRef.current.keys())) {
+      if (!activeIds.has(key)) {
+        probedSignaturesRef.current.delete(key);
+      }
+    }
+
+    const toProbe = connections.filter((conn) => {
+      const sig = getConnectionProbeSignature(conn);
+      return probedSignaturesRef.current.get(conn.id) !== sig;
+    });
+    if (toProbe.length === 0) return;
+
+    toProbe.forEach((conn) => {
+      probedSignaturesRef.current.set(conn.id, getConnectionProbeSignature(conn));
+    });
+
+    let cancelled = false;
+    (async () => {
+      for (let i = 0; i < toProbe.length; i += 4) {
+        if (cancelled) break;
+        const batch = toProbe.slice(i, i + 4);
+        await Promise.all(batch.map(c => handleProbeSingleHost(c)));
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [connections]);
+
   // Probe all hosts in small concurrent batches
   const handleProbeAllHosts = async () => {
     if (isProbingAll || connections.length === 0) return;
     setIsProbingAll(true);
     let online = 0;
     let offline = 0;
-    for (let i = 0; i < connections.length; i += 4) {
-      const batch = connections.slice(i, i + 4);
-      const results = await Promise.all(batch.map(c => handleProbeSingleHost(c)));
-      for (const r of results) {
-        if (r === 'online') online += 1;
-        else offline += 1;
+    try {
+      for (let i = 0; i < connections.length; i += 4) {
+        const batch = connections.slice(i, i + 4);
+        const results = await Promise.all(batch.map(c => handleProbeSingleHost(c)));
+        for (const r of results) {
+          if (r === 'online') online += 1;
+          else offline += 1;
+        }
       }
-    }
-    setIsProbingAll(false);
-    if (offline > 0 && online === 0) {
-      notifyError(
-        `All ${offline} configured server(s) did not respond on their SSH port.`,
-        'Health Probe: All Offline',
-        'SSH'
-      );
-    } else {
-      notifyInfo(
-        `Reachability check complete: ${online} online, ${offline} offline.`,
-        'Server Health Probe',
-        'SSH'
-      );
+      if (offline > 0 && online === 0) {
+        notifyError(
+          `All ${offline} configured server(s) did not respond on their SSH port.`,
+          'Health Probe: All Offline',
+          'SSH'
+        );
+      } else {
+        notifyInfo(
+          `Reachability check complete: ${online} online, ${offline} offline.`,
+          'Server Health Probe',
+          'SSH'
+        );
+      }
+    } finally {
+      setIsProbingAll(false);
     }
   };
 
@@ -441,6 +500,16 @@ export default function ConnectionScreen() {
     }
   }, [connections, selectedId]);
 
+  const toUploadedKeyInfo = (keyValue: string, sizeLabel?: string, fileName?: string): UploadedKeyInfo => {
+    const meta = detectSshKeyMetadata(keyValue, fileName);
+    return {
+      name: meta.fileName,
+      size: sizeLabel || (meta.isContent ? `${keyValue.length} bytes (In Memory)` : 'Local Key File'),
+      type: meta.label,
+      content: keyValue,
+    };
+  };
+
   // Update form fields and AUTO-SELECT authentication method when active server selection changes
   useEffect(() => {
     if (selectedId && connections.length > 0) {
@@ -461,32 +530,12 @@ export default function ConnectionScreen() {
         if (connAuthMethod === 'key' || (connKeyPath && !conn.password)) {
           setAuthMethod('key');
           setPrivateKeyPath(connKeyPath || '');
-          if (connKeyPath) {
-            const fileName = connKeyPath.split(/[\\/]/).pop() || connKeyPath;
-            setUploadedKey({
-              name: fileName,
-              size: 'Saved Key',
-              type: 'OpenSSH Private Key (.pem)',
-              content: connKeyPath,
-            });
-          } else {
-            setUploadedKey(null);
-          }
+          setUploadedKey(connKeyPath ? toUploadedKeyInfo(connKeyPath, 'Saved Key') : null);
         } else {
           // Auto-select Password if password is saved or authMethod is password
           setAuthMethod('password');
           setPrivateKeyPath(connKeyPath || '');
-          if (connKeyPath) {
-            const fileName = connKeyPath.split(/[\\/]/).pop() || connKeyPath;
-            setUploadedKey({
-              name: fileName,
-              size: 'Saved Key',
-              type: 'OpenSSH Private Key (.pem)',
-              content: connKeyPath,
-            });
-          } else {
-            setUploadedKey(null);
-          }
+          setUploadedKey(connKeyPath ? toUploadedKeyInfo(connKeyPath, 'Saved Key') : null);
         }
       }
     }
@@ -496,15 +545,8 @@ export default function ConnectionScreen() {
   const handleSelectKeyFile = async () => {
     const selectedPath = await pickKeyFile();
     if (selectedPath) {
-      const isContent = selectedPath.includes('-----BEGIN') || selectedPath.includes('\n');
-      const fileName = isContent ? 'Uploaded Private Key (.pem)' : (selectedPath.split(/[\\/]/).pop() || selectedPath);
       setPrivateKeyPath(selectedPath);
-      setUploadedKey({
-        name: fileName,
-        size: isContent ? `${selectedPath.length} bytes (In Memory)` : 'Local Key File',
-        type: 'OpenSSH Private Key (.pem)',
-        content: selectedPath,
-      });
+      setUploadedKey(toUploadedKeyInfo(selectedPath));
     }
   };
 
@@ -516,46 +558,36 @@ export default function ConnectionScreen() {
     }
   };
 
-  // Handle uploaded SSH key files (drag & drop or input fallback)
-  const handleKeyFileUpload = (file: File) => {
-    if (!file.name.toLowerCase().endsWith('.pem')) {
+  // Shared validated upload helper for drag & drop (active form or Add/Edit Server modal)
+  const processUploadedKeyFile = async (file: File, target: 'main' | 'modal') => {
+    const res = await readAndValidateUploadedSshKeyFile(file, {
+      mode: isTauri() ? 'desktop' : 'web',
+    });
+    if (!res.valid) {
       useNotificationStore.getState().addNotification({
-        title: 'Invalid Key Format',
-        message: 'Only .pem private key files are supported. Please select a valid .pem key.',
-        type: 'warning'
+        title: res.title,
+        message: res.error,
+        type: 'warning',
       });
       return;
     }
-    const nativePath = (file as any).path;
-    if (nativePath) {
-      setPrivateKeyPath(nativePath);
-      setUploadedKey({
-        name: file.name,
-        size: `${(file.size / 1024).toFixed(1)} KB`,
-        type: 'OpenSSH Private Key (.pem)',
-        content: nativePath,
-      });
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const text = (e.target?.result as string) || '';
-      let detectedType = 'OpenSSH Private Key (.pem)';
-      if (text.includes('OPENSSH PRIVATE KEY')) detectedType = 'OpenSSH Private Key (.pem)';
-      else if (text.includes('RSA PRIVATE KEY')) detectedType = 'RSA Private Key (.pem)';
-      else if (text.includes('EC PRIVATE KEY')) detectedType = 'ECDSA Private Key (.pem)';
-      else if (text.includes('ENCRYPTED')) detectedType = 'Encrypted Key';
-      else if (file.name.toLowerCase().endsWith('.pem')) detectedType = 'PEM Private Key (.pem)';
 
-      setUploadedKey({
-        name: file.name,
-        size: `${(file.size / 1024).toFixed(1)} KB`,
-        type: detectedType,
-        content: text,
-      });
-      setPrivateKeyPath(text);
-    };
-    reader.readAsText(file);
+    if (target === 'modal') {
+      setModalForm(f => ({ ...f, privateKeyPath: res.value }));
+      return;
+    }
+
+    setPrivateKeyPath(res.value);
+    setUploadedKey({
+      name: res.metadata.fileName,
+      size: res.sizeLabel,
+      type: res.metadata.encrypted ? `${res.metadata.label} (Encrypted)` : res.metadata.label,
+      content: res.value,
+    });
+  };
+
+  const handleKeyFileUpload = (file: File) => {
+    void processUploadedKeyFile(file, 'main');
   };
 
   const handleKeyDrop = (e: React.DragEvent) => {
@@ -563,6 +595,14 @@ export default function ConnectionScreen() {
     setIsDraggingKey(false);
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
       handleKeyFileUpload(e.dataTransfer.files[0]);
+    }
+  };
+
+  const handleModalKeyDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    setIsDraggingModalKey(false);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      void processUploadedKeyFile(e.dataTransfer.files[0], 'modal');
     }
   };
 
@@ -578,11 +618,12 @@ export default function ConnectionScreen() {
     const startTime = performance.now();
     try {
       const ok = await sshTestConnection({
+        name: selectedConn?.name || targetHost,
         host: targetHost,
         port: Number(port) || 22,
         username: username.trim() || 'root',
+        tags: [],
         tcp_only: true,
-        tcpOnly: true,
       });
       const latency = Math.round(performance.now() - startTime);
       if (ok) {
@@ -908,6 +949,7 @@ export default function ConnectionScreen() {
       authMethod: isKey ? 'key' : 'password',
       password: connToEdit.password || '',
       privateKeyPath: keyP,
+      passphrase: (connToEdit as any).passphrase || '',
       saveToSshConfig: Boolean(connToEdit.fromSshConfig),
       proxy_jump: (connToEdit as any).proxy_jump || (connToEdit as any).proxyJump || '',
       keepalive_interval_sec: (connToEdit as any).keepalive_interval_sec ?? (connToEdit as any).keepaliveIntervalSec ?? 15,
@@ -929,6 +971,7 @@ export default function ConnectionScreen() {
       authMethod: 'password',
       password: '',
       privateKeyPath: '',
+      passphrase: '',
       saveToSshConfig: true,
       proxy_jump: '',
       keepalive_interval_sec: 15,
@@ -948,6 +991,15 @@ export default function ConnectionScreen() {
     const cleanPort = Number(modalForm.port) || 22;
     const cleanName = modalForm.name.trim() || (cleanUser ? `${cleanUser}@${cleanHost}` : cleanHost);
     const keyPath = modalForm.authMethod === 'key' ? sanitizeKeyPath(modalForm.privateKeyPath) : undefined;
+    const keyPass = modalForm.authMethod === 'key' ? (modalForm.passphrase?.trim() || undefined) : undefined;
+    if (keyPath && !isTauri() && isPpkContentOrPath(keyPath)) {
+      notifyError(
+        'PuTTY (.ppk) keys are not supported in Web Mode. Export the key as OpenSSH/PEM (puttygen key.ppk -O private-openssh -o key.pem) or switch to Desktop Mode.',
+        'PuTTY .ppk Format Not Supported in Web Mode',
+        'SSH'
+      );
+      return;
+    }
     const pass = modalForm.password?.trim() || undefined;
     const cleanTags = modalForm.tags
       ? modalForm.tags.split(',').map(t => t.trim()).filter(Boolean)
@@ -956,17 +1008,34 @@ export default function ConnectionScreen() {
     const cleanProxyJump = modalForm.proxy_jump?.trim() || undefined;
     const cleanKeepalive = Number(modalForm.keepalive_interval_sec) || 15;
 
-    // OpenSSH Config sync
+    // OpenSSH Config sync (only write filesystem paths as IdentityFile, never raw inline key material)
     if (modalForm.saveToSshConfig) {
+      const identityPath =
+        keyPath && !/PRIVATE KEY|PuTTY-User-Key-File|[\r\n]/.test(keyPath)
+          ? keyPath
+          : undefined;
       sshConfigSaveHost({
         host: cleanName.toLowerCase().replace(/\s+/g, '-'),
         hostname: cleanHost,
         user: cleanUser,
         port: cleanPort,
-        identity_file: keyPath,
-        identities_only: Boolean(keyPath),
+        identity_file: identityPath,
+        identities_only: Boolean(identityPath),
       }).catch(e => console.warn('Sync to ~/.ssh/config error:', e));
     }
+
+    const syncActiveProfileFields = (profilePassphrase?: string) => {
+      setHost(cleanHost);
+      setPort(cleanPort);
+      setUsername(cleanUser);
+      setServerName(cleanName);
+      setPassword(pass || '');
+      setPrivateKeyPath(keyPath || '');
+      setKeyPassphrase(profilePassphrase || '');
+      setAuthMethod(modalForm.authMethod);
+      setUploadedKey(keyPath ? toUploadedKeyInfo(keyPath, 'Saved Key') : null);
+      setProfileModalOpen(false);
+    };
 
     if (modalMode === 'edit') {
       const existing = connections.find(c => c.id === modalForm.id);
@@ -982,6 +1051,7 @@ export default function ConnectionScreen() {
         password: pass,
         privateKeyPath: keyPath,
         private_key_path: keyPath,
+        passphrase: keyPass,
         proxy_jump: cleanProxyJump,
         keepalive_interval_sec: cleanKeepalive,
         color: existing?.color || '#89b4fa',
@@ -991,26 +1061,8 @@ export default function ConnectionScreen() {
       };
       updateConnection(modalForm.id, updatedConn);
       setSelectedId(modalForm.id);
-
-      // Synchronize active connection screen state
-      setHost(cleanHost);
-      setPort(cleanPort);
-      setUsername(cleanUser);
-      setServerName(cleanName);
-      setPassword(pass || '');
-      setPrivateKeyPath(keyPath || '');
-      setAuthMethod(modalForm.authMethod);
-      if (keyPath) {
-        setUploadedKey({
-          name: keyPath.split(/[\\/]/).pop() || keyPath,
-          size: 'Saved Key',
-          type: 'OpenSSH Private Key (.pem)',
-          content: keyPath,
-        });
-      } else {
-        setUploadedKey(null);
-      }
-      setProfileModalOpen(false);
+      syncActiveProfileFields(keyPass);
+      void handleProbeSingleHost(updatedConn);
     } else {
       const newId = `server-${Date.now()}`;
       const newConn: any = {
@@ -1024,6 +1076,7 @@ export default function ConnectionScreen() {
         password: pass,
         privateKeyPath: keyPath,
         private_key_path: keyPath,
+        passphrase: keyPass,
         proxy_jump: cleanProxyJump,
         keepalive_interval_sec: cleanKeepalive,
         color: '#89b4fa',
@@ -1033,26 +1086,8 @@ export default function ConnectionScreen() {
       };
       addConnection(newConn);
       setSelectedId(newId);
-
-      // Synchronize active connection screen state to new profile
-      setHost(cleanHost);
-      setPort(cleanPort);
-      setUsername(cleanUser);
-      setServerName(cleanName);
-      setPassword(pass || '');
-      setPrivateKeyPath(keyPath || '');
-      setAuthMethod(modalForm.authMethod);
-      if (keyPath) {
-        setUploadedKey({
-          name: keyPath.split(/[\\/]/).pop() || keyPath,
-          size: 'Saved Key',
-          type: 'OpenSSH Private Key (.pem)',
-          content: keyPath,
-        });
-      } else {
-        setUploadedKey(null);
-      }
-      setProfileModalOpen(false);
+      syncActiveProfileFields(keyPass);
+      void handleProbeSingleHost(newConn);
     }
   };
 
@@ -1147,10 +1182,10 @@ export default function ConnectionScreen() {
           <div className="relative">
             <button
               onClick={() => setShowAppleMenu(!showAppleMenu)}
-              className="p-1 hover:bg-white/10 rounded-md font-bold text-sm tracking-wide transition-colors"
+              className="p-1.5 hover:bg-white/10 rounded-md flex items-center justify-center transition-colors cursor-pointer"
               title="Apple Menu"
             >
-              
+              <AppleMenuIcon className="w-3.5 h-3.5 text-white" />
             </button>
 
             {/* Apple Dropdown */}
@@ -1232,7 +1267,6 @@ export default function ConnectionScreen() {
           <span className="font-bold tracking-tight text-white flex items-center space-x-2">
             <SshDesktopLogo className="w-4 h-4" />
             <span>SSH Desktop</span>
-            <span className="text-[10px] px-1.5 py-0.2 bg-blue-500/20 text-blue-300 rounded-full font-mono border border-blue-400/30">2.0</span>
           </span>
 
           <span className="text-white/40 hidden sm:inline">|</span>
@@ -1549,27 +1583,114 @@ export default function ConnectionScreen() {
                     className="w-full bg-[#10121d] border border-white/10 rounded-xl px-3 py-2 text-white font-mono focus:outline-none focus:border-blue-500"
                   />
                 </div>
-              ) : (
+              ) : (() => {
+                const modalKeyMeta = modalForm.privateKeyPath.trim()
+                  ? detectSshKeyMetadata(modalForm.privateKeyPath)
+                  : null;
+                const runtimeMode: 'desktop' | 'web' = isTauri() ? 'desktop' : 'web';
+                return (
                 <div className="space-y-3">
                   <div>
-                    <label className="text-gray-300 block mb-1 font-medium">Private Key File (.pem)</label>
-                    <div className="flex items-center space-x-2">
-                      <input
-                        type="text"
-                        value={modalForm.privateKeyPath}
-                        onChange={e => setModalForm(f => ({ ...f, privateKeyPath: e.target.value }))}
-                        placeholder="e.g. ~/.ssh/key.pem or /home/username/.ssh/key.pem"
-                        className="flex-1 bg-[#10121d] border border-white/10 rounded-xl px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-blue-500"
-                      />
-                      <button
-                        type="button"
-                        onClick={handleSelectModalKeyFile}
-                        className="px-3 py-2 bg-white/10 hover:bg-white/20 text-white rounded-xl text-xs font-medium transition-colors shrink-0 flex items-center space-x-1"
-                      >
-                        <Key className="w-3.5 h-3.5 text-blue-400" />
-                        <span>Browse</span>
-                      </button>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-gray-300 font-medium">Private Key File</label>
+                      <span className="text-[10px] text-gray-500">
+                        {getSupportedSshKeyFormatsLabel(runtimeMode)}
+                      </span>
                     </div>
+
+                    {modalKeyMeta?.isContent ? (
+                      <div className="p-2.5 rounded-xl bg-blue-600/15 border border-blue-500/40 flex items-center justify-between gap-2">
+                        <div className="flex items-center space-x-2.5 min-w-0">
+                          <FileCode className="w-4 h-4 text-blue-400 shrink-0" />
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold text-white truncate flex items-center gap-1.5">
+                              <span>{modalKeyMeta.label}</span>
+                              {modalKeyMeta.encrypted && (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[9px] font-medium">
+                                  Passphrase Protected
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10px] text-gray-400 font-mono">
+                              {modalForm.privateKeyPath.trim().length} bytes (Loaded in memory)
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex items-center space-x-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={handleSelectModalKeyFile}
+                            className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[11px] font-medium transition-colors"
+                          >
+                            Replace
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setModalForm(f => ({ ...f, privateKeyPath: '' }))}
+                            className="p-1 hover:bg-white/10 rounded text-gray-400 hover:text-rose-400"
+                            title="Clear key"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        <div className="flex items-center space-x-2">
+                          <input
+                            type="text"
+                            value={modalForm.privateKeyPath}
+                            onChange={e => setModalForm(f => ({ ...f, privateKeyPath: e.target.value }))}
+                            placeholder="e.g. ~/.ssh/id_ed25519, ~/.ssh/key.pem, or ~/.ssh/key.key"
+                            className="flex-1 bg-[#10121d] border border-white/10 rounded-xl px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-blue-500"
+                          />
+                          <button
+                            type="button"
+                            onClick={handleSelectModalKeyFile}
+                            className="px-3 py-2 bg-white/10 hover:bg-white/20 text-white rounded-xl text-xs font-medium transition-colors shrink-0 flex items-center space-x-1"
+                          >
+                            <Key className="w-3.5 h-3.5 text-blue-400" />
+                            <span>Browse</span>
+                          </button>
+                        </div>
+                        <div
+                          onClick={handleSelectModalKeyFile}
+                          onDragOver={e => { e.preventDefault(); setIsDraggingModalKey(true); }}
+                          onDragLeave={() => setIsDraggingModalKey(false)}
+                          onDrop={handleModalKeyDrop}
+                          className={`border border-dashed rounded-xl px-3 py-2 flex items-center justify-center space-x-2 text-center cursor-pointer transition-colors ${
+                            isDraggingModalKey
+                              ? 'border-blue-400 bg-blue-500/10 text-blue-200'
+                              : 'border-white/15 hover:border-blue-500/50 bg-white/[0.02] text-gray-400 hover:text-gray-200'
+                          }`}
+                        >
+                          <Upload className="w-3.5 h-3.5 shrink-0" />
+                          <span className="text-[11px]">
+                            Drop SSH key file here or click to browse ({runtimeMode === 'desktop' ? '.pem, .key, .openssh, .ppk, id_ed25519' : '.pem, .key, .openssh, id_ed25519'})
+                          </span>
+                        </div>
+                        {modalKeyMeta && (
+                          <div className="text-[10px] text-gray-400 flex items-center gap-1.5 font-mono">
+                            <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
+                            <span>Detected: {modalKeyMeta.label}</span>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <label className="text-gray-400 block mb-1 font-medium text-xs flex items-center space-x-1">
+                      <Key className="w-3.5 h-3.5 text-blue-400" />
+                      <span>Key Passphrase (Optional - if private key is encrypted)</span>
+                    </label>
+                    <input
+                      type="password"
+                      value={modalForm.passphrase || ''}
+                      onChange={e => setModalForm(f => ({ ...f, passphrase: e.target.value }))}
+                      placeholder="Optional key passphrase..."
+                      className="w-full bg-[#10121d] border border-white/10 rounded-xl px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-blue-500"
+                    />
                   </div>
 
                   <div>
@@ -1586,7 +1707,8 @@ export default function ConnectionScreen() {
                     />
                   </div>
                 </div>
-              )}
+                );
+              })()}
               {/* Group & Tags */}
               <div className="grid grid-cols-2 gap-2">
                 <div>
@@ -1595,7 +1717,7 @@ export default function ConnectionScreen() {
                     type="text"
                     value={modalForm.group || ''}
                     onChange={e => setModalForm(f => ({ ...f, group: e.target.value }))}
-                    placeholder="e.g. Production, Staging, DB"
+                    placeholder="e.g. Servers, Production, DB"
                     className="w-full bg-[#10121d] border border-white/10 rounded-xl px-3 py-2 text-white text-xs focus:outline-none focus:border-blue-500"
                   />
                 </div>
@@ -1719,7 +1841,7 @@ export default function ConnectionScreen() {
               rows={7}
               value={sshConfigInput}
               onChange={e => setSshConfigInput(e.target.value)}
-              placeholder={`Host web-prod\n    HostName 192.168.1.50\n    User root\n    Port 22\n\nHost db-staging\n    HostName 10.0.0.8\n    User postgres\n    Port 5432`}
+              placeholder={`Host web-prod\n    HostName 192.168.1.50\n    User root\n    Port 22\n\nHost db-primary\n    HostName 10.0.0.8\n    User postgres\n    Port 5432`}
               className="w-full bg-[#10121d] border border-white/15 rounded-2xl p-3 text-white font-mono text-[11px] focus:outline-none focus:border-blue-400"
             />
 
@@ -1758,8 +1880,8 @@ export default function ConnectionScreen() {
             </div>
 
             <div>
-              <h2 className="text-base font-bold text-white tracking-wide">SSH Desktop macOS Sequoia</h2>
-              <p className="text-[11px] text-gray-400 mt-0.5">Version 2.0 (Build 24A348)</p>
+              <h2 className="text-base font-bold text-white tracking-wide">SSH Desktop</h2>
+              <p className="text-[11px] text-gray-400 mt-0.5">Version {CURRENT_VERSION}</p>
             </div>
 
             <div className="bg-white/5 border border-white/10 rounded-2xl p-3 text-left space-y-2 text-[11px]">

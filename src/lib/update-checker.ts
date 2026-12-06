@@ -4,8 +4,9 @@
  * auto-detection, all 14 official release packages, SHA-256 verification, and snooze/skip policies.
  */
 
-export const CURRENT_APP_VERSION = '2.4.2';
+export const CURRENT_APP_VERSION = '1.0.0';
 export const CURRENT_VERSION = CURRENT_APP_VERSION;
+export const OFFICIAL_WEBSITE_URL = 'https://sshdesktop.com';
 export const GITHUB_RELEASES_API = 'https://api.github.com/repos/sshdesktop/sshdesktop/releases/latest';
 export const FALLBACK_VERSION_URL = 'https://sshdesktop.com/api/version.json';
 
@@ -292,6 +293,31 @@ export function pickRecommendedAsset(assets: ReleaseAssetInfo[], env = detectCli
   return byOs[0] || assets[0];
 }
 
+export function getCachedUpdateResult(): UpdateCheckResult | null {
+  try {
+    const cached = localStorage.getItem(STORAGE_KEYS.CACHED_RESULT);
+    if (!cached) return null;
+    const parsed: UpdateCheckResult = JSON.parse(cached);
+    if (!parsed || parsed.currentVersion !== CURRENT_APP_VERSION) {
+      return null;
+    }
+    const snoozeUntil = Number(localStorage.getItem(STORAGE_KEYS.SNOOZE_UNTIL) || 0);
+    const skippedVersion = localStorage.getItem(STORAGE_KEYS.SKIPPED_VERSION);
+    const hasUpdate = compareSemVer(parsed.latestVersion, CURRENT_APP_VERSION) > 0;
+    const isSkipped = Boolean(skippedVersion && skippedVersion === parsed.latestVersion);
+    const isSnoozed = snoozeUntil > Date.now();
+    return {
+      ...parsed,
+      currentVersion: CURRENT_APP_VERSION,
+      hasUpdate: hasUpdate && !isSkipped,
+      isSkipped,
+      isSnoozed,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Check for new releases from GitHub / Manifest
  */
@@ -299,7 +325,7 @@ export async function checkForUpdates(forceManual: boolean = false): Promise<Upd
   const currentVersion = CURRENT_APP_VERSION;
   const env = detectClientEnvironment();
 
-  // Check auto-check setting if not manual
+  // Check auto-check and snooze policy on startup checks; always query live release on launch
   if (!forceManual) {
     try {
       const autoEnabled = localStorage.getItem(STORAGE_KEYS.AUTO_CHECK_ENABLED);
@@ -311,16 +337,6 @@ export async function checkForUpdates(forceManual: boolean = false): Promise<Upd
       const snoozeUntil = Number(localStorage.getItem(STORAGE_KEYS.SNOOZE_UNTIL) || 0);
       if (snoozeUntil > Date.now()) {
         return { hasUpdate: false, currentVersion, latestVersion: currentVersion, isSnoozed: true };
-      }
-
-      // Check 24-hour cache
-      const lastChecked = Number(localStorage.getItem(STORAGE_KEYS.LAST_CHECKED) || 0);
-      if (Date.now() - lastChecked < 24 * 3600 * 1000) {
-        const cached = localStorage.getItem(STORAGE_KEYS.CACHED_RESULT);
-        if (cached) {
-          const parsed: UpdateCheckResult = JSON.parse(cached);
-          return parsed;
-        }
       }
     } catch {}
   }
@@ -426,11 +442,9 @@ export async function checkForUpdates(forceManual: boolean = false): Promise<Upd
   } catch (err: any) {
     clearTimeout(timeoutId);
 
-    // Fallback: Check if we have cached manifest
-    try {
-      const cached = localStorage.getItem(STORAGE_KEYS.CACHED_RESULT);
-      if (cached) return JSON.parse(cached);
-    } catch {}
+    // Fallback: Check if we have a valid cached manifest for the running app version
+    const cachedResult = getCachedUpdateResult();
+    if (cachedResult) return cachedResult;
 
     return {
       hasUpdate: false,

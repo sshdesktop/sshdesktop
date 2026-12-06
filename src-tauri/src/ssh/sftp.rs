@@ -48,6 +48,7 @@ async fn run_scp_transfer(
         let mut command = tokio::process::Command::new("pscp");
         command.kill_on_drop(true);
         command.arg("-P").arg(conn.config.port.to_string()).arg("-batch");
+        crate::ssh::connection::apply_plink_trusted_hostkeys(&mut command, &conn.config.host, conn.config.port);
         if let Some(pwd) = password {
             let password_file = crate::ssh::connection::create_password_file(pwd)?;
             command.arg("-pwfile").arg(password_file.path());
@@ -74,6 +75,7 @@ async fn run_scp_transfer(
     } else {
         let mut command = tokio::process::Command::new("scp");
         command.kill_on_drop(true);
+        crate::ssh::connection::apply_isolated_ssh_config(&mut command, None);
         command.arg("-O")
             .arg("-P").arg(conn.config.port.to_string())
             .arg("-o").arg("StrictHostKeyChecking=yes")

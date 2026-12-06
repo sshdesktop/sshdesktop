@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { appAlert } from '../../../lib/app-dialog';
 import {
   Package,
   Play,
@@ -286,7 +287,7 @@ export const DynamoStudio: React.FC<DynamoStudioProps> = ({ profile, onDisconnec
       await dbExecuteQuery(profile.id, q);
       loadTableItems(selectedTable);
     } catch (e: any) {
-      alert(`Delete Error: ${e?.message || e}`);
+      appAlert(`Delete Error: ${e?.message || e}`);
     }
   };
 
@@ -297,7 +298,7 @@ export const DynamoStudio: React.FC<DynamoStudioProps> = ({ profile, onDisconnec
       loadDynamoTables();
       if (selectedTable === tbl) setSelectedTable(null);
     } catch (e: any) {
-      alert(`Drop Table Error: ${e?.message || e}`);
+      appAlert(`Drop Table Error: ${e?.message || e}`);
     }
   };
 

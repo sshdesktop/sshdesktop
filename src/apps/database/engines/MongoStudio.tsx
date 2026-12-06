@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { appAlert } from '../../../lib/app-dialog';
 import {
   FolderTree,
   Play,
@@ -412,7 +413,7 @@ export const MongoStudio: React.FC<MongoStudioProps> = ({ profile, onDisconnect 
     if (!selectedColl) return;
     const docId = doc._id || doc.id;
     if (!docId) {
-      alert('Cannot delete document: document does not contain an _id field.');
+      appAlert('Cannot delete document: document does not contain an _id field.');
       return;
     }
     const idVal = typeof docId === 'string' ? `"${docId}"` : JSON.stringify(docId);
@@ -421,7 +422,7 @@ export const MongoStudio: React.FC<MongoStudioProps> = ({ profile, onDisconnect 
       await dbExecuteQuery(profile.id, `db.getCollection("${escapedColl}").deleteOne({ _id: ${idVal} });`);
       loadDocuments(selectedColl);
     } catch (e: any) {
-      alert(`Delete Error: ${e?.message || e}`);
+      appAlert(`Delete Error: ${e?.message || e}`);
     }
   };
 
@@ -431,7 +432,7 @@ export const MongoStudio: React.FC<MongoStudioProps> = ({ profile, onDisconnect 
       await dbExecuteQuery(profile.id, `db.getCollection("${escapedColl}").deleteMany({});`);
       loadDocuments(collName);
     } catch (e: any) {
-      alert(`Truncate Error: ${e?.message || e}`);
+      appAlert(`Truncate Error: ${e?.message || e}`);
     }
   };
 
@@ -442,7 +443,7 @@ export const MongoStudio: React.FC<MongoStudioProps> = ({ profile, onDisconnect 
       loadCollections();
       if (selectedColl === collName) setSelectedColl(null);
     } catch (e: any) {
-      alert(`Drop Error: ${e?.message || e}`);
+      appAlert(`Drop Error: ${e?.message || e}`);
     }
   };
 

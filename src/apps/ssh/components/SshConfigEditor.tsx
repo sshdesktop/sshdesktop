@@ -375,7 +375,11 @@ export default function SshConfigEditor() {
       if (h.hostName) b.push(`    HostName ${h.hostName}`);
       if (h.user) b.push(`    User ${h.user}`);
       if (h.port && h.port !== 22) b.push(`    Port ${h.port}`);
-      if (h.identityFile) b.push(`    IdentityFile ${h.identityFile}`);
+      if (h.identityFile && !/PRIVATE KEY|PuTTY-User-Key-File|[\r\n]/.test(h.identityFile)) {
+        const cleanId = h.identityFile.trim();
+        const formattedId = /[\s#"\\]/.test(cleanId) ? `"${cleanId.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"` : cleanId;
+        b.push(`    IdentityFile ${formattedId}`);
+      }
       if (h.proxyJump) b.push(`    ProxyJump ${h.proxyJump}`);
       if (h.forwardAgent) b.push(`    ForwardAgent yes`);
       if (h.serverAliveInterval) b.push(`    ServerAliveInterval ${h.serverAliveInterval}`);

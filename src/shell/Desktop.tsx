@@ -20,9 +20,8 @@ import DesktopActionModal, { DesktopActionType } from './desktop/DesktopActionMo
 import AppSwitcher from './desktop/AppSwitcher';
 import MissionControl from './desktop/MissionControl';
 import SudoAuthModal from '../components/SudoAuthModal';
-import SoftwareUpdateModal from '../components/SoftwareUpdateModal';
 import { ensureServerDirectories } from '../lib/server-init';
-import { loadSettingsFromServer, restoreSettingsToStore } from '../lib/server-settings';
+import { loadSettingsFromServer, restoreSettingsToStore, saveSettingsToServer } from '../lib/server-settings';
 
 import { useWindowManager } from '../lib/hooks/useWindowManager';
 import { 
@@ -58,7 +57,20 @@ export default function Desktop() {
   const effectiveLoginUser = (!isPrivilegeStale && username) || serverConfigUser || 'root';
   const effectiveUserHome = (!isPrivilegeStale && userHome) || (effectiveLoginUser === 'root' ? '/root' : `/home/${effectiveLoginUser}`);
 
-  const { wallpaper, theme, updateSettings, desktopIconSize } = useSettingsStore();
+  const {
+    wallpaper,
+    theme,
+    accentColor,
+    dockPosition,
+    autoHideDock,
+    terminalFontSize,
+    desktopIconSize,
+    showHiddenFiles,
+    pollingInterval,
+    autoFullScreen,
+    favorites,
+    updateSettings,
+  } = useSettingsStore();
   const { openApp } = useWindowManager();
   const { navigateFinder, openFileInEditor, openTerminalInDir } = useEditorStore();
   const { windows, focusWindow, restoreWindow, closeWindow, minimizeAllWindows, snapWindow, bringToFront } = useWindowStore();
@@ -230,10 +242,31 @@ export default function Desktop() {
     }
   }, [activeConnectionId, effectiveUserHome, effectiveLoginUser]);
 
+  const hydratedServerKeyRef = useRef<string | null>(null);
+  const lastSyncedSnapshotRef = useRef<string | null>(null);
+  const settingsChangeSeqRef = useRef<number>(0);
+
+  const getSyncSettingsSnapshot = (s: any) =>
+    JSON.stringify({
+      theme: s.theme || 'dark',
+      accentColor: s.accentColor || '#89B4FA',
+      wallpaper: s.wallpaper || 'sonoma',
+      dockPosition: s.dockPosition || 'bottom',
+      autoHideDock: Boolean(s.autoHideDock),
+      terminalFontSize: Number(s.terminalFontSize) || 14,
+      desktopIconSize: s.desktopIconSize || 'medium',
+      showHiddenFiles: Boolean(s.showHiddenFiles),
+      pollingInterval: Number(s.pollingInterval) || 15,
+      autoFullScreen: Boolean(s.autoFullScreen),
+      favorites: Array.isArray(s.favorites) ? s.favorites : [],
+    });
+
   // Initialize server directories & auto-restore application settings on login: ~/.sshdesktop, ~/Desktop, ~/Downloads, ~/Documents
   useEffect(() => {
     if (!activeConnectionId) return;
+    const serverKey = `${activeConnectionId}:${effectiveUserHome}`;
     setDesktopFolderItems([]);
+    let cancelled = false;
     const initServer = async () => {
       try {
         await ensureServerDirectories(activeConnectionId, effectiveUserHome);
@@ -241,11 +274,15 @@ export default function Desktop() {
         // Auto-restore settings from ~/.sshdesktop/settings.json if present on server for login user
         const shouldAutoRestore = typeof window !== 'undefined' ? localStorage.getItem('sshdesktop_auto_restore_on_login') !== 'false' : true;
         if (shouldAutoRestore) {
+          const seqBeforeLoad = settingsChangeSeqRef.current;
           try {
             const res = await loadSettingsFromServer(activeConnectionId, effectiveUserHome);
-            if (res.success && res.data) {
+            if (!cancelled && res.success && res.data) {
               const serverData = res.data;
-              restoreSettingsToStore(serverData);
+              if (settingsChangeSeqRef.current === seqBeforeLoad) {
+                restoreSettingsToStore(serverData);
+                lastSyncedSnapshotRef.current = getSyncSettingsSnapshot(useSettingsStore.getState());
+              }
               if (serverData.icon_positions && Object.keys(serverData.icon_positions).length > 0) {
                 const { sanitized } = validateIconPositionsPayload(serverData.icon_positions);
                 setIconPositions(prev => ({ ...sanitized, ...prev }));
@@ -283,10 +320,65 @@ export default function Desktop() {
         loadDesktopFolder();
       } catch (err) {
         console.warn('Server initialization notice:', err);
+      } finally {
+        if (!cancelled) {
+          hydratedServerKeyRef.current = serverKey;
+        }
       }
     };
     initServer();
+    return () => {
+      cancelled = true;
+    };
   }, [activeConnectionId, effectiveUserHome, loadDesktopFolder]);
+
+  // Persist Start Bar (dockPosition / autoHideDock) and desktop preferences to remote ~/.sshdesktop/settings.json
+  // regardless of whether changed from Dock menu, Desktop context menu, or System Settings.
+  useEffect(() => {
+    settingsChangeSeqRef.current += 1;
+    if (!activeConnectionId || !effectiveUserHome) return;
+
+    const serverKey = `${activeConnectionId}:${effectiveUserHome}`;
+    if (hydratedServerKeyRef.current !== serverKey) return;
+
+    const snapshot = getSyncSettingsSnapshot(useSettingsStore.getState());
+    if (lastSyncedSnapshotRef.current === snapshot) {
+      return;
+    }
+
+    const shouldAutoSync = typeof window !== 'undefined'
+      ? localStorage.getItem('sshdesktop_auto_sync_server') !== 'false'
+      : true;
+    if (!shouldAutoSync) return;
+
+    const timer = setTimeout(() => {
+      const currentState = useSettingsStore.getState();
+      lastSyncedSnapshotRef.current = getSyncSettingsSnapshot(currentState);
+      saveSettingsToServer(
+        activeConnectionId,
+        effectiveUserHome,
+        currentState,
+        { username: effectiveLoginUser }
+      ).catch(() => {});
+    }, 150);
+
+    return () => clearTimeout(timer);
+  }, [
+    activeConnectionId,
+    effectiveUserHome,
+    effectiveLoginUser,
+    theme,
+    accentColor,
+    wallpaper,
+    dockPosition,
+    autoHideDock,
+    terminalFontSize,
+    desktopIconSize,
+    showHiddenFiles,
+    pollingInterval,
+    autoFullScreen,
+    favorites,
+  ]);
 
   // Listen for external updates to stickies and icon positions from Settings restore
   useEffect(() => {
@@ -820,6 +912,23 @@ export default function Desktop() {
   // Keyboard Shortcuts (Ctrl+F3, F3, Ctrl+Tab, Alt+Tab, Win+L, F2, Delete, Cmd+C, Cmd+V, etc.)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      const targetEl = e.target as HTMLElement | null;
+      const isEditableTarget = Boolean(
+        !targetEl ||
+        ['INPUT', 'TEXTAREA', 'SELECT'].includes(targetEl.tagName) ||
+        targetEl.isContentEditable ||
+        targetEl.closest('.monaco-editor, .xterm, .code-editor')
+      );
+      const isInsideWindowOrModal = Boolean(
+        targetEl?.closest('[data-window="true"], [data-window-id], [role="dialog"], .portal-context-menu, .spotlight-search')
+      );
+      const activeWinFocused = windows.some(
+        w => !w.minimized && w.focused && (!w.serverId || w.serverId === activeConnectionId)
+      );
+      const isDesktopSurfaceFocused = !isEditableTarget && !isInsideWindowOrModal && (
+        !activeWinFocused || Boolean(targetEl?.closest('.desktop-icon'))
+      );
+
       // 1. Mission Control / Exposé (Ctrl+F3 / F3)
       if (
         e.key === 'F3' ||
@@ -842,9 +951,9 @@ export default function Desktop() {
         return;
       }
 
-      // 3. App Switcher HUD (Ctrl+Tab / Alt+Tab / Win+Tab)
+      // 3. App Switcher HUD (Alt+Tab / Win+Tab; allow Ctrl+Tab inside Code Editor / Terminal / Browser)
       if (
-        (e.ctrlKey && (e.code === 'Tab' || e.key === 'Tab')) ||
+        (!isInsideWindowOrModal && !isEditableTarget && e.ctrlKey && (e.code === 'Tab' || e.key === 'Tab')) ||
         (e.altKey && (e.code === 'Tab' || e.key === 'Tab')) ||
         (e.metaKey && (e.code === 'Tab' || e.key === 'Tab'))
       ) {
@@ -861,31 +970,35 @@ export default function Desktop() {
         return;
       }
 
+      // Never intercept desktop-icon shortcuts when user is interacting inside a window, modal, menu, or editor
+      if (!isDesktopSurfaceFocused) {
+        return;
+      }
+
       // 4. Delete Selected Desktop Items
       if (e.key === 'Delete' || (e.metaKey && e.key === 'Backspace')) {
-        if (['INPUT', 'TEXTAREA'].includes((e.target as HTMLElement)?.tagName)) return;
         if (selectedDesktopIds.size === 1) {
           const selId = Array.from(selectedDesktopIds)[0];
           const target = allDesktopItems.find(i => i.id === selId);
           if (target) {
+            e.preventDefault();
             setItemToDelete(target);
           }
         }
+        return;
       }
 
       // 5. Paste on Desktop (⌘V / Ctrl+V)
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'v') {
-        if (['INPUT', 'TEXTAREA'].includes((e.target as HTMLElement)?.tagName)) return;
         handlePasteItems();
+        return;
       }
 
       // 6. Select All Desktop Icons (⌘A / Ctrl+A)
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a') {
-        if (!['INPUT', 'TEXTAREA'].includes((e.target as HTMLElement)?.tagName)) {
-          e.preventDefault();
-          setSelectedDesktopIds(new Set(allDesktopItems.map(i => i.id)));
-          return;
-        }
+        e.preventDefault();
+        setSelectedDesktopIds(new Set(allDesktopItems.map(i => i.id)));
+        return;
       }
 
       // 7. Escape: Clear Selection & Menus
@@ -896,39 +1009,36 @@ export default function Desktop() {
         return;
       }
 
-      // 8. Enter: Open Selected Item
+      // 8. Enter: Open Selected Desktop Item
       if (e.key === 'Enter') {
-        if (!['INPUT', 'TEXTAREA'].includes((e.target as HTMLElement)?.tagName)) {
-          if (selectedDesktopIds.size === 1) {
-            const selId = Array.from(selectedDesktopIds)[0];
-            const target = allDesktopItems.find(i => i.id === selId);
-            if (target) {
-              e.preventDefault();
-              target.action();
-              return;
-            }
+        if (selectedDesktopIds.size === 1) {
+          const selId = Array.from(selectedDesktopIds)[0];
+          const target = allDesktopItems.find(i => i.id === selId);
+          if (target) {
+            e.preventDefault();
+            setSelectedDesktopIds(new Set());
+            target.action();
+            return;
           }
         }
       }
 
-      // 9. F2: Rename Selected Item
+      // 9. F2: Rename Selected Desktop Item
       if (e.key === 'F2') {
-        if (!['INPUT', 'TEXTAREA'].includes((e.target as HTMLElement)?.tagName)) {
-          if (selectedDesktopIds.size === 1) {
-            const selId = Array.from(selectedDesktopIds)[0];
-            const target = allDesktopItems.find(i => i.id === selId);
-            if (target) {
-              e.preventDefault();
-              handleOpenActionModal('rename', target);
-              return;
-            }
+        if (selectedDesktopIds.size === 1) {
+          const selId = Array.from(selectedDesktopIds)[0];
+          const target = allDesktopItems.find(i => i.id === selId);
+          if (target) {
+            e.preventDefault();
+            handleOpenActionModal('rename', target);
+            return;
           }
         }
       }
 
       // 10. Arrow Keys: Navigate Desktop Grid Icons
       if (['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
-        if (!['INPUT', 'TEXTAREA'].includes((e.target as HTMLElement)?.tagName) && allDesktopItems.length > 0) {
+        if (allDesktopItems.length > 0) {
           e.preventDefault();
           const cfg = ICON_CONFIGS[desktopIconSize || 'medium'];
           const maxRows = Math.max(2, Math.floor((window.innerHeight - 160) / cfg.rowSpacing));
@@ -1216,9 +1326,6 @@ export default function Desktop() {
 
       {/* Global Sudo Administrator Authorization Dialog */}
       <SudoAuthModal />
-
-      {/* Global Software Release & Update Notification Dialog */}
-      <SoftwareUpdateModal />
     </div>
   );
 }

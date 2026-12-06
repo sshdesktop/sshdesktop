@@ -149,6 +149,61 @@ pub fn check_known_hosts(
     evaluate_known_hosts_content(&content, host, port, key_type, key_b64)
 }
 
+/// Collects non-revoked SHA-256 host key fingerprints ("SHA256:...") already
+/// trusted in ~/.ssh/known_hosts so PuTTY/Plink (-hostkey) verifies against
+/// the same explicit user-trusted host keys without requiring registry cache prompts.
+pub fn get_trusted_hostkey_fingerprints(host: &str, port: u16) -> Vec<String> {
+    let Some(path) = get_known_hosts_path() else { return Vec::new(); };
+    let Ok(content) = std::fs::read_to_string(&path) else { return Vec::new(); };
+    extract_trusted_hostkey_fingerprints(&content, host, port)
+}
+
+fn extract_trusted_hostkey_fingerprints(content: &str, host: &str, port: u16) -> Vec<String> {
+    let mut trusted: Vec<(String, String)> = Vec::new();
+    let mut revoked: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let (marker, host_field, key_type_field, key_field) = if parts[0].starts_with('@') {
+            if parts.len() < 4 { continue; }
+            (Some(parts[0]), parts[1], parts[2], parts[3])
+        } else {
+            (None, parts[0], parts[1], parts[2])
+        };
+        if !host_field_matches(host_field, host, port) {
+            continue;
+        }
+        if marker == Some("@revoked") {
+            revoked.insert((key_type_field.to_string(), key_field.to_string()));
+        } else if marker.is_none() {
+            let pair = (key_type_field.to_string(), key_field.to_string());
+            if !trusted.contains(&pair) {
+                trusted.push(pair);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (ktype, kb64) in trusted {
+        if revoked.contains(&(ktype, kb64.clone())) {
+            continue;
+        }
+        if let Ok(fp) = compute_sha256_fingerprint_from_b64(&kb64) {
+            if !out.contains(&fp) {
+                out.push(fp);
+            }
+        }
+    }
+    out
+}
+
 fn evaluate_known_hosts_content(
     content: &str,
     host: &str,
@@ -274,9 +329,9 @@ pub async fn ssh_verify_host_key(
     };
     let addr = (host.as_str(), port);
 
-    // Non-blocking 5-second probe
+    // Non-blocking 12-second probe for high-latency or rate-limited SSH servers
     let _ = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(12),
         russh::client::connect(config, addr, handler),
     ).await;
 
@@ -572,5 +627,19 @@ mod tests {
             "AAAAC3NzaC1lZDI1NTE5AAAAITrustedKey",
         );
         assert_eq!(ok_status, "trusted");
+    }
+
+    #[test]
+    fn plink_hostkey_extraction_includes_trusted_and_excludes_revoked() {
+        let trusted_b64 = "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+        let revoked_b64 = "AAAAC3NzaC1lZDI1NTE5AAAAIRevokedMockKeyForUnitTestOnly123456789012";
+        let content = format!(
+            "@revoked 13.201.187.79 ssh-ed25519 {}\n13.201.187.79 ssh-ed25519 {}\n",
+            revoked_b64, trusted_b64
+        );
+        let fps = extract_trusted_hostkey_fingerprints(&content, "13.201.187.79", 22);
+        assert_eq!(fps.len(), 1);
+        assert!(fps[0].starts_with("SHA256:"));
+        assert_eq!(fps[0], compute_sha256_fingerprint_from_b64(trusted_b64).unwrap());
     }
 }

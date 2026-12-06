@@ -338,6 +338,26 @@ sudo bash install.sh
 - Status check: `systemctl status sshdesktop`
 - Live log tail: `journalctl -u sshdesktop -f`
 
+### 🐳 Run via Official Docker Image (`linux/amd64` & `linux/arm64`)
+```bash
+# Docker Hub
+docker run -d \
+  --name sshdesktop \
+  --restart unless-stopped \
+  -p 2222:2222 \
+  -v sshdesktop_data:/var/lib/sshdesktop \
+  --cap-drop=ALL \
+  --security-opt no-new-privileges:true \
+  sshdesktop/sshdesktop:latest
+
+# Or GitHub Container Registry (GHCR)
+docker pull ghcr.io/sshdesktop/sshdesktop:latest
+```
+Or deploy directly with [docker-compose.yml](docker-compose.yml):
+```bash
+docker compose up -d
+```
+
 ---
 
 ## 🛠️ Building from Source

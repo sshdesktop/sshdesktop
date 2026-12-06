@@ -374,6 +374,7 @@ pub async fn terminal_create(
                 .arg("-t")
                 .arg("-P").arg(&port)
                 .arg("-l").arg(&user);
+            crate::ssh::connection::apply_plink_trusted_hostkeys(&mut c, &host, conn.config.port);
             if let Some(ref k) = resolved_key_path {
                 c.arg("-i").arg(k);
             }
@@ -381,6 +382,7 @@ pub async fn terminal_create(
             c
         } else {
             let mut c = tokio::process::Command::new("ssh");
+            crate::ssh::connection::apply_isolated_ssh_config(&mut c, conn.config.proxy_jump.as_deref());
             c.arg("-tt")
                 .arg("-p").arg(&port)
                 .arg("-o").arg("StrictHostKeyChecking=yes")
@@ -402,12 +404,14 @@ pub async fn terminal_create(
         c.arg("-ssh")
             .arg("-t") // Force pseudo-terminal
             .arg("-P").arg(&port)
-            .arg("-l").arg(&user)
-            .arg("-pwfile").arg(password_file.as_ref().ok_or_else(|| "Password file unavailable".to_string())?.path())
+            .arg("-l").arg(&user);
+        crate::ssh::connection::apply_plink_trusted_hostkeys(&mut c, &host, conn.config.port);
+        c.arg("-pwfile").arg(password_file.as_ref().ok_or_else(|| "Password file unavailable".to_string())?.path())
             .arg(&host);
         c
     } else {
         let mut c = tokio::process::Command::new("ssh");
+        crate::ssh::connection::apply_isolated_ssh_config(&mut c, conn.config.proxy_jump.as_deref());
         c.arg("-tt")
             .arg("-p").arg(&port)
             .arg("-o").arg("StrictHostKeyChecking=yes")

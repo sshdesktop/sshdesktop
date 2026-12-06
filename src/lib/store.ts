@@ -316,7 +316,7 @@ export const useConnectionStore = create<ConnectionState>()(
 
         if (effectiveAuth === 'key') {
           if (!effectiveKey || String(effectiveKey).trim().length === 0) {
-            throw new Error(`Missing SSH Private Key: Profile "${target.name || target.host}" is set to SSH Key authentication, but no private key file was found. Please select or upload your .pem key.`);
+            throw new Error(`Missing SSH Private Key: Profile "${target.name || target.host}" is set to SSH Key authentication, but no private key file was found. Please select or upload your SSH private key (OpenSSH, .pem, .key, id_ed25519).`);
           }
         }
 
@@ -1007,7 +1007,60 @@ interface SettingsState {
   removeFavorite: (path: string) => void;
   togglePinApp: (appId: string) => void;
   setPinnedApps: (apps: string[]) => void;
-  updateSettings: (newSettings: Partial<Omit<SettingsState, 'updateSettings' | 'addFavorite' | 'removeFavorite' | 'pinToDesktop' | 'unpinFromDesktop' | 'togglePinApp' | 'setPinnedApps'>>) => void;
+  hydrateFromBackend: (saved: any) => void;
+  updateSettings: (
+    newSettings: Partial<
+      Omit<
+        SettingsState,
+        | 'updateSettings'
+        | 'hydrateFromBackend'
+        | 'addFavorite'
+        | 'removeFavorite'
+        | 'pinToDesktop'
+        | 'unpinFromDesktop'
+        | 'togglePinApp'
+        | 'setPinnedApps'
+      >
+    >
+  ) => void;
+}
+
+const VALID_DOCK_POSITIONS = ['bottom', 'left', 'right', 'top'] as const;
+let localSettingsMutatedInSession = false;
+
+function buildBackendSettingsPayload(
+  state: Pick<
+    SettingsState,
+    | 'theme'
+    | 'accentColor'
+    | 'terminalFontSize'
+    | 'dockPosition'
+    | 'autoHideDock'
+    | 'desktopIconSize'
+    | 'autoFullScreen'
+    | 'pollingInterval'
+    | 'showHiddenFiles'
+    | 'wallpaper'
+    | 'favorites'
+    | 'pinnedApps'
+  >
+) {
+  return {
+    theme: state.theme,
+    accent_color: state.accentColor,
+    terminal_font_size: state.terminalFontSize,
+    terminal_color_scheme: 'catppuccin-mocha',
+    editor_font_size: 14,
+    dock_position: state.dockPosition,
+    auto_hide_dock: Boolean(state.autoHideDock),
+    desktop_icon_size: state.desktopIconSize || 'medium',
+    auto_full_screen: Boolean(state.autoFullScreen),
+    polling_interval_ms: (state.pollingInterval || 15) * 1000,
+    show_hidden_files: state.showHiddenFiles,
+    wallpaper: state.wallpaper,
+    favorites: state.favorites,
+    pinned_apps: state.pinnedApps,
+  };
 }
 
 export const useSettingsStore = create<SettingsState>()(
@@ -1034,36 +1087,14 @@ export const useSettingsStore = create<SettingsState>()(
       })),
       addFavorite: (path) => set((state) => {
         const nextFavs = Array.from(new Set([...state.favorites, path]));
-        settingsSave({
-          theme: state.theme,
-          accent_color: state.accentColor,
-          terminal_font_size: state.terminalFontSize,
-          terminal_color_scheme: 'catppuccin-mocha',
-          editor_font_size: 14,
-          dock_position: state.dockPosition,
-          polling_interval_ms: (state.pollingInterval || 15) * 1000,
-          show_hidden_files: state.showHiddenFiles,
-          wallpaper: state.wallpaper,
-          favorites: nextFavs,
-          pinned_apps: state.pinnedApps,
-        }).catch(() => {});
+        const next = { ...state, favorites: nextFavs };
+        settingsSave(buildBackendSettingsPayload(next)).catch(() => {});
         return { favorites: nextFavs };
       }),
       removeFavorite: (path) => set((state) => {
         const nextFavs = state.favorites.filter(p => p !== path);
-        settingsSave({
-          theme: state.theme,
-          accent_color: state.accentColor,
-          terminal_font_size: state.terminalFontSize,
-          terminal_color_scheme: 'catppuccin-mocha',
-          editor_font_size: 14,
-          dock_position: state.dockPosition,
-          polling_interval_ms: (state.pollingInterval || 15) * 1000,
-          show_hidden_files: state.showHiddenFiles,
-          wallpaper: state.wallpaper,
-          favorites: nextFavs,
-          pinned_apps: state.pinnedApps,
-        }).catch(() => {});
+        const next = { ...state, favorites: nextFavs };
+        settingsSave(buildBackendSettingsPayload(next)).catch(() => {});
         return { favorites: nextFavs };
       }),
       togglePinApp: (appId: string) => set((state) => {
@@ -1072,84 +1103,78 @@ export const useSettingsStore = create<SettingsState>()(
           ? state.pinnedApps.filter(id => id !== appId)
           : [...state.pinnedApps, appId];
         const validated = validatePinnedDockApps(nextPinned).pinned;
-        settingsSave({
-          theme: state.theme,
-          accent_color: state.accentColor,
-          terminal_font_size: state.terminalFontSize,
-          terminal_color_scheme: 'catppuccin-mocha',
-          editor_font_size: 14,
-          dock_position: state.dockPosition,
-          polling_interval_ms: (state.pollingInterval || 15) * 1000,
-          show_hidden_files: state.showHiddenFiles,
-          wallpaper: state.wallpaper,
-          favorites: state.favorites,
-          pinned_apps: validated,
-        }).catch(() => {});
+        const next = { ...state, pinnedApps: validated };
+        settingsSave(buildBackendSettingsPayload(next)).catch(() => {});
         return { pinnedApps: validated };
       }),
       setPinnedApps: (apps: string[]) => set((state) => {
         const validated = validatePinnedDockApps(apps).pinned;
-        settingsSave({
-          theme: state.theme,
-          accent_color: state.accentColor,
-          terminal_font_size: state.terminalFontSize,
-          terminal_color_scheme: 'catppuccin-mocha',
-          editor_font_size: 14,
-          dock_position: state.dockPosition,
-          polling_interval_ms: (state.pollingInterval || 15) * 1000,
-          show_hidden_files: state.showHiddenFiles,
-          wallpaper: state.wallpaper,
-          favorites: state.favorites,
-          pinned_apps: validated,
-        }).catch(() => {});
+        const next = { ...state, pinnedApps: validated };
+        settingsSave(buildBackendSettingsPayload(next)).catch(() => {});
         return { pinnedApps: validated };
       }),
+      hydrateFromBackend: (saved) => {
+        if (!saved || typeof saved !== 'object') return;
+        set((state) => {
+          const canApplyPersistedLayout = saved._persisted !== false;
+          const nextDockPosition =
+            !localSettingsMutatedInSession &&
+            canApplyPersistedLayout &&
+            VALID_DOCK_POSITIONS.includes(saved.dock_position)
+              ? saved.dock_position
+              : state.dockPosition;
+          return {
+            theme: (saved.theme as any) || state.theme,
+            accentColor: saved.accent_color || state.accentColor,
+            terminalFontSize: saved.terminal_font_size || state.terminalFontSize,
+            dockPosition: nextDockPosition as any,
+            autoHideDock:
+              !localSettingsMutatedInSession &&
+              canApplyPersistedLayout &&
+              typeof saved.auto_hide_dock === 'boolean'
+                ? saved.auto_hide_dock
+                : state.autoHideDock,
+            desktopIconSize:
+              canApplyPersistedLayout &&
+              ['small', 'medium', 'large'].includes(saved.desktop_icon_size)
+                ? saved.desktop_icon_size
+                : state.desktopIconSize,
+            autoFullScreen:
+              canApplyPersistedLayout && typeof saved.auto_full_screen === 'boolean'
+                ? saved.auto_full_screen
+                : state.autoFullScreen,
+            showHiddenFiles:
+              saved.show_hidden_files !== undefined ? saved.show_hidden_files : state.showHiddenFiles,
+            pollingInterval: saved.polling_interval_ms
+              ? Math.round(saved.polling_interval_ms / 1000)
+              : state.pollingInterval,
+            wallpaper: saved.wallpaper || state.wallpaper,
+            favorites: saved.favorites || state.favorites,
+            pinnedApps:
+              saved.pinned_apps && Array.isArray(saved.pinned_apps)
+                ? validatePinnedDockApps(saved.pinned_apps).pinned
+                : state.pinnedApps,
+          };
+        });
+      },
       updateSettings: (newSettings) => set((state) => {
+        localSettingsMutatedInSession = true;
         const next = { ...state, ...newSettings };
-        if (!['bottom', 'left', 'right', 'top'].includes(next.dockPosition)) {
+        if (!VALID_DOCK_POSITIONS.includes(next.dockPosition as any)) {
           next.dockPosition = 'bottom';
         }
         const safePinned = next.pinnedApps ? validatePinnedDockApps(next.pinnedApps).pinned : state.pinnedApps;
         next.pinnedApps = safePinned;
-        settingsSave({
-          theme: next.theme,
-          accent_color: next.accentColor,
-          terminal_font_size: next.terminalFontSize,
-          terminal_color_scheme: 'catppuccin-mocha',
-          editor_font_size: 14,
-          dock_position: next.dockPosition,
-          polling_interval_ms: (next.pollingInterval || 15) * 1000,
-          show_hidden_files: next.showHiddenFiles,
-          wallpaper: next.wallpaper,
-          favorites: next.favorites,
-          pinned_apps: safePinned,
-        }).catch(() => {});
+        settingsSave(buildBackendSettingsPayload(next)).catch(() => {});
         return next;
       })
     }),
     {
       name: 'settings-storage',
       onRehydrateStorage: () => (state) => {
-        // Hydrate from .sshdesktop/settings.json if available
-        settingsGet().then((saved) => {
-          if (saved && state) {
-            state.updateSettings({
-              theme: (saved.theme as any) || state.theme,
-              accentColor: saved.accent_color || state.accentColor,
-              terminalFontSize: saved.terminal_font_size || state.terminalFontSize,
-              dockPosition: (['bottom', 'left', 'right', 'top'].includes(saved.dock_position)
-                ? saved.dock_position
-                : state.dockPosition) as any,
-              showHiddenFiles: saved.show_hidden_files !== undefined ? saved.show_hidden_files : state.showHiddenFiles,
-              pollingInterval: saved.polling_interval_ms ? Math.round(saved.polling_interval_ms / 1000) : state.pollingInterval,
-              wallpaper: saved.wallpaper || state.wallpaper,
-              favorites: saved.favorites || state.favorites,
-              pinnedApps: saved.pinned_apps && Array.isArray(saved.pinned_apps)
-                ? validatePinnedDockApps(saved.pinned_apps).pinned
-                : state.pinnedApps,
-            });
-          }
-        }).catch(() => {});
+        if (state && !VALID_DOCK_POSITIONS.includes(state.dockPosition)) {
+          state.dockPosition = 'bottom';
+        }
       }
     }
   )

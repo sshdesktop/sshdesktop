@@ -471,7 +471,7 @@ export default function DockerManager() {
       } else {
         // Fallback: try convenience command
         try {
-          const fallbackCmd = '((command -v dnf >/dev/null && dnf install -y docker 2>&1) || (command -v yum >/dev/null && (amazon-linux-extras install -y docker 2>/dev/null || yum install -y docker 2>&1)) || (command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io 2>&1) || (curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh 2>&1)) && (systemctl enable --now docker 2>/dev/null || true)';
+          const fallbackCmd = '( (command -v dnf >/dev/null && dnf install -y docker 2>&1) || (command -v yum >/dev/null && (amazon-linux-extras install -y docker 2>/dev/null || yum install -y docker 2>&1)) || (command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io 2>&1) || (curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh 2>&1) ) && (systemctl enable --now docker 2>/dev/null || true)';
           await sshExec(activeConnId, fallbackCmd);
           showNotification('Docker installed and daemon started successfully!');
           await checkDaemonStatus();
