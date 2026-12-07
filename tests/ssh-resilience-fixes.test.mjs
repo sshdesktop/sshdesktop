@@ -644,3 +644,74 @@ test('terminal recordings save to remote ~/.sshdesktop/recordings and isolate li
     fs.rmSync(fakeData, { recursive: true, force: true });
   }
 });
+
+test('multi-server Terminal windows keep unique PTY tab IDs, server ownership, and isolated output', async () => {
+  const termSrc = fs.readFileSync(path.join(ROOT, 'src/apps/terminal/Terminal.tsx'), 'utf8');
+  const winCtxSrc = fs.readFileSync(path.join(ROOT, 'src/shell/WindowContext.tsx'), 'utf8');
+  const winSrc = fs.readFileSync(path.join(ROOT, 'src/shell/Window.tsx'), 'utf8');
+
+  // 1. WindowContext & Window pass owning serverId and active server visibility
+  assert.match(winCtxSrc, /serverId\?:\s*string;/);
+  assert.match(winCtxSrc, /isServerActive\?:\s*boolean;/);
+  assert.match(winSrc, /serverId:\s*win\.serverId/);
+  assert.match(winSrc, /isServerActive:\s*Boolean\(isServerActive\)/);
+
+  // 2. Terminal uses unique initial tab IDs (never shared 'tab-1') and scopes window to its server
+  assert.doesNotMatch(termSrc, /'tab-1'/);
+  assert.match(termSrc, /createUniqueTabId/);
+  assert.match(termSrc, /const activeConnectionId = windowServerId \|\| storeActiveConnectionId;/);
+  assert.match(termSrc, /if \(!tabsRef\.current\.some\(\(t\) => t\.id === termId\)\) return;/);
+  assert.match(termSrc, /if \(!pendingTerminalDir \|\| !isWindowServerActive\) return;/);
+  assert.match(termSrc, /if \(!pendingTerminalCommand \|\| !isWindowServerActive\) return;/);
+  assert.match(termSrc, /if \(!pendingDockerTerminal \|\| !isWindowServerActive\) return;/);
+
+  // 3. Verify two concurrent SSH servers get separate PTY sessions in server.js without overwriting
+  const fakeData = fs.mkdtempSync(path.join(os.tmpdir(), 'sshdesktop-pty-iso-'));
+  const script = `
+    process.env.SSHDESKTOP_LIB_ONLY = '1';
+    import assert from 'node:assert/strict';
+    import { EventEmitter } from 'node:events';
+    const mod = await import(${JSON.stringify(pathToFileURL(path.join(ROOT, 'server.js')).href)});
+
+    function makeShellClient(tag) {
+      const streams = [];
+      return {
+        streams,
+        shell(_opts, cb) {
+          const stream = new EventEmitter();
+          stream.written = [];
+          stream.write = (buf) => { stream.written.push(Buffer.from(buf).toString('utf8')); return true; };
+          stream.setWindow = () => {};
+          stream.end = () => { stream.emit('close'); };
+          streams.push(stream);
+          cb(null, stream);
+        },
+      };
+    }
+
+    const clientA = makeShellClient('srv-a');
+    const clientB = makeShellClient('srv-b');
+    mod.activeConnections.set('srv-a', { client: clientA, config: { host: '10.0.0.10' } });
+    mod.activeConnections.set('srv-b', { client: clientB, config: { host: '10.0.0.20' } });
+
+    const tabA = await mod.handleInvokeCommand('terminal_create', { connId: 'srv-a', rows: 24, cols: 80, terminalId: 'tab-win-a-1' });
+    const tabB = await mod.handleInvokeCommand('terminal_create', { connId: 'srv-b', rows: 24, cols: 80, terminalId: 'tab-win-b-1' });
+    assert.equal(tabA, 'tab-win-a-1');
+    assert.equal(tabB, 'tab-win-b-1');
+
+    await mod.handleInvokeCommand('terminal_write', { terminalId: tabA, data: Array.from(Buffer.from('hostname\\n')) });
+    await mod.handleInvokeCommand('terminal_write', { terminalId: tabB, data: Array.from(Buffer.from('uptime\\n')) });
+
+    assert.deepEqual(clientA.streams[0].written, ['hostname\\n']);
+    assert.deepEqual(clientB.streams[0].written, ['uptime\\n']);
+  `;
+
+  try {
+    await execFileAsync(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: ROOT,
+      env: { ...process.env, SSHDESKTOP_DATA_DIR: fakeData },
+    });
+  } finally {
+    fs.rmSync(fakeData, { recursive: true, force: true });
+  }
+});
