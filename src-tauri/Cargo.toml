@@ -47,4 +47,4 @@ hmac = "0.12"
 sha1 = "0.10"
 argon2 = "0.5"
 keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native-sync-persistent"] }
-base64 = "0.22"
+base64 = "0.23"
