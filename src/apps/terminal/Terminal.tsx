@@ -11,6 +11,7 @@ import {
   PanelBottomClose, Search, Edit3, Film, MoreHorizontal, Download, FileText
 } from 'lucide-react';
 import { useConnectionStore, useEditorStore } from '../../lib/store';
+import { useWindowContext } from '../../shell/WindowContext';
 import {
   isTauri, terminalCreate, terminalWrite, terminalResize, terminalClose,
   sshLaunchPutty, recordingsSave, recordingsList
@@ -65,14 +66,33 @@ const MAX_EARLY_BUFFER_BYTES = 256 * 1024;
 const MAX_RECORDING_FRAMES = 50000;
 const MAX_RECORDING_BYTES = 20 * 1024 * 1024;
 
+function createUniqueTabId(prefix = 'tab'): string {
+  const uid =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().slice(0, 8)
+      : Math.random().toString(36).slice(2, 8);
+  return `${prefix}-${Date.now()}-${uid}`;
+}
+
 export default function TerminalApp() {
+  const windowCtx = useWindowContext();
+  const windowServerId = windowCtx?.serverId;
+  const isWindowServerActive = windowCtx?.isServerActive ?? true;
   const connections = useConnectionStore((s) => s.connections);
-  const activeConnectionId = useConnectionStore((s) => s.activeConnectionId) || 'default';
+  const storeActiveConnectionId = useConnectionStore((s) => s.activeConnectionId) || 'default';
+  // Lock each Terminal window to the server that owns its window so server switches never cross-wire PTY tabs
+  const activeConnectionId = windowServerId || storeActiveConnectionId;
   const activeServer = connections.find((c) => c.id === activeConnectionId);
 
-  const [tabs, setTabs] = useState<Tab[]>([
+  const initialTabIdRef = useRef<string>('');
+  if (!initialTabIdRef.current) {
+    initialTabIdRef.current = createUniqueTabId();
+  }
+  const initialTabId = initialTabIdRef.current;
+
+  const [tabs, setTabs] = useState<Tab[]>(() => [
     {
-      id: 'tab-1',
+      id: initialTabId,
       title: activeServer ? `${activeServer.name || activeServer.host}` : 'bash (1)',
       shell: '/bin/bash',
       connId: activeConnectionId,
@@ -80,7 +100,7 @@ export default function TerminalApp() {
       status: 'connecting',
     },
   ]);
-  const [activeTab, setActiveTab] = useState<string>('tab-1');
+  const [activeTab, setActiveTab] = useState<string>(() => initialTabId);
   const [showServerMenu, setShowServerMenu] = useState(false);
   const [showMoreMenu, setShowMoreMenu] = useState(false);
 
@@ -90,6 +110,8 @@ export default function TerminalApp() {
   activeTabRef.current = activeTab;
   const activeConnIdRef = useRef(activeConnectionId);
   activeConnIdRef.current = activeConnectionId;
+  const isWindowServerActiveRef = useRef(isWindowServerActive);
+  isWindowServerActiveRef.current = isWindowServerActive;
 
   const tabInstances = useRef<Map<string, TabInstance>>(new Map());
   const containersRef = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -183,7 +205,8 @@ export default function TerminalApp() {
 
   const fitAndResizeTab = useCallback((tabId: string) => {
     const inst = tabInstances.current.get(tabId);
-    if (!inst || inst.disposed) return;
+    const el = containersRef.current.get(tabId);
+    if (!inst || inst.disposed || !el || el.clientWidth === 0 || el.clientHeight === 0) return;
     try {
       inst.fitAddon.fit();
       const rows = inst.term.rows;
@@ -204,6 +227,14 @@ export default function TerminalApp() {
   const fitActiveTerminal = useCallback(() => {
     fitAndResizeTab(activeTabRef.current);
   }, [fitAndResizeTab]);
+
+  useEffect(() => {
+    if (!isWindowServerActive) return;
+    const timer = setTimeout(() => {
+      fitAndResizeTab(activeTabRef.current);
+    }, 40);
+    return () => clearTimeout(timer);
+  }, [isWindowServerActive, fitAndResizeTab]);
 
   // Viewport resize observer (debounced via rAF)
   useEffect(() => {
@@ -590,6 +621,7 @@ export default function TerminalApp() {
     const handlePayload = (payload: any) => {
       if (!payload || !payload.terminal_id) return;
       const termId: string = payload.terminal_id;
+      if (!tabsRef.current.some((t) => t.id === termId)) return;
 
       let decodedText = '';
       if (typeof payload.text === 'string') {
@@ -709,10 +741,12 @@ export default function TerminalApp() {
   // Sync environment variable updates cleanly across open tabs
   useEffect(() => {
     const handleEnvSync = (e: any) => {
-      const { key, value, action } = e.detail || {};
+      const { key, value, action, connId } = e.detail || {};
       if (!key) return;
+      if (!connId && !isWindowServerActiveRef.current) return;
       const encoder = new TextEncoder();
       tabsRef.current.forEach((tab) => {
+        if (connId && tab.connId !== connId) return;
         const cmd =
           action === 'delete'
             ? `unset ${key}; hash -r\n`
@@ -1007,16 +1041,17 @@ export default function TerminalApp() {
   const isFirstMount = useRef(true);
 
   useEffect(() => {
-    if (!pendingTerminalDir) return;
+    if (!pendingTerminalDir || !isWindowServerActive) return;
     const dir = pendingTerminalDir;
     clearPendingTerminalDir();
 
-    if (isFirstMount.current && tabsRef.current.length === 1 && !tabInstances.current.has('tab-1')) {
+    const firstTabId = tabsRef.current[0]?.id || initialTabId;
+    if (isFirstMount.current && tabsRef.current.length === 1 && !tabInstances.current.has(firstTabId)) {
       isFirstMount.current = false;
       const folderLabel = dir === '/' ? '/' : dir.split('/').filter(Boolean).pop() || dir;
       setTabs([
         {
-          id: 'tab-1',
+          id: firstTabId,
           title: `${folderLabel} (term)`,
           shell: '/bin/bash',
           connId: activeConnectionId,
@@ -1025,22 +1060,23 @@ export default function TerminalApp() {
         },
       ]);
       const cleanDir = dir.replace(/["$`\\]/g, '\\$&');
-      pendingInitialCommandsRef.current.set('tab-1', `cd "${cleanDir}" && clear\n`);
+      pendingInitialCommandsRef.current.set(firstTabId, `cd "${cleanDir}" && clear\n`);
     } else {
       isFirstMount.current = false;
       addTab(activeConnectionId, dir);
     }
-  }, [pendingTerminalDir, activeConnectionId, clearPendingTerminalDir, activeServer, addTab]);
+  }, [pendingTerminalDir, isWindowServerActive, initialTabId, activeConnectionId, clearPendingTerminalDir, activeServer, addTab]);
 
   useEffect(() => {
-    if (!pendingTerminalCommand) return;
+    if (!pendingTerminalCommand || !isWindowServerActive) return;
     const req = pendingTerminalCommand;
     clearTerminalCommand();
 
     const cmdStr = req.cmd.endsWith('\n') || req.cmd.endsWith('\r') ? req.cmd : req.cmd + '\n';
+    const firstTabId = tabsRef.current[0]?.id || initialTabId;
 
-    if (req.newTab && (!isFirstMount.current || tabInstances.current.has('tab-1'))) {
-      const newId = `tab-cmd-${Date.now()}`;
+    if (req.newTab && (!isFirstMount.current || tabInstances.current.has(firstTabId))) {
+      const newId = createUniqueTabId('tab-cmd');
       const connId = activeConnectionId || 'default';
       const s = connections.find((c) => c.id === connId) || activeServer;
       const serverLabel = s?.name || s?.host || 'Server';
@@ -1062,11 +1098,11 @@ export default function TerminalApp() {
       return;
     }
 
-    if (!tabInstances.current.has('tab-1')) {
+    if (!tabInstances.current.has(firstTabId)) {
       if (req.title) {
-        setTabs((prev) => prev.map((t) => (t.id === 'tab-1' ? { ...t, title: req.title! } : t)));
+        setTabs((prev) => prev.map((t) => (t.id === firstTabId ? { ...t, title: req.title! } : t)));
       }
-      pendingInitialCommandsRef.current.set('tab-1', cmdStr);
+      pendingInitialCommandsRef.current.set(firstTabId, cmdStr);
       return;
     }
 
@@ -1085,15 +1121,18 @@ export default function TerminalApp() {
       }
     };
     sendWithRetry();
-  }, [pendingTerminalCommand, activeTab, activeConnectionId, clearTerminalCommand, connections, activeServer]);
+  }, [pendingTerminalCommand, isWindowServerActive, initialTabId, activeTab, activeConnectionId, clearTerminalCommand, connections, activeServer]);
 
   useEffect(() => {
     const handleRunCmdEvent = (e: any) => {
       const detail = e.detail;
       if (!detail || !detail.cmd) return;
+      if (detail.connId ? detail.connId !== activeConnectionId : !isWindowServerActiveRef.current) {
+        return;
+      }
       const cmdStr = detail.cmd.endsWith('\n') || detail.cmd.endsWith('\r') ? detail.cmd : detail.cmd + '\n';
       if (detail.newTab) {
-        const newId = `tab-cmd-${Date.now()}`;
+        const newId = createUniqueTabId('tab-cmd');
         const connId = activeConnectionId || 'default';
         const s = connections.find((c) => c.id === connId) || activeServer;
         const serverLabel = s?.name || s?.host || 'Server';
@@ -1129,7 +1168,7 @@ export default function TerminalApp() {
   const clearPendingDockerTerminal = useEditorStore((s) => s.clearPendingDockerTerminal);
 
   useEffect(() => {
-    if (!pendingDockerTerminal) return;
+    if (!pendingDockerTerminal || !isWindowServerActive) return;
     const req = pendingDockerTerminal;
     clearPendingDockerTerminal();
 
@@ -1140,7 +1179,7 @@ export default function TerminalApp() {
       return;
     }
 
-    const newId = `tab-docker-${Date.now()}`;
+    const newId = createUniqueTabId('tab-docker');
     const connId = activeConnectionId || 'default';
     const s = connections.find((c) => c.id === connId) || activeServer;
     const serverLabel = s?.name || s?.host || 'Server';

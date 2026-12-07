@@ -46,11 +46,13 @@ export default function Window({
   const windowContextValue = useMemo(() => ({
     windowId: win.id,
     appId: win.appId,
+    serverId: win.serverId,
+    isServerActive: Boolean(isServerActive),
     isFocused: Boolean(win.focused),
     modalContainer,
     focusWindow: () => focusWindow(win.id),
     bringToFront: () => bringToFront(win.id),
-  }), [win.id, win.appId, win.focused, modalContainer, focusWindow, bringToFront]);
+  }), [win.id, win.appId, win.serverId, isServerActive, win.focused, modalContainer, focusWindow, bringToFront]);
 
   // Viewport tracking for precise pixel math
   const [viewport, setViewport] = useState({
