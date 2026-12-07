@@ -5,7 +5,7 @@ fn write_settings_file(path: &std::path::Path, content: &str) -> Result<(), Stri
     #[cfg(unix)]
     {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let temp = parent.join(format!(".settings-{}.tmp", uuid::Uuid::new_v4().simple()));
         let result = (|| -> Result<(), String> {
             let mut file = fs::OpenOptions::new()

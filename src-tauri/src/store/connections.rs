@@ -36,7 +36,7 @@ fn write_connections_file(path: &std::path::Path, content: &str) -> Result<(), S
     #[cfg(unix)]
     {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let temp = parent.join(format!(".connections-{}.tmp", uuid::Uuid::new_v4().simple()));
         let result = (|| -> Result<(), String> {
             let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
