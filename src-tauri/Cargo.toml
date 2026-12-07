@@ -33,7 +33,7 @@ log = "0.4"
 env_logger = "0.11"
 async-trait = "0.1"
 parking_lot = "0.12"
-directories = "5"
+directories = "6"
 lazy_static = "1.5"
 url = "2"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "mysql", "postgres", "sqlite", "chrono", "uuid", "json"] }
