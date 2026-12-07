@@ -1,3 +1,14 @@
+fn valid_host_or_domain(value: &str) -> bool {
+    if value.is_empty() || value.len() > 253 || value.starts_with('-') || value.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']' | '%'))
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use crate::AppState;
@@ -105,7 +116,13 @@ pub async fn network_ports(
 
     if list.is_empty() {
         // Fallback: netstat -tunlp
-        let (n_out, _) = run_cmd(&state, &conn_id, "netstat -tunlp 2>/dev/null").await;
+        let (n_out, n_code) = run_cmd(&state, &conn_id, "netstat -tunlp 2>/dev/null").await;
+        if n_code == -1 {
+            return Err("No active SSH connection.".into());
+        }
+        if n_code != 0 && n_out.is_empty() {
+            return Err("Unable to inspect listening ports: neither ss nor netstat is available.".into());
+        }
         for line in n_out.lines() {
             let parts: Vec<&str> = line.split_whitespace().collect();
             if parts.len() >= 6 && (parts[0].starts_with("tcp") || parts[0].starts_with("udp")) {
@@ -167,8 +184,11 @@ pub async fn network_connections(
 ) -> Result<Vec<ActiveConnection>, String> {
     let (stdout, code) = run_cmd(&state, &conn_id, "ss -tnp state established 2>/dev/null").await;
 
-    if code == -1 && stdout.is_empty() {
+    if code == -1 {
         return Err("No active SSH connection.".into());
+    }
+    if code != 0 && stdout.is_empty() {
+        return Err("Unable to inspect established connections: ss is unavailable or failed.".into());
     }
 
     let mut list = Vec::new();
@@ -206,26 +226,29 @@ pub async fn network_ping(
     conn_id: String,
     host: String,
 ) -> Result<String, String> {
-    // Validate host (no shell metacharacters)
-    if host.chars().any(|c| matches!(c, ';' | '&' | '|' | '`' | '$' | '(' | ')' | '<' | '>')) {
+    if !valid_host_or_domain(&host) {
         return Err(format!("Invalid host: {}", host));
     }
+    let host_arg = shell_quote(&host);
 
     let (stdout, code) = run_cmd(
         &state,
         &conn_id,
-        &format!("ping -c 4 -W 3 '{}' 2>&1", host),
+        &format!("ping -c 4 -W 3 -- {} 2>&1", host_arg),
     ).await;
 
     if code == -1 {
         return Err("No active SSH connection.".into());
     }
 
+    if code != 0 {
+        return Err(format!("Ping to '{}' failed: {}", host, stdout.trim()));
+    }
     if !stdout.is_empty() {
         return Ok(stdout);
     }
 
-    Err(format!("ping to '{}' returned no output.", host))
+    Err(format!("Ping to '{}' returned no output.", host))
 }
 
 #[tauri::command]
@@ -234,15 +257,16 @@ pub async fn network_dns_lookup(
     conn_id: String,
     domain: String,
 ) -> Result<String, String> {
-    if domain.chars().any(|c| matches!(c, ';' | '&' | '|' | '`' | '$' | '(' | ')' | '<' | '>')) {
+    if !valid_host_or_domain(&domain) {
         return Err(format!("Invalid domain: {}", domain));
     }
+    let domain_arg = shell_quote(&domain);
 
     // Try dig first, fall back to host, then nslookup
     let (stdout, code) = run_cmd(
         &state,
         &conn_id,
-        &format!("dig +noall +answer +comments '{}' 2>/dev/null || host '{}' 2>/dev/null || nslookup '{}' 2>&1", domain, domain, domain),
+        &format!("dig +noall +answer +comments {0} 2>/dev/null || host {0} 2>/dev/null || nslookup {0} 2>&1", domain_arg),
     ).await;
 
     if code == -1 {
@@ -266,16 +290,28 @@ pub async fn network_kill_port(
     pid: Option<u32>,
     signal: Option<String>,
 ) -> Result<String, String> {
+    if port == 0 {
+        return Err("Port must be between 1 and 65535.".into());
+    }
     let sig_name = signal.unwrap_or_else(|| "KILL".to_string()).to_uppercase();
     let sig_num = match sig_name.as_str() {
         "TERM" | "SIGTERM" | "15" => "15",
         "HUP" | "SIGHUP" | "1" => "1",
         "INT" | "SIGINT" | "2" => "2",
-        _ => "9", // Default SIGKILL
+        "KILL" | "SIGKILL" | "9" => "9",
+        _ => return Err("Signal must be TERM, HUP, INT, or KILL.".into()),
     };
-    let proto = protocol.to_lowercase();
-    let proto_clean = if proto.contains("udp") { "udp" } else { "tcp" };
+    let proto_clean = match protocol.trim().to_ascii_lowercase().as_str() {
+        "udp" => "udp",
+        "tcp" => "tcp",
+        _ => return Err("Protocol must be tcp or udp.".into()),
+    };
+    if pid == Some(0) {
+        return Err("PID must be greater than zero.".into());
+    }
     let pid_str = pid.map(|p| p.to_string()).unwrap_or_else(|| "none".to_string());
+    let ss_flag = if proto_clean == "udp" { "u" } else { "t" };
+    let lsof_proto = if proto_clean == "udp" { "UDP" } else { "TCP" };
 
     let script = format!(
         r#"
@@ -283,52 +319,60 @@ PORT={port}
 PROTO="{proto}"
 SIG="{sig}"
 PID="{pid_target}"
+command -v ss >/dev/null 2>&1 || {{ echo 'ss utility is required to verify port status' >&2; exit 1; }}
 
-# 1. Kill by PID if provided
-if [ "$PID" != "none" ] && [ "$PID" -gt 0 ] 2>/dev/null; then
-    kill -"$SIG" "$PID" 2>/dev/null || true
-    sleep 0.2
-fi
-
-# 2. Try fuser if available
-if command -v fuser >/dev/null 2>&1; then
-    fuser -k -"$SIG" "$PORT/$PROTO" 2>/dev/null || true
-fi
-
-# 3. Try lsof if available
-if command -v lsof >/dev/null 2>&1; then
-    lsof -ti:"$PORT" 2>/dev/null | xargs -r kill -"$SIG" 2>/dev/null || true
-fi
-
-# 4. Try ss process identification
-PIDS=$(ss -lptn "sport = :$PORT" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2)
-for P in $PIDS; do
-    if [ -n "$P" ]; then
-        kill -"$SIG" "$P" 2>/dev/null || true
-    fi
-done
-
-sleep 0.2
-RECHECK=$(ss -lptn "sport = :$PORT" 2>/dev/null | grep -c ":$PORT" || echo 0)
-if [ "$RECHECK" -eq 0 ]; then
-    echo "SUCCESS: Port :$PORT freed successfully."
+# Identify listeners first; never kill an arbitrary PID supplied by the caller.
+PIDS=$(ss -H -l{ss_flag}np "sport = :$PORT" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2)
+if [ "$PID" != "none" ]; then
+    case " $PIDS " in
+        *" $PID "*) kill -"$SIG" "$PID" 2>/dev/null || true ;;
+        *) echo "PID $PID is not listening on $PROTO port $PORT" >&2; exit 1 ;;
+    esac
 else
-    echo "SIGNAL_SENT: Termination signal sent to port :$PORT."
+    # 2. Try fuser if available
+    if command -v fuser >/dev/null 2>&1; then
+        fuser -k -"$SIG" "$PORT/$PROTO" 2>/dev/null || true
+    fi
+
+    # 3. Try lsof if available
+    if command -v lsof >/dev/null 2>&1; then
+        lsof -ti{lsof_proto}:$PORT 2>/dev/null | xargs -r kill -"$SIG" 2>/dev/null || true
+    fi
+
+    # 4. Signal all remaining listeners identified for this port and protocol
+    for P in $PIDS; do
+        if [ -n "$P" ]; then kill -"$SIG" "$P" 2>/dev/null || true; fi
+    done
+fi
+
+# Wait up to two seconds and verify the listener actually disappeared.
+RECHECK=1
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    RECHECK=$(ss -H -l{ss_flag}n "sport = :$PORT" 2>/dev/null | wc -l)
+    [ "$RECHECK" -eq 0 ] && break
+    sleep 0.2
+done
+if [ "$RECHECK" -eq 0 ]; then
+    echo "SUCCESS: {proto_clean} port :$PORT is no longer listening."
+else
+    echo "ERROR: {proto_clean} port :$PORT is still listening after the signal." >&2
+    exit 1
 fi
 "#,
         port = port,
         proto = proto_clean,
         sig = sig_num,
         pid_target = pid_str,
+        ss_flag = ss_flag,
+        lsof_proto = lsof_proto,
+        proto_clean = proto_clean,
     );
 
-    let (stdout, _) = crate::ssh::exec::run_cmd_priv(&state, &conn_id, &script).await;
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
-        Ok(format!("Signal SIG{} sent to port :{}", sig_num, port))
-    } else {
-        Ok(trimmed.to_string())
+    let (stdout, code) = crate::ssh::exec::run_cmd_priv(&state, &conn_id, &script).await;
+    if code != 0 {
+        return Err(format!("Failed to free {} port {}: {}", proto_clean, port, stdout.trim()));
     }
+    Ok(stdout.trim().to_string())
 }
 
 /// Retrieve real-time network bandwidth, transfer rate, packets, errors, drops and link properties

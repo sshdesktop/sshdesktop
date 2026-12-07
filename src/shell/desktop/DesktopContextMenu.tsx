@@ -3,10 +3,11 @@ import {
   Folder, FileCode, Plus, Sliders, RefreshCw, Layers3, Check,
   LayoutGrid, Palette, Sun, Moon, Minimize2, Lock, Terminal,
   Copy, Scissors, ClipboardPaste, Trash2, Layers, Archive,
-  Eye, Info, FileArchive, CheckSquare
+  Eye, Info, FileArchive, CheckSquare, Columns, SplitSquareVertical
 } from 'lucide-react';
-import { DesktopItem, DesktopContextMenuState, DesktopItemMenuState, ICON_CONFIGS } from './types';
-import { useSettingsStore, useFileClipboardStore } from '../../lib/store';
+import { DesktopItem, DesktopContextMenuState, DesktopItemMenuState } from './types';
+import { useSettingsStore, useFileClipboardStore, useWindowStore } from '../../lib/store';
+import { clampContextMenuPosition } from '../desktop-utils';
 
 interface DesktopContextMenuProps {
   desktopMenu: DesktopContextMenuState | null;
@@ -33,6 +34,9 @@ interface DesktopContextMenuProps {
   onLockScreen: () => void;
   onOpenTerminalHere: () => void;
   onResetItemPosition: (item: DesktopItem) => void;
+  enableGridSnap?: boolean;
+  onToggleGridSnap?: () => void;
+  onAutoArrange?: (mode: 'name' | 'kind') => void;
 }
 
 export default function DesktopContextMenu({
@@ -60,8 +64,11 @@ export default function DesktopContextMenu({
   onLockScreen,
   onOpenTerminalHere,
   onResetItemPosition,
+  enableGridSnap = true,
+  onToggleGridSnap,
+  onAutoArrange,
 }: DesktopContextMenuProps) {
-  const { theme, updateSettings, desktopIconSize, autoHideDock } = useSettingsStore();
+  const { theme, updateSettings, desktopIconSize, autoHideDock, dockPosition } = useSettingsStore();
   const { clipboard, setClipboard } = useFileClipboardStore();
   const menuRef = useRef<HTMLDivElement | null>(null);
 
@@ -114,9 +121,15 @@ export default function DesktopContextMenu({
   // 1. Desktop Canvas Context Menu
   if (desktopMenu) {
     const menuWidth = 260;
-    const menuHeight = 520;
-    const clampedX = Math.max(12, Math.min(desktopMenu.x, window.innerWidth - menuWidth - 12));
-    const clampedY = Math.max(36, Math.min(desktopMenu.y, window.innerHeight - menuHeight - 16));
+    const menuHeight = 680;
+    const { x: clampedX, y: clampedY } = clampContextMenuPosition(
+      desktopMenu.x,
+      desktopMenu.y,
+      menuWidth,
+      menuHeight,
+      typeof window !== 'undefined' ? window.innerWidth : 1920,
+      typeof window !== 'undefined' ? window.innerHeight : 1080
+    );
 
     return (
       <div
@@ -181,6 +194,29 @@ export default function DesktopContextMenu({
           ))}
         </div>
 
+        {/* Start Bar (Dock) Position Switcher */}
+        <div className={`px-3.5 py-1 mt-1 text-[10px] font-semibold uppercase tracking-wider ${isLight ? 'text-slate-500' : 'text-gray-400'}`}>
+          Start Bar Position
+        </div>
+        <div className={`flex items-center space-x-1 px-2 py-1 mx-1 rounded-lg ${isLight ? 'bg-slate-100' : 'bg-white/[0.04]'}`}>
+          {(['bottom', 'left', 'right', 'top'] as const).map(pos => (
+            <button
+              key={pos}
+              type="button"
+              onClick={() => { updateSettings({ dockPosition: pos }); onClose(); }}
+              className={`flex-1 py-1 rounded text-[10px] font-medium capitalize transition-colors cursor-pointer ${
+                dockPosition === pos
+                  ? 'bg-blue-600 text-white font-bold shadow-sm'
+                  : isLight
+                  ? 'text-slate-600 hover:text-slate-900 hover:bg-slate-200'
+                  : 'text-gray-300 hover:text-white hover:bg-white/10'
+              }`}
+            >
+              {pos}
+            </button>
+          ))}
+        </div>
+
         {/* Auto-Hide Dock Toggle */}
         <div
           onClick={() => { updateSettings({ autoHideDock: !autoHideDock }); onClose(); }}
@@ -227,6 +263,20 @@ export default function DesktopContextMenu({
           ))}
         </div>
 
+        {/* Snap to Grid Toggle */}
+        {onToggleGridSnap && (
+          <div
+            onClick={() => { onToggleGridSnap(); onClose(); }}
+            className="px-3.5 py-1.5 hover:bg-blue-600 hover:text-white rounded-lg mx-1 flex items-center justify-between cursor-pointer"
+          >
+            <div className="flex items-center space-x-2.5">
+              <LayoutGrid className="w-4 h-4 text-emerald-400" />
+              <span>Snap Icons to Grid</span>
+            </div>
+            {enableGridSnap && <Check className="w-3.5 h-3.5 text-blue-400" />}
+          </div>
+        )}
+
         {/* Clean Up Desktop */}
         <div
           onClick={() => { onCleanUpDesktop(); onClose(); }}
@@ -235,6 +285,26 @@ export default function DesktopContextMenu({
           <RefreshCw className="w-4 h-4 text-cyan-400" />
           <span>Clean Up Desktop</span>
         </div>
+
+        {/* Auto Arrange Shortcuts */}
+        {onAutoArrange && (
+          <>
+            <div
+              onClick={() => { onAutoArrange('name'); onClose(); }}
+              className="px-3.5 py-1.5 hover:bg-blue-600 hover:text-white rounded-lg mx-1 flex items-center space-x-2.5 cursor-pointer mt-0.5"
+            >
+              <Sliders className="w-4 h-4 text-indigo-400" />
+              <span>Auto Arrange by Name</span>
+            </div>
+            <div
+              onClick={() => { onAutoArrange('kind'); onClose(); }}
+              className="px-3.5 py-1.5 hover:bg-blue-600 hover:text-white rounded-lg mx-1 flex items-center space-x-2.5 cursor-pointer mt-0.5"
+            >
+              <Layers3 className="w-4 h-4 text-amber-400" />
+              <span>Auto Arrange by Kind</span>
+            </div>
+          </>
+        )}
 
         {/* Reset / Align Icons to Grid */}
         <div
@@ -289,6 +359,46 @@ export default function DesktopContextMenu({
           <span>Toggle {theme === 'dark' ? 'Light Mode' : 'Dark Mode'}</span>
         </div>
 
+        <div className={`my-1.5 border-t mx-2 ${isLight ? 'border-slate-200' : 'border-white/10'}`} />
+
+        {/* Window Layout Management */}
+        <div className={`px-3.5 py-1 text-[10px] font-semibold uppercase tracking-wider flex items-center justify-between ${isLight ? 'text-slate-500' : 'text-gray-400'}`}>
+          <span>Window Layouts</span>
+          <LayoutGrid className="w-3 h-3 text-emerald-400" />
+        </div>
+        
+        <div
+          onClick={() => { useWindowStore.getState().cascadeWindows(); onClose(); }}
+          className="px-3.5 py-1.5 hover:bg-blue-600 hover:text-white rounded-lg mx-1 flex items-center space-x-2.5 cursor-pointer"
+        >
+          <SplitSquareVertical className="w-4 h-4 text-amber-400" />
+          <span>Cascade Windows</span>
+        </div>
+
+        <div
+          onClick={() => { useWindowStore.getState().tileWindowsVertically(); onClose(); }}
+          className="px-3.5 py-1.5 hover:bg-blue-600 hover:text-white rounded-lg mx-1 flex items-center space-x-2.5 cursor-pointer"
+        >
+          <Columns className="w-4 h-4 text-blue-400" />
+          <span>Tile Side-by-Side (Columns)</span>
+        </div>
+
+        <div
+          onClick={() => { useWindowStore.getState().tileWindowsHorizontally(); onClose(); }}
+          className="px-3.5 py-1.5 hover:bg-blue-600 hover:text-white rounded-lg mx-1 flex items-center space-x-2.5 cursor-pointer"
+        >
+          <Layers className="w-4 h-4 text-cyan-400" />
+          <span>Tile Stacked (Rows)</span>
+        </div>
+
+        <div
+          onClick={() => { useWindowStore.getState().tileWindowsGrid(); onClose(); }}
+          className="px-3.5 py-1.5 hover:bg-blue-600 hover:text-white rounded-lg mx-1 flex items-center space-x-2.5 cursor-pointer"
+        >
+          <LayoutGrid className="w-4 h-4 text-emerald-400" />
+          <span>Tile 2x2 Grid Matrix</span>
+        </div>
+
         {/* Show Desktop */}
         <div
           onClick={() => { onMinimizeAllWindows(); onClose(); }}
@@ -328,10 +438,15 @@ export default function DesktopContextMenu({
   if (desktopItemMenu) {
     const item = desktopItemMenu.item;
     const menuWidth = 250;
-    const menuHeight = 360;
-    // Strict boundary clamping so options NEVER get hidden or cut off outside viewport!
-    const clampedX = Math.max(12, Math.min(desktopItemMenu.x, window.innerWidth - menuWidth - 12));
-    const clampedY = Math.max(36, Math.min(desktopItemMenu.y, window.innerHeight - menuHeight - 16));
+    const menuHeight = 380;
+    const { x: clampedX, y: clampedY } = clampContextMenuPosition(
+      desktopItemMenu.x,
+      desktopItemMenu.y,
+      menuWidth,
+      menuHeight,
+      typeof window !== 'undefined' ? window.innerWidth : 1920,
+      typeof window !== 'undefined' ? window.innerHeight : 1080
+    );
     const archiveFile = isArchive(item.label);
 
     return (

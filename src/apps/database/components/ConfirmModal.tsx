@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle, Trash2, X, AlertCircle } from 'lucide-react';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface ConfirmModalProps {
   isOpen: boolean;
@@ -67,8 +68,8 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="bg-[#1e1e2e]/95 border border-white/10 rounded-2xl shadow-2xl w-full max-w-md overflow-hidden flex flex-col animate-in fade-in zoom-in duration-150">
+    <PortalModal isOpen={isOpen} onClose={handleClose}>
+      <div className="bg-[#1e1e2e]/95 border border-white/10 rounded-2xl shadow-2xl w-full max-w-md overflow-hidden flex flex-col animate-in fade-in zoom-in-95 duration-150">
         
         {/* Header */}
         <div className="px-6 py-4 border-b border-white/10 flex items-center justify-between bg-black/20">
@@ -134,7 +135,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
         </div>
 
       </div>
-    </div>
+    </PortalModal>
   );
 };
 

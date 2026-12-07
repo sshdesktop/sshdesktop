@@ -74,6 +74,14 @@ if [ -f "$CURRENT_DIR/server.js" ] && [ -d "$CURRENT_DIR/dist" ]; then
   cp -r "$CURRENT_DIR/dist" "$INSTALL_DIR/"
   cp "$CURRENT_DIR/server.js" "$INSTALL_DIR/"
   cp "$CURRENT_DIR/package.json" "$INSTALL_DIR/"
+  if [ -f "$CURRENT_DIR/package-lock.json" ]; then
+    cp "$CURRENT_DIR/package-lock.json" "$INSTALL_DIR/"
+  fi
+  if [ -f "$CURRENT_DIR/embedded-dist.js" ]; then
+    cp "$CURRENT_DIR/embedded-dist.js" "$INSTALL_DIR/"
+  else
+    echo 'export const EMBEDDED_FILES = {};' > "$INSTALL_DIR/embedded-dist.js"
+  fi
 else
   # Running from standalone 1-liner: ensure dist and server.js exist
   if [ -d "./dist" ]; then
@@ -81,6 +89,29 @@ else
   fi
   if [ -f "./server.js" ]; then
     cp ./server.js "$INSTALL_DIR/"
+  fi
+  if [ -f "./package.json" ]; then
+    cp ./package.json "$INSTALL_DIR/"
+  fi
+  if [ -f "./package-lock.json" ]; then
+    cp ./package-lock.json "$INSTALL_DIR/"
+  fi
+  if [ -f "./embedded-dist.js" ]; then
+    cp ./embedded-dist.js "$INSTALL_DIR/"
+  elif [ ! -f "$INSTALL_DIR/embedded-dist.js" ]; then
+    echo 'export const EMBEDDED_FILES = {};' > "$INSTALL_DIR/embedded-dist.js"
+  fi
+fi
+
+if [ -f "$INSTALL_DIR/package.json" ]; then
+  if ! command -v npm >/dev/null 2>&1; then
+    echo -e "${RED}[ERROR] npm is required to install production backend dependencies.${NC}"
+    exit 1
+  fi
+  if [ -f "$INSTALL_DIR/package-lock.json" ]; then
+    (cd "$INSTALL_DIR" && npm ci --omit=dev --no-audit --no-fund)
+  else
+    (cd "$INSTALL_DIR" && npm install --omit=dev --no-audit --no-fund)
   fi
 fi
 
@@ -106,13 +137,21 @@ After=network.target
 
 [Service]
 Type=simple
-User=root
-WorkingDirectory=${INSTALL_DIR}
+DynamicUser=yes
+StateDirectory=sshdesktop
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/sshdesktop
 Environment=PORT=${PORT}
 Environment=HOST=0.0.0.0
-ExecStart=$(which node) ${INSTALL_DIR}/server.js
+Environment=BACKEND_HOST=127.0.0.1
+Environment=SSHDESKTOP_DATA_DIR=/var/lib/sshdesktop
+ExecStart=$(which node) ${INSTALL_DIR}/server.js --data-dir /var/lib/sshdesktop
 Restart=always
 RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
 
 [Install]
 WantedBy=multi-user.target
@@ -141,7 +180,7 @@ echo -e "     ${CYAN}http://${PRIMARY_IP}:${PORT}${NC}"
 echo ""
 echo -e "  ${BOLD}🔒 Authentication Gate Credentials:${NC}"
 echo -e "     Username:  ${YELLOW}admin${NC}"
-echo -e "     Password:  ${YELLOW}sshdesktop${NC}"
+echo -e "     Password:  ${YELLOW}sudo cat /var/lib/sshdesktop/initial-admin-credentials.txt${NC}"
 echo ""
 echo -e "  ${BOLD}Service Management Commands:${NC}"
 echo -e "     Check Status: ${BOLD}systemctl status sshdesktop-web${NC}"

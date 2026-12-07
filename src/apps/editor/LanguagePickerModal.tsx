@@ -16,6 +16,7 @@ import {
   searchLanguages,
   getLanguageDisplayName
 } from './languages';
+import { PortalModal } from '../../components/PortalModal';
 
 interface LanguagePickerModalProps {
   isOpen: boolean;
@@ -50,7 +51,7 @@ export const LanguagePickerModal: React.FC<LanguagePickerModalProps> = ({
     }
   }, [isOpen]);
 
-  // Categories for filter pills
+  // Categories for filter pills (covers every LanguageDefinition['category'])
   const categories = useMemo(() => [
     'All',
     'Popular',
@@ -60,7 +61,9 @@ export const LanguagePickerModal: React.FC<LanguagePickerModalProps> = ({
     'Scripting',
     'Database',
     'Markup',
-  ], []);
+    'Systems',
+    'Other',
+  ].filter(cat => cat === 'All' || cat === 'Popular' || ALL_LANGUAGES.some(l => l.category === cat)), []);
 
   // Filtered languages based on search query and category
   const filteredLanguages = useMemo(() => {
@@ -113,10 +116,7 @@ export const LanguagePickerModal: React.FC<LanguagePickerModalProps> = ({
   if (!isOpen) return null;
 
   return (
-    <div
-      className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-start justify-center pt-16 p-4 animate-in fade-in duration-100 select-none"
-      onClick={onClose}
-    >
+    <PortalModal isOpen={isOpen} onClose={onClose} className="!items-start pt-16">
       <div
         className="w-full max-w-xl bg-[#181825] border border-white/15 rounded-xl shadow-2xl flex flex-col overflow-hidden animate-in zoom-in-95 duration-100 max-h-[80vh]"
         onClick={e => e.stopPropagation()}
@@ -268,6 +268,13 @@ export const LanguagePickerModal: React.FC<LanguagePickerModalProps> = ({
                   </div>
 
                   <div className="flex items-center space-x-2 shrink-0 ml-2">
+                    <span
+                      className="text-[9px] px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-300 border border-blue-500/20 font-mono flex items-center gap-0.5"
+                      title="IntelliSense keywords, snippets, and buffer symbol completions enabled"
+                    >
+                      <Sparkles className="w-2.5 h-2.5" />
+                      <span>Smart</span>
+                    </span>
                     <span className="text-[9px] px-1.5 py-0.5 rounded bg-white/5 text-gray-400 font-mono">
                       {lang.category}
                     </span>
@@ -289,6 +296,6 @@ export const LanguagePickerModal: React.FC<LanguagePickerModalProps> = ({
           <span>Tip: Press Ctrl+K M anytime to switch language mode</span>
         </div>
       </div>
-    </div>
+    </PortalModal>
   );
 };

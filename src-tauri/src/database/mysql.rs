@@ -1,9 +1,10 @@
+use futures::TryStreamExt;
 use std::time::Instant;
 use super::types::{
     ActiveDatabaseSession, BatchStatementResult, ColumnMeta, DatabaseConnectionConfig,
     DatabaseObject, DriverInstance, QueryResult, ServerCapabilities, urlencoding,
 };
-use super::serialization::{get_mysql_opt_str, get_mysql_str, serialize_mysql_row, split_sql_statements};
+use super::serialization::{get_mysql_opt_str, get_mysql_str, serialize_mysql_row, split_sql_statements_for_engine};
 
 pub async fn connect_mysql(
     effective_host: &str,
@@ -12,9 +13,15 @@ pub async fn connect_mysql(
 ) -> Result<(DriverInstance, ServerCapabilities), String> {
     let pwd = config.password.as_deref().unwrap_or("");
     let ssl_param = if config.use_ssl {
-        if config.ssl_verify { "?ssl-mode=Required" } else { "?ssl-mode=Required" }
+        if config.ssl_verify { "?ssl-mode=VerifyIdentity" } else { "?ssl-mode=Required" }
     } else {
         "?ssl-mode=Disabled"
+    };
+
+    let host_part = if effective_host.contains(':') && !effective_host.starts_with('[') {
+        format!("[{}]", effective_host)
+    } else {
+        effective_host.to_string()
     };
 
     let db_name = config.database.trim();
@@ -23,7 +30,7 @@ pub async fn connect_mysql(
             "mysql://{}:{}@{}:{}{}",
             urlencoding(&config.username),
             urlencoding(pwd),
-            effective_host,
+            host_part,
             effective_port,
             ssl_param
         )
@@ -32,16 +39,25 @@ pub async fn connect_mysql(
             "mysql://{}:{}@{}:{}/{}{}",
             urlencoding(&config.username),
             urlencoding(pwd),
-            effective_host,
+            host_part,
             effective_port,
-            db_name,
+            urlencoding(db_name),
             ssl_param
         )
     };
 
+    let read_only_flag = config.read_only;
     let connect_res = sqlx::mysql::MySqlPoolOptions::new()
         .max_connections(5)
         .acquire_timeout(std::time::Duration::from_secs(config.timeout_seconds.unwrap_or(8)))
+        .after_connect(move |conn, _meta| {
+            Box::pin(async move {
+                if read_only_flag {
+                    sqlx::Executor::execute(conn, "SET SESSION TRANSACTION READ ONLY").await?;
+                }
+                Ok(())
+            })
+        })
         .connect(&url)
         .await;
 
@@ -54,13 +70,21 @@ pub async fn connect_mysql(
                     "mysql://{}:{}@{}:{}{}",
                     urlencoding(&config.username),
                     urlencoding(pwd),
-                    effective_host,
+                    host_part,
                     effective_port,
                     ssl_param
                 );
                 sqlx::mysql::MySqlPoolOptions::new()
                     .max_connections(5)
                     .acquire_timeout(std::time::Duration::from_secs(config.timeout_seconds.unwrap_or(8)))
+                    .after_connect(move |conn, _meta| {
+                        Box::pin(async move {
+                            if read_only_flag {
+                                sqlx::Executor::execute(conn, "SET SESSION TRANSACTION READ ONLY").await?;
+                            }
+                            Ok(())
+                        })
+                    })
                     .connect(&fallback_url)
                     .await
                     .map_err(|fe| format!("MySQL connection error: {} (fallback also failed: {})", e, fe))?
@@ -97,6 +121,29 @@ pub async fn connect_mysql(
     Ok((DriverInstance::MySql(pool), capabilities))
 }
 
+async fn exec_mysql_stmt(
+    pool: &sqlx::MySqlPool,
+    stmt: &str,
+) -> Result<sqlx::mysql::MySqlQueryResult, sqlx::Error> {
+    sqlx::raw_sql(stmt).execute(pool).await
+}
+
+async fn fetch_mysql_stmt(
+    pool: &sqlx::MySqlPool,
+    stmt: &str,
+    max_rows: usize,
+) -> Result<Vec<sqlx::mysql::MySqlRow>, sqlx::Error> {
+    let mut rows = Vec::with_capacity(max_rows.min(1024));
+    let mut row_stream = sqlx::raw_sql(stmt).fetch(pool);
+    while let Some(row) = row_stream.try_next().await? {
+        rows.push(row);
+        if rows.len() > max_rows {
+            break;
+        }
+    }
+    Ok(rows)
+}
+
 pub async fn execute_query_mysql(
     pool: &sqlx::MySqlPool,
     query: &str,
@@ -104,10 +151,13 @@ pub async fn execute_query_mysql(
     session: &ActiveDatabaseSession,
     start: Instant,
 ) -> Result<QueryResult, String> {
-    let statements = split_sql_statements(query);
+    let server_version = session.capabilities.server_version.clone();
+
+    let statements = split_sql_statements_for_engine(query, "mysql");
     if statements.is_empty() {
         return Err("Query string is empty".to_string());
     }
+    let num_stmts = statements.len();
 
     let mut final_cols = Vec::new();
     let mut final_rows = Vec::new();
@@ -115,9 +165,9 @@ pub async fn execute_query_mysql(
     let mut last_insert_id = None;
     let mut warnings = Vec::new();
     let mut batch_results = Vec::new();
-    let num_stmts = statements.len();
 
-    for (stmt_idx, stmt) in statements.iter().enumerate() {
+    let mut remaining_rows = limit;
+    for (stmt_idx, stmt) in statements.into_iter().enumerate() {
         let stmt_start = Instant::now();
         let s_upper = stmt.trim().to_uppercase();
         let is_mutation = !s_upper.starts_with("SELECT")
@@ -129,8 +179,7 @@ pub async fn execute_query_mysql(
             && !s_upper.contains("RETURNING");
 
         if is_mutation {
-            let res = sqlx::raw_sql(stmt)
-                .execute(pool)
+            let res = exec_mysql_stmt(pool, &stmt)
                 .await
                 .map_err(|e| format!("MySQL error (statement {}/{}): {}", stmt_idx + 1, num_stmts, e))?;
 
@@ -147,7 +196,7 @@ pub async fn execute_query_mysql(
                 warnings.push(format!("Statement {}/{}: {} rows affected", stmt_idx + 1, num_stmts, aff));
             }
             batch_results.push(BatchStatementResult {
-                statement: stmt.to_string(),
+                statement: stmt,
                 columns: Vec::new(),
                 rows: Vec::new(),
                 affected_rows: aff,
@@ -156,10 +205,14 @@ pub async fn execute_query_mysql(
                 error: None,
             });
         } else {
-            let rows = sqlx::raw_sql(stmt)
-                .fetch_all(pool)
+            let mut rows = fetch_mysql_stmt(pool, &stmt, remaining_rows)
                 .await
                 .map_err(|e| format!("MySQL error (statement {}/{}): {}", stmt_idx + 1, num_stmts, e))?;
+            let truncated = rows.len() > remaining_rows;
+            if truncated {
+                rows.truncate(remaining_rows);
+                warnings.push(format!("Statement {}/{}: result truncated to {} rows", stmt_idx + 1, num_stmts, remaining_rows));
+            }
 
             let mut cols_meta = Vec::new();
             let mut json_rows = Vec::new();
@@ -175,6 +228,7 @@ pub async fn execute_query_mysql(
                 json_rows.push(val);
             }
 
+            remaining_rows = remaining_rows.saturating_sub(rows.len());
             if num_stmts > 1 {
                 warnings.push(format!("Statement {}/{}: {} rows returned", stmt_idx + 1, num_stmts, rows.len()));
             }
@@ -186,7 +240,7 @@ pub async fn execute_query_mysql(
             total_affected += rows.len() as u64;
 
             batch_results.push(BatchStatementResult {
-                statement: stmt.to_string(),
+                statement: stmt,
                 columns: cols_meta,
                 rows: json_rows,
                 affected_rows: rows.len() as u64,
@@ -204,7 +258,7 @@ pub async fn execute_query_mysql(
         last_insert_id,
         execution_time_ms: start.elapsed().as_secs_f64() * 1000.0,
         command_type: "SQL".to_string(),
-        server_version: Some(session.capabilities.server_version.clone()),
+        server_version: Some(server_version),
         warnings,
         all_results: if batch_results.len() > 1 { Some(batch_results) } else { None },
     })

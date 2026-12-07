@@ -23,6 +23,7 @@ import {
   ChevronDown as DropdownIcon
 } from 'lucide-react';
 import { TableItem, RoutineItem, TriggerItem, DbEngine } from '../types';
+import { escapeSqlIdentifier } from '../database-utils';
 import { ConfirmModal } from './ConfirmModal';
 import { PortalContextMenu } from '../../../components/PortalContextMenu';
 
@@ -182,18 +183,18 @@ export const SchemaTreeView: React.FC<SchemaTreeViewProps> = ({
 
   // SQL Generator Helpers
   const generateSelectSql = (tbl: string) => {
-    const quote = ['mysql', 'mariadb'].includes(engine) ? '`' : '"';
-    return `SELECT * FROM ${quote}${tbl}${quote} LIMIT 100;`;
+    const escaped = escapeSqlIdentifier(tbl, engine);
+    return `SELECT * FROM ${escaped} LIMIT 100;`;
   };
 
   const generateInsertSql = (tbl: string) => {
-    const quote = ['mysql', 'mariadb'].includes(engine) ? '`' : '"';
-    return `INSERT INTO ${quote}${tbl}${quote} DEFAULT VALUES;`;
+    const escaped = escapeSqlIdentifier(tbl, engine);
+    return `INSERT INTO ${escaped} DEFAULT VALUES;`;
   };
 
   const generateDropSql = (tbl: string) => {
-    const quote = ['mysql', 'mariadb'].includes(engine) ? '`' : '"';
-    return `DROP TABLE IF EXISTS ${quote}${tbl}${quote};`;
+    const escaped = escapeSqlIdentifier(tbl, engine);
+    return `DROP TABLE IF EXISTS ${escaped};`;
   };
 
   return (

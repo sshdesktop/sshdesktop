@@ -1,3 +1,37 @@
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn valid_device_path(value: &str) -> bool {
+    if value != value.trim() {
+        return false;
+    }
+    let value = value.trim();
+    let v = if let Some(path) = value.strip_prefix("/dev/") {
+        path
+    } else if value.starts_with('/') {
+        // Never accept arbitrary absolute paths such as /etc/passwd as block devices.
+        return false;
+    } else {
+        value
+    };
+    !v.is_empty() && v.len() <= 128
+        && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))
+        && !v.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+}
+
+fn valid_absolute_path(value: &str) -> bool {
+    value.starts_with('/') && value.len() <= 4096
+        && !value.chars().any(|c| c.is_control())
+}
+
+fn fstab_escape(value: &str) -> String {
+    value.replace('\\', "\\134")
+        .replace(' ', "\\040")
+        .replace('\t', "\\011")
+        .replace('#', "\\043")
+}
+
 use serde::{Deserialize, Serialize};
 use crate::AppState;
 use super::monitor::DiskUsage;
@@ -83,18 +117,9 @@ async fn run_sudo(state: &AppState, conn_id: &str, cmd: &str) -> (String, i32) {
 
 fn ensure_parted_script() -> &'static str {
     r#"export PATH="/usr/sbin:/sbin:/usr/local/sbin:$PATH"
-if ! command -v parted >/dev/null 2>&1; then
-    if command -v apt-get >/dev/null 2>&1; then
-        DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq parted >/dev/null 2>&1
-    elif command -v dnf >/dev/null 2>&1; then
-        dnf install -y -q parted >/dev/null 2>&1
-    elif command -v yum >/dev/null 2>&1; then
-        yum install -y -q parted >/dev/null 2>&1
-    elif command -v pacman >/dev/null 2>&1; then
-        pacman -Sy --noconfirm parted >/dev/null 2>&1
-    elif command -v apk >/dev/null 2>&1; then
-        apk add --no-cache parted >/dev/null 2>&1
-    fi
+if ! command -v parted >/dev/null 2>&1 && ! command -v sfdisk >/dev/null 2>&1; then
+    echo "Missing required partitioning dependency 'parted' (or 'sfdisk'). Install 'parted' explicitly via Package Manager before performing partition operations." >&2
+    exit 127
 fi
 "#
 }
@@ -113,9 +138,17 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-pub fn is_critical_system_mount(_mountpoint: Option<&str>) -> bool {
-    // User requested: "disk application system protected feature remove. I manage it."
-    false
+pub fn is_critical_system_mount(mountpoint: Option<&str>) -> bool {
+    match mountpoint {
+        Some(m) => {
+            let trimmed = m.trim();
+            matches!(
+                trimmed,
+                "/" | "/boot" | "/boot/efi" | "/etc" | "/usr" | "/var" | "/dev" | "/proc" | "/sys"
+            )
+        }
+        None => false,
+    }
 }
 
 fn parse_device_json(dev: &serde_json::Value) -> BlockDevice {
@@ -258,16 +291,30 @@ pub async fn disk_usage(state: tauri::State<'_, AppState>, conn_id: String) -> R
 
 #[tauri::command]
 pub async fn disk_smart(state: tauri::State<'_, AppState>, conn_id: String, device: String) -> Result<String, String> {
-    let clean_dev = device.trim_start_matches("/dev/");
-    let cmd = format!("smartctl -H -A /dev/{} 2>/dev/null || smartctl -H /dev/{} 2>/dev/null || echo 'SMART info unavailable for {}'", clean_dev, clean_dev, clean_dev);
-    let (stdout, _) = run_sudo(&state, &conn_id, &cmd).await;
+    if !valid_device_path(&device) {
+        return Err("Invalid block device path.".into());
+    }
+    let dev_path = if device.starts_with("/dev/") { device.clone() } else { format!("/dev/{}", device) };
+    let dev_arg = shell_quote(&dev_path);
+    let cmd = format!("smartctl -H -A {} 2>/dev/null || smartctl -H {} 2>/dev/null || echo 'SMART information unavailable'", dev_arg, dev_arg);
+    let (stdout, code) = run_sudo(&state, &conn_id, &cmd).await;
+    if code == -1 {
+        return Err("No active SSH connection.".into());
+    }
+    if code >= 8 {
+        return Err(format!("SMART health query failed (exit code {}): {}", code, stdout.trim()));
+    }
     Ok(stdout)
 }
 
 #[tauri::command]
 pub async fn disk_largest_dirs(state: tauri::State<'_, AppState>, conn_id: String, path: String) -> Result<String, String> {
-    let cmd = format!("du -h -d 1 '{}' 2>/dev/null | sort -hr | head -n 10", path);
-    let (stdout, _) = run_cmd(&state, &conn_id, &cmd).await;
+    if !valid_absolute_path(&path) { return Err("Directory path must be absolute and contain no control characters.".into()); }
+    let cmd = format!("du -h -d 1 {} 2>/dev/null | sort -hr | head -n 10", shell_quote(&path));
+    let (stdout, code) = run_cmd(&state, &conn_id, &cmd).await;
+    if code != 0 {
+        return Err(format!("Failed to inspect directory sizes: {}", stdout.trim()));
+    }
     Ok(stdout)
 }
 
@@ -286,11 +333,24 @@ pub async fn disk_mount(
     persist_fstab: bool,
 ) -> Result<String, String> {
     let clean_mp = mount_point.trim();
-    if clean_mp.is_empty() {
-        return Err("Mount point cannot be empty.".to_string());
+    let clean_device = device.trim();
+    if !valid_absolute_path(clean_mp) || !valid_device_path(clean_device) {
+        return Err("Mount point must be an absolute path and device must be a valid /dev path or device identifier.".into());
+    }
+    if let Some(fs) = fstype.as_deref() {
+        if !fs.is_empty() && fs != "auto" && !fs.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
+            return Err("Invalid filesystem type.".into());
+        }
+    }
+    if let Some(opt) = options.as_deref() {
+        if opt.len() > 512 || !opt.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ',' | '=' | '_' | '-' | '.')) {
+            return Err("Invalid mount options.".into());
+        }
     }
 
-    let mut mount_cmd = format!("mkdir -p '{}' && mount", clean_mp);
+    let device_arg = shell_quote(clean_device);
+    let mount_arg = shell_quote(clean_mp);
+    let mut mount_cmd = format!("mkdir -p {} && mount", mount_arg);
     if let Some(ref fs) = fstype {
         if !fs.is_empty() && fs != "auto" {
             mount_cmd.push_str(&format!(" -t {}", fs));
@@ -301,15 +361,21 @@ pub async fn disk_mount(
             mount_cmd.push_str(&format!(" -o {}", opt.trim()));
         }
     }
-    mount_cmd.push_str(&format!(" '{}' '{}'", device.trim(), clean_mp));
+    mount_cmd.push_str(&format!(" {} {}", device_arg, mount_arg));
 
     if persist_fstab {
         let fs_val = fstype.as_deref().unwrap_or("auto");
         let opts_val = options.as_deref().unwrap_or("defaults");
-        // Append to /etc/fstab if not already present
+        // fstab uses octal escapes for whitespace and special field characters.
+        // Match the mount-point field exactly rather than substring-searching the file.
+        let fstab_device_arg = shell_quote(&fstab_escape(clean_device));
+        let fstab_mount_arg = shell_quote(&fstab_escape(clean_mp));
         mount_cmd.push_str(&format!(
-            " && (grep -qs '[[:space:]]{}[[:space:]]' /etc/fstab || printf '%s %s %s %s 0 2\\n' '{}' '{}' '{}' '{}' >> /etc/fstab)",
-            clean_mp, device.trim(), clean_mp, fs_val, opts_val
+            " && (awk -v target={mount_arg} '$2 == target {{ found=1 }} END {{ exit !found }}' /etc/fstab || printf '%s %s %s %s 0 2\\n' {device_arg} {mount_arg} {fs_arg} {opts_arg} >> /etc/fstab)",
+            mount_arg = fstab_mount_arg,
+            device_arg = fstab_device_arg,
+            fs_arg = shell_quote(fs_val),
+            opts_arg = shell_quote(opts_val)
         ));
     }
 
@@ -321,6 +387,54 @@ pub async fn disk_mount(
     Ok(format!("Successfully mounted '{}' to '{}'", device, clean_mp))
 }
 
+fn build_disk_unmount_script(
+    clean_target: &str,
+    force: bool,
+    lazy: bool,
+    remove_from_fstab: bool,
+) -> String {
+    let target_arg = shell_quote(clean_target);
+    let mut umount_cmd = format!(
+        r#"TARGET={target}
+if [ -b "$TARGET" ]; then
+    if [ "{force}" = "true" ] || [ "{lazy}" = "true" ]; then
+        echo "Refusing force/lazy unmount by block-device path; use the exact mountpoint after verifying it is non-critical." >&2
+        exit 41
+    fi
+    MOUNT=$(findmnt -rn -o TARGET -S "$TARGET" 2>/dev/null || true)
+else
+    MOUNT=$(findmnt -rn -o TARGET --target "$TARGET" 2>/dev/null || true)
+fi
+case "$MOUNT" in
+    /|/boot|/boot/efi|/usr|/var|/etc|/dev|/proc|/sys)
+        echo "Refusing to unmount critical system mountpoint $MOUNT" >&2
+        exit 40
+        ;;
+esac
+umount"#,
+        target = target_arg,
+        force = force,
+        lazy = lazy
+    );
+    if force {
+        umount_cmd.push_str(" -f");
+    }
+    if lazy {
+        umount_cmd.push_str(" -l");
+    }
+    umount_cmd.push_str(&format!(" -- {}", target_arg));
+
+    if remove_from_fstab {
+        let fstab_target_arg = shell_quote(&fstab_escape(clean_target));
+        umount_cmd.push_str(&format!(
+            " && if [ -f /etc/fstab ]; then (tmp=$(mktemp /etc/fstab.XXXXXX) && trap 'rm -f \"$tmp\"' EXIT && TARGET_FSTAB={} awk '$1 != ENVIRON[\"TARGET_FSTAB\"] && $2 != ENVIRON[\"TARGET_FSTAB\"]' /etc/fstab > \"$tmp\" && chmod --reference=/etc/fstab \"$tmp\" && chown --reference=/etc/fstab \"$tmp\" && mv -f -- \"$tmp\" /etc/fstab); fi",
+            fstab_target_arg
+        ));
+    }
+
+    umount_cmd
+}
+
 #[tauri::command]
 pub async fn disk_unmount(
     state: tauri::State<'_, AppState>,
@@ -330,26 +444,17 @@ pub async fn disk_unmount(
     lazy: bool,
     remove_from_fstab: bool,
 ) -> Result<String, String> {
-    let clean_target = target.trim();
-    if clean_target.is_empty() {
-        return Err("Target device or mount point cannot be empty.".to_string());
+    let trimmed = target.trim();
+    let clean_target = if !trimmed.is_empty() && trimmed.chars().all(|c| c == '/') {
+        "/"
+    } else {
+        trimmed.trim_end_matches('/')
+    };
+    if !(valid_absolute_path(clean_target) || valid_device_path(clean_target)) {
+        return Err("Unmount target must be an absolute path or valid device identifier.".into());
     }
 
-    let mut umount_cmd = "umount".to_string();
-    if force {
-        umount_cmd.push_str(" -f");
-    }
-    if lazy {
-        umount_cmd.push_str(" -l");
-    }
-    umount_cmd.push_str(&format!(" '{}'", clean_target));
-
-    if remove_from_fstab {
-        umount_cmd.push_str(&format!(
-            " && sed -i '\\#[[:space:]]{}[[:space:]]#d' /etc/fstab 2>/dev/null || true",
-            clean_target
-        ));
-    }
+    let umount_cmd = build_disk_unmount_script(clean_target, force, lazy, remove_from_fstab);
 
     let (stdout, code) = run_sudo(&state, &conn_id, &umount_cmd).await;
     if code != 0 {
@@ -368,7 +473,15 @@ pub async fn disk_remount(
 ) -> Result<String, String> {
     let clean_mp = mount_point.trim();
     let opts = options.trim();
-    let cmd = format!("mount -o remount,{} '{}'", opts, clean_mp);
+    if !valid_absolute_path(clean_mp) {
+        return Err("Mount point must be an absolute path.".into());
+    }
+    if opts.is_empty() || opts.len() > 512
+        || !opts.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ',' | '=' | '_' | '-' | '.'))
+    {
+        return Err("Invalid remount options.".into());
+    }
+    let cmd = format!("mount -o remount,{} {}", opts, shell_quote(clean_mp));
     let (stdout, code) = run_sudo(&state, &conn_id, &cmd).await;
     if code != 0 {
         return Err(format!("Remount failed (exit code {}): {}", code, stdout.trim()));
@@ -381,7 +494,10 @@ pub async fn disk_get_fstab(
     state: tauri::State<'_, AppState>,
     conn_id: String,
 ) -> Result<Vec<FstabEntry>, String> {
-    let (stdout, _) = run_cmd(&state, &conn_id, "cat /etc/fstab 2>/dev/null").await;
+    let (stdout, code) = run_cmd(&state, &conn_id, "cat /etc/fstab 2>/dev/null").await;
+    if code != 0 {
+        return Err(format!("Failed to read /etc/fstab: {}", stdout.trim()));
+    }
     let mut entries = Vec::new();
 
     for line in stdout.lines() {
@@ -416,26 +532,52 @@ pub async fn disk_create_label(
     device: String,
     label_type: String, // "gpt" or "msdos"
 ) -> Result<String, String> {
+    crate::store::audit::enforce_policy_permission("disk_create_label")?;
     let clean_dev = device.trim();
     let clean_lbl = label_type.trim().to_lowercase();
+    if !valid_device_path(clean_dev) {
+        return Err("Invalid block device path.".into());
+    }
     if clean_lbl != "gpt" && clean_lbl != "msdos" {
         return Err("Partition table type must be 'gpt' or 'msdos' (MBR).".to_string());
     }
 
     let cmd = format!(
-        r#"{ensure_parted}
+        r#"set -e
+DEV={dev}
+[ -b "$DEV" ] || {{ echo "Refusing to initialize a partition table: target is not a block device." >&2; exit 30; }}
+command -v lsblk >/dev/null 2>&1 || {{ echo "lsblk is required for partition-table safety checks." >&2; exit 127; }}
+command -v findmnt >/dev/null 2>&1 || {{ echo "findmnt is required for partition-table safety checks." >&2; exit 127; }}
+command -v swapon >/dev/null 2>&1 || {{ echo "swapon is required for partition-table safety checks." >&2; exit 127; }}
+DEV_REAL=$(readlink -f -- "$DEV") || exit 33
+DEVICE_NODES=$(lsblk -nrpo NAME "$DEV_REAL") || {{ echo "Unable to enumerate target disk devices; refusing partition-table replacement." >&2; exit 34; }}
+[ -n "$DEVICE_NODES" ] || {{ echo "No block-device tree returned; refusing partition-table replacement." >&2; exit 35; }}
+SWAP_NODES=$(swapon --noheadings --raw --show=NAME 2>/dev/null) || {{ echo "Unable to inspect active swap devices; refusing partition-table replacement." >&2; exit 36; }}
+for NODE in $DEVICE_NODES; do
+    if findmnt -rn -S "$NODE" >/dev/null 2>&1; then
+        echo "Refusing to replace partition table: $NODE is mounted." >&2
+        exit 31
+    fi
+    for SWAP_NODE in $SWAP_NODES; do
+        if [ "$(readlink -f -- "$SWAP_NODE" 2>/dev/null)" = "$(readlink -f -- "$NODE" 2>/dev/null)" ]; then
+            echo "Refusing to replace partition table: $NODE is active swap." >&2
+            exit 32
+        fi
+    done
+done
+{ensure_parted}
 if command -v parted >/dev/null 2>&1; then
-    parted -s '{dev}' mklabel {lbl}
+    parted -s "$DEV" mklabel {lbl}
 elif command -v sfdisk >/dev/null 2>&1; then
-    echo "label: {lbl}" | sfdisk '{dev}'
+    echo "label: {lbl}" | sfdisk "$DEV"
 else
     echo "Error: Neither parted nor sfdisk command found." >&2
     exit 127
 fi
-partprobe '{dev}' 2>/dev/null || true
+partprobe "$DEV" 2>/dev/null || true
 "#,
         ensure_parted = ensure_parted_script(),
-        dev = clean_dev,
+        dev = shell_quote(clean_dev),
         lbl = clean_lbl
     );
     let (stdout, code) = run_sudo(&state, &conn_id, &cmd).await;
@@ -461,6 +603,7 @@ pub async fn disk_create_partition(
     fstype: Option<String>,
     label: Option<String>,
 ) -> Result<String, String> {
+    crate::store::audit::enforce_policy_permission("disk_create_partition")?;
     let clean_dev = device.trim().to_string();
     let dev_path = if clean_dev.starts_with('/') { clean_dev } else { format!("/dev/{}", clean_dev) };
     let clean_type = if part_type.trim().is_empty() { "primary" } else { part_type.trim() };
@@ -468,29 +611,62 @@ pub async fn disk_create_partition(
     let clean_end = if end.trim().is_empty() { "100%" } else { end.trim() };
     let fs_val = fstype.as_deref().unwrap_or("").trim().to_lowercase();
     let lbl_val = label.as_deref().unwrap_or("").trim();
+    if !valid_device_path(&dev_path)
+        || !matches!(clean_type, "primary" | "extended" | "logical")
+        || clean_start.len() > 32 || clean_end.len() > 32
+        || !clean_start.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '%'))
+        || !clean_end.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '%'))
+        || (!fs_val.is_empty() && !matches!(fs_val.as_str(), "ext2" | "ext3" | "ext4" | "xfs" | "btrfs" | "fat32" | "linux-swap"))
+        || lbl_val.len() > 64 || !lbl_val.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.'))
+        || (!lbl_val.is_empty() && fs_val.is_empty())
+    {
+        return Err("Invalid device, partition type, boundary, filesystem, or label.".into());
+    }
 
     let script = format!(
         r#"{ensure_parted}
 set -e
 
-DEV='{dev}'
-PART_TYPE='{ptype}'
-USER_START='{start}'
-USER_END='{end}'
-FS='{fs}'
-LABEL='{label}'
+DEV={dev}
+PART_TYPE={ptype}
+USER_START={start}
+USER_END={end}
+FS={fs}
+LABEL={label}
 
 if [ ! -b "$DEV" ]; then
     echo "Block device '$DEV' does not exist." >&2
     exit 1
 fi
 
-# Detect or initialize partition table (GPT)
+# Refuse to edit a disk while any descendant is mounted or active swap.
+DEV_REAL=$(readlink -f -- "$DEV") || exit 2
+command -v lsblk >/dev/null 2>&1 || {{ echo "lsblk is required for partition safety checks." >&2; exit 127; }}
+command -v findmnt >/dev/null 2>&1 || {{ echo "findmnt is required for partition safety checks." >&2; exit 127; }}
+command -v swapon >/dev/null 2>&1 || {{ echo "swapon is required for partition safety checks." >&2; exit 127; }}
+DEVICE_NODES=$(lsblk -nrpo NAME "$DEV_REAL") || {{ echo "Unable to enumerate target disk devices; refusing partition creation." >&2; exit 36; }}
+[ -n "$DEVICE_NODES" ] || {{ echo "No block-device tree returned; refusing partition creation." >&2; exit 37; }}
+SWAP_NODES=$(swapon --noheadings --raw --show=NAME 2>/dev/null) || {{ echo "Unable to inspect active swap devices; refusing partition creation." >&2; exit 38; }}
+for NODE in $DEVICE_NODES; do
+    if findmnt -rn -S "$NODE" >/dev/null 2>&1; then
+        echo "Refusing to create a partition: $NODE is mounted." >&2
+        exit 34
+    fi
+    for SWAP_NODE in $SWAP_NODES; do
+        if [ "$(readlink -f -- "$SWAP_NODE" 2>/dev/null)" = "$(readlink -f -- "$NODE" 2>/dev/null)" ]; then
+            echo "Refusing to create a partition: $NODE is active swap." >&2
+            exit 35
+        fi
+    done
+done
+
+# Partition-table initialization is intentionally a separate, explicit
+# operation. Never silently create GPT here because that destroys existing
+# partition metadata on an unrecognized or damaged disk.
 PT_CHECK=$(parted -s "$DEV" print 2>&1 || true)
-if echo "$PT_CHECK" | grep -qi "unrecognised disk label\|unknown partition table"; then
-    parted -s "$DEV" mklabel gpt
-    partprobe "$DEV" 2>/dev/null || true
-    sleep 1
+if echo "$PT_CHECK" | grep -qi "unrecognised disk label\\|unknown partition table"; then
+    echo "No recognized partition table exists on $DEV. Initialize GPT/MBR explicitly before creating partitions." >&2
+    exit 33
 fi
 
 # Detect partition table type
@@ -597,18 +773,18 @@ if [ -n "$FS" ] && [ "$FS" != "none" ]; then
         btrfs) mkfs.btrfs -f "$NEW_PART" ;;
         vfat|fat32) mkfs.vfat -F 32 "$NEW_PART" ;;
         ntfs)  mkfs.ntfs -f -q "$NEW_PART" ;;
-        swap)  mkswap -f "$NEW_PART" ;;
+        swap|linux-swap) mkswap -f "$NEW_PART" ;;
     esac
 fi
 
 # Optional filesystem label
 if [ -n "$LABEL" ]; then
     case "$FS" in
-        ext4|ext3|ext2) e2label "$NEW_PART" "$LABEL" 2>/dev/null || true ;;
-        xfs)   xfs_admin -L "$LABEL" "$NEW_PART" 2>/dev/null || true ;;
-        btrfs) btrfs filesystem label "$NEW_PART" "$LABEL" 2>/dev/null || true ;;
-        vfat|fat32) fatlabel "$NEW_PART" "$LABEL" 2>/dev/null || true ;;
-        ntfs)  ntfslabel "$NEW_PART" "$LABEL" 2>/dev/null || true ;;
+        ext4|ext3|ext2) e2label "$NEW_PART" "$LABEL" ;;
+        xfs)   xfs_admin -L "$LABEL" "$NEW_PART" ;;
+        btrfs) btrfs filesystem label "$NEW_PART" "$LABEL" ;;
+        vfat|fat32) fatlabel "$NEW_PART" "$LABEL" ;;
+        ntfs)  ntfslabel "$NEW_PART" "$LABEL" ;;
     esac
 fi
 
@@ -616,12 +792,12 @@ partprobe "$DEV" 2>/dev/null || true
 echo "$NEW_PART"
 "#,
         ensure_parted = ensure_parted_script(),
-        dev = dev_path,
-        ptype = clean_type,
-        start = clean_start,
-        end = clean_end,
-        fs = fs_val,
-        label = lbl_val,
+        dev = shell_quote(&dev_path),
+        ptype = shell_quote(clean_type),
+        start = shell_quote(clean_start),
+        end = shell_quote(clean_end),
+        fs = shell_quote(&fs_val),
+        label = shell_quote(lbl_val),
     );
 
     let (stdout, code) = run_sudo(&state, &conn_id, &script).await;
@@ -642,8 +818,12 @@ pub async fn disk_delete_partition(
     part_number: u32,
     part_device: Option<String>,
 ) -> Result<String, String> {
+    crate::store::audit::enforce_policy_permission("disk_delete_partition")?;
     let clean_dev = device.trim().to_string();
     let dev_path = if clean_dev.starts_with('/') { clean_dev } else { format!("/dev/{}", clean_dev) };
+    if !valid_device_path(&dev_path) || part_number == 0 {
+        return Err("Invalid block device or partition number.".into());
+    }
     let pdev = part_device.unwrap_or_else(|| {
         if dev_path.chars().last().map(|c| c.is_ascii_digit()).unwrap_or(false) {
             format!("{}p{}", dev_path, part_number)
@@ -652,18 +832,51 @@ pub async fn disk_delete_partition(
         }
     });
 
+    if !valid_device_path(&pdev) {
+        return Err("Invalid partition device path.".into());
+    }
+
     let rm_cmd = format!(
         r#"{ensure_parted}
 set -e
-DEV='{dev}'
+DEV={dev}
 NUM={num}
-PDEV='{pdev}'
+PDEV={pdev}
 
-if [ -b "$PDEV" ]; then
-    swapoff "$PDEV" 2>/dev/null || true
-    umount -f -l "$PDEV" 2>/dev/null || true
-    wipefs -a "$PDEV" 2>/dev/null || true
+# Fail closed before destructive partition-table changes.
+[ -b "$DEV" ] || {{ echo "Refusing partition deletion: target disk is not a block device." >&2; exit 20; }}
+[ -b "$PDEV" ] || {{ echo "Refusing partition deletion: target partition is not a block device." >&2; exit 21; }}
+DEV_REAL=$(readlink -f -- "$DEV") || exit 22
+PDEV_REAL=$(readlink -f -- "$PDEV") || exit 23
+command -v findmnt >/dev/null 2>&1 || {{ echo "findmnt is required for partition deletion safety checks." >&2; exit 127; }}
+command -v swapon >/dev/null 2>&1 || {{ echo "swapon is required for partition deletion safety checks." >&2; exit 127; }}
+DEVICE_NODES=$(lsblk -nrpo NAME "$DEV_REAL") || {{ echo "Unable to enumerate disk descendants; refusing partition deletion." >&2; exit 24; }}
+ANCESTOR_NODES=$(lsblk -s -nrpo NAME "$DEV_REAL") || {{ echo "Unable to enumerate disk ancestors; refusing partition deletion." >&2; exit 25; }}
+[ -n "$DEVICE_NODES" ] || {{ echo "No block-device tree returned; refusing partition deletion." >&2; exit 26; }}
+SWAP_NODES=$(swapon --noheadings --raw --show=NAME 2>/dev/null) || {{ echo "Unable to inspect active swap devices; refusing partition deletion." >&2; exit 28; }}
+PDEV_FOUND=0
+for NODE in $DEVICE_NODES; do
+    if [ "$(readlink -f -- "$NODE" 2>/dev/null)" = "$PDEV_REAL" ]; then
+        PDEV_FOUND=1
+        break
+    fi
+done
+if [ "$PDEV_FOUND" -ne 1 ]; then
+    echo "Refusing partition deletion: selected partition does not belong to the selected disk." >&2
+    exit 27
 fi
+for NODE in $DEVICE_NODES $ANCESTOR_NODES; do
+    if findmnt -rn -S "$NODE" >/dev/null 2>&1; then
+        echo "Refusing partition deletion: $NODE is mounted. Unmount it explicitly first." >&2
+        exit 26
+    fi
+    for SWAP_NODE in $SWAP_NODES; do
+        if [ "$(readlink -f -- "$SWAP_NODE" 2>/dev/null)" = "$(readlink -f -- "$NODE" 2>/dev/null)" ]; then
+            echo "Refusing partition deletion: $NODE is active swap. Disable it explicitly first." >&2
+            exit 27
+        fi
+    done
+done
 
 if command -v parted >/dev/null 2>&1; then
     parted -s "$DEV" rm "$NUM"
@@ -678,9 +891,9 @@ partprobe "$DEV" 2>/dev/null || true
 udevadm settle 2>/dev/null || sleep 1
 "#,
         ensure_parted = ensure_parted_script(),
-        dev = dev_path,
+        dev = shell_quote(&dev_path),
         num = part_number,
-        pdev = pdev
+        pdev = shell_quote(&pdev)
     );
 
     let (stdout, code) = run_sudo(&state, &conn_id, &rm_cmd).await;
@@ -704,6 +917,12 @@ pub async fn disk_resize_partition(
     let clean_dev = device.trim().to_string();
     let dev_path = if clean_dev.starts_with('/') { clean_dev } else { format!("/dev/{}", clean_dev) };
     let clean_end = new_end.trim().to_string();
+    if !valid_device_path(&dev_path) || part_number == 0 || clean_end.is_empty()
+        || clean_end.len() > 32
+        || !clean_end.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '%'))
+    {
+        return Err("Invalid device, partition number, or new boundary.".into());
+    }
     let pdev = part_device.unwrap_or_else(|| {
         if dev_path.chars().last().map(|c| c.is_ascii_digit()).unwrap_or(false) {
             format!("{}p{}", dev_path, part_number)
@@ -712,15 +931,48 @@ pub async fn disk_resize_partition(
         }
     });
     let fs = fstype.as_deref().unwrap_or("").to_lowercase();
+    if !fs.is_empty() && !matches!(fs.as_str(), "ext2" | "ext3" | "ext4" | "xfs" | "btrfs") {
+        return Err("Partition growth currently supports filesystem expansion for ext2/ext3/ext4, XFS, and Btrfs only.".into());
+    }
+    if !valid_device_path(&pdev) {
+        return Err("Invalid partition device path.".into());
+    }
 
     let resize_script = format!(
         r#"{ensure_parted}
 set -e
-DEV='{dev}'
+DEV={dev}
 NUM={num}
-PDEV='{pdev}'
-NEW_END='{end}'
-FS='{fs}'
+PDEV={pdev}
+NEW_END={end}
+FS={fs}
+
+# Validate that the selected partition belongs to the selected disk.
+[ -b "$DEV" ] || {{ echo "Refusing resize: selected disk is not a block device." >&2; exit 40; }}
+[ -b "$PDEV" ] || {{ echo "Refusing resize: selected partition is not a block device." >&2; exit 41; }}
+DEV_REAL=$(readlink -f -- "$DEV") || exit 42
+PDEV_REAL=$(readlink -f -- "$PDEV") || exit 43
+command -v swapon >/dev/null 2>&1 || {{ echo "swapon is required for partition resize safety checks." >&2; exit 127; }}
+SWAP_NODES=$(swapon --noheadings --raw --show=NAME 2>/dev/null) || {{ echo "Unable to inspect active swap devices; refusing partition resize." >&2; exit 47; }}
+for SWAP_NODE in $SWAP_NODES; do
+    if [ "$(readlink -f -- "$SWAP_NODE" 2>/dev/null)" = "$PDEV_REAL" ]; then
+        echo "Refusing resize: selected partition is active swap." >&2
+        exit 48
+    fi
+done
+DEVICE_NODES=$(lsblk -nrpo NAME "$DEV_REAL") || {{ echo "Unable to enumerate disk descendants; refusing partition resize." >&2; exit 44; }}
+[ -n "$DEVICE_NODES" ] || {{ echo "No block-device tree returned; refusing partition resize." >&2; exit 45; }}
+PDEV_FOUND=0
+for NODE in $DEVICE_NODES; do
+    if [ "$(readlink -f -- "$NODE" 2>/dev/null)" = "$PDEV_REAL" ]; then
+        PDEV_FOUND=1
+        break
+    fi
+done
+if [ "$PDEV_FOUND" -ne 1 ]; then
+    echo "Refusing resize: selected partition does not belong to selected disk." >&2
+    exit 46
+fi
 
 # Find current partition end in MiB
 CUR_END_MIB=$(parted -s -m "$DEV" unit MiB print 2>/dev/null | awk -F: -v p="$NUM" '$1 == p {{ 
@@ -729,30 +981,55 @@ CUR_END_MIB=$(parted -s -m "$DEV" unit MiB print 2>/dev/null | awk -F: -v p="$NU
     print int(val) 
 }}')
 if [ -z "$CUR_END_MIB" ] || [ "$CUR_END_MIB" -le 0 ]; then
-    CUR_END_MIB=1024
+    echo "Refusing resize: could not determine the current partition boundary." >&2
+    exit 50
 fi
 
 if echo "$NEW_END" | grep -q '^+'; then
     NUM_VAL=$(echo "$NEW_END" | sed -E 's/^\+([0-9.]+).*/\1/')
     UNIT_VAL=$(echo "$NEW_END" | sed -E 's/^\+[0-9.]+//' | tr '[:lower:]' '[:upper:]')
-    ADD_MIB=1024
     case "$UNIT_VAL" in
         T|TB|TIB) ADD_MIB=$(awk "BEGIN {{print int($NUM_VAL * 1048576)}}") ;;
-        G|GB|GIB) ADD_MIB=$(awk "BEGIN {{print int($NUM_VAL * 1024)}}") ;;
-        M|MB|MIB) ADD_MIB=$(awk "BEGIN {{print int($NUM_VAL)}}") ;;
-        K|KB|KIB) ADD_MIB=$(awk "BEGIN {{print int($NUM_VAL / 1024)}}") ;;
-        *)        ADD_MIB=$(awk "BEGIN {{print int($NUM_VAL * 1024)}}") ;;
+        G|GIB) ADD_MIB=$(awk "BEGIN {{print int($NUM_VAL * 1024)}}") ;;
+        GB) ADD_MIB=$(awk "BEGIN {{print int($NUM_VAL * 1000000000 / 1048576)}}") ;;
+        M|MIB) ADD_MIB=$(awk "BEGIN {{print int($NUM_VAL)}}") ;;
+        MB) ADD_MIB=$(awk "BEGIN {{print int($NUM_VAL * 1000000 / 1048576)}}") ;;
+        K|KIB) ADD_MIB=$(awk "BEGIN {{print int($NUM_VAL / 1024)}}") ;;
+        KB) ADD_MIB=$(awk "BEGIN {{print int($NUM_VAL * 1000 / 1048576)}}") ;;
+        *) echo "Unsupported relative resize unit." >&2; exit 45 ;;
     esac
+    if [ -z "$ADD_MIB" ] || [ "$ADD_MIB" -le 0 ]; then
+        echo "Refusing resize: requested growth must be greater than zero." >&2
+        exit 46
+    fi
     TARGET_END_MIB=$((CUR_END_MIB + ADD_MIB))
     TARGET_END="${{TARGET_END_MIB}}MiB"
 elif [ "$NEW_END" = "100%" ]; then
+    DISK_SIZE_MIB=$(parted -s -m "$DEV" unit MiB print 2>/dev/null | awk -F: 'NR == 2 {{ val=$2; gsub(/[^0-9.]/, "", val); print int(val) }}')
+    if [ -z "$DISK_SIZE_MIB" ] || [ "$DISK_SIZE_MIB" -le "$CUR_END_MIB" ]; then
+        echo "Refusing resize: no additional disk capacity is available." >&2
+        exit 47
+    fi
+    TARGET_END_MIB="$DISK_SIZE_MIB"
     TARGET_END="100%"
 else
+    ABS_NUM=$(echo "$NEW_END" | sed -E 's/^([0-9.]+).*/\1/')
+    ABS_UNIT=$(echo "$NEW_END" | sed -E 's/^[0-9.]+//' | tr '[:lower:]' '[:upper:]')
+    case "$ABS_UNIT" in
+        MIB) TARGET_END_MIB=$(awk "BEGIN {{print int($ABS_NUM)}}") ;;
+        GIB) TARGET_END_MIB=$(awk "BEGIN {{print int($ABS_NUM * 1024)}}") ;;
+        TIB) TARGET_END_MIB=$(awk "BEGIN {{print int($ABS_NUM * 1048576)}}") ;;
+        MB) TARGET_END_MIB=$(awk "BEGIN {{print int($ABS_NUM * 1000000 / 1048576)}}") ;;
+        GB) TARGET_END_MIB=$(awk "BEGIN {{print int($ABS_NUM * 1000000000 / 1048576)}}") ;;
+        TB) TARGET_END_MIB=$(awk "BEGIN {{print int($ABS_NUM * 1000000000000 / 1048576)}}") ;;
+        *) echo "Use an explicit MiB/GiB/TiB/MB/GB/TB boundary, +SIZE, or 100%." >&2; exit 48 ;;
+    esac
     TARGET_END="$NEW_END"
 fi
 
-if [ "$FS" = "ext4" ] || [ "$FS" = "ext3" ] || [ "$FS" = "ext2" ]; then
-    e2fsck -f -y "$PDEV" 2>/dev/null || true
+if [ -z "$TARGET_END_MIB" ] || [ "$TARGET_END_MIB" -le "$CUR_END_MIB" ]; then
+    echo "Refusing to shrink or keep the same partition size. Only safe growth is supported." >&2
+    exit 49
 fi
 
 # Resize partition table
@@ -770,18 +1047,27 @@ case "$FS" in
         if [ -n "$MP" ]; then
             xfs_growfs "$MP"
         else
-            TMP_MNT="/tmp/xfs_resize_$$"
-            mkdir -p "$TMP_MNT"
+            TMP_MNT=$(mktemp -d /tmp/sshdesktop-xfs-resize.XXXXXX)
+            trap 'umount "$TMP_MNT" >/dev/null 2>&1 || true; rmdir "$TMP_MNT" >/dev/null 2>&1 || true' EXIT
             mount "$PDEV" "$TMP_MNT"
             xfs_growfs "$TMP_MNT"
             umount "$TMP_MNT"
-            rmdir "$TMP_MNT" 2>/dev/null || true
+            rmdir "$TMP_MNT"
+            trap - EXIT
         fi
         ;;
     btrfs)
         MP=$(findmnt -n -o TARGET "$PDEV" 2>/dev/null || true)
         if [ -n "$MP" ]; then
             btrfs filesystem resize max "$MP"
+        else
+            TMP_MNT=$(mktemp -d /tmp/sshdesktop-btrfs-resize.XXXXXX)
+            trap 'umount "$TMP_MNT" >/dev/null 2>&1 || true; rmdir "$TMP_MNT" >/dev/null 2>&1 || true' EXIT
+            mount "$PDEV" "$TMP_MNT"
+            btrfs filesystem resize max "$TMP_MNT"
+            umount "$TMP_MNT"
+            rmdir "$TMP_MNT"
+            trap - EXIT
         fi
         ;;
 esac
@@ -789,11 +1075,11 @@ esac
 partprobe "$DEV" 2>/dev/null || true
 "#,
         ensure_parted = ensure_parted_script(),
-        dev = dev_path,
+        dev = shell_quote(&dev_path),
         num = part_number,
-        end = clean_end,
-        pdev = pdev,
-        fs = fs,
+        end = shell_quote(&clean_end),
+        pdev = shell_quote(&pdev),
+        fs = shell_quote(&fs),
     );
 
     let (stdout, code) = run_sudo(&state, &conn_id, &resize_script).await;
@@ -815,16 +1101,23 @@ pub async fn disk_set_partition_flag(
 ) -> Result<String, String> {
     let clean_dev = device.trim().to_string();
     let dev_path = if clean_dev.starts_with('/') { clean_dev } else { format!("/dev/{}", clean_dev) };
+    let allowed_flags = ["boot", "root", "swap", "hidden", "raid", "lvm", "lba", "legacy_boot", "msftres", "esp", "bios_grub", "irst", "chromeos_kernel", "bls_boot", "prep", "diag"];
+    if !valid_device_path(&dev_path) || part_number == 0 || !allowed_flags.contains(&flag.trim()) {
+        return Err("Invalid device, partition number, or partition flag.".into());
+    }
     let state_str = if state_on { "on" } else { "off" };
     let cmd = format!(
         r#"{ensure_parted}
 if command -v parted >/dev/null 2>&1; then
-    parted -s '{dev}' set {num} {flag} {st}
+    parted -s {dev} set {num} {flag} {st}
+else
+    echo "Missing required partitioning dependency 'parted'. Install 'parted' explicitly via Package Manager first." >&2
+    exit 127
 fi
-partprobe '{dev}' 2>/dev/null || true
+partprobe {dev} 2>/dev/null || true
 "#,
         ensure_parted = ensure_parted_script(),
-        dev = dev_path,
+        dev = shell_quote(&dev_path),
         num = part_number,
         flag = flag.trim(),
         st = state_str
@@ -849,69 +1142,102 @@ pub async fn disk_format_filesystem(
     label: Option<String>,
     quick: bool,
 ) -> Result<String, String> {
+    crate::store::audit::enforce_policy_permission("disk_format_filesystem")?;
     let clean_dev = device.trim().to_string();
     let dev_path = if clean_dev.starts_with('/') { clean_dev } else { format!("/dev/{}", clean_dev) };
     let clean_fs = fstype.trim().to_lowercase();
-
-    // Safely unmount partition if mounted
-    let _ = run_sudo(&state, &conn_id, &format!("swapoff '{}' 2>/dev/null || true; umount -f -l '{}' 2>/dev/null || true", dev_path, dev_path)).await;
-
+    if !valid_device_path(&dev_path) || !matches!(clean_fs.as_str(), "ext4" | "ext3" | "xfs" | "btrfs" | "vfat" | "fat32" | "ntfs" | "swap") {
+        return Err("Invalid device or unsupported filesystem type.".into());
+    }
     let lbl = label.as_deref().unwrap_or("").trim();
+    if lbl.len() > 64 || !lbl.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.')) {
+        return Err("Invalid filesystem label.".into());
+    }
+    let dev_arg = shell_quote(&dev_path);
+    let label_arg = shell_quote(lbl);
+
+    // Never format a device while it is mounted or active as swap, and protect critical system paths.
+    let preflight = format!(
+        r#"DEV={}
+[ -b "$DEV" ] || {{ echo "Refusing to format: target is not a block device" >&2; exit 50; }}
+command -v lsblk >/dev/null 2>&1 || {{ echo "lsblk is required for safe filesystem formatting" >&2; exit 127; }}
+command -v findmnt >/dev/null 2>&1 || {{ echo "findmnt is required for safe filesystem formatting" >&2; exit 127; }}
+command -v swapon >/dev/null 2>&1 || {{ echo "swapon is required for safe filesystem formatting" >&2; exit 127; }}
+DEV_REAL=$(readlink -f -- "$DEV") || exit 53
+DEVICE_NODES=$(lsblk -nrpo NAME "$DEV_REAL") || {{ echo "Unable to enumerate target device tree; refusing filesystem formatting." >&2; exit 54; }}
+[ -n "$DEVICE_NODES" ] || {{ echo "No block-device tree returned; refusing filesystem formatting." >&2; exit 55; }}
+SWAP_NODES=$(swapon --noheadings --raw --show=NAME 2>/dev/null) || {{ echo "Unable to inspect active swap devices; refusing filesystem formatting." >&2; exit 56; }}
+for NODE in $DEVICE_NODES; do
+    if findmnt -rn -S "$NODE" >/dev/null 2>&1; then
+        echo "Refusing to format: $NODE is mounted. Unmount it explicitly first." >&2
+        exit 51
+    fi
+    for SWAP_NODE in $SWAP_NODES; do
+        if [ "$(readlink -f -- "$SWAP_NODE" 2>/dev/null)" = "$(readlink -f -- "$NODE" 2>/dev/null)" ]; then
+            echo "Refusing to format: $NODE is active swap. Disable it explicitly first." >&2
+            exit 52
+        fi
+    done
+done
+"#,
+        dev_arg
+    );
     let format_cmd = match clean_fs.as_str() {
         "ext4" => {
             if !lbl.is_empty() {
-                format!("mkfs.ext4 -F -L '{}' '{}'", lbl, dev_path)
+                format!("mkfs.ext4 -F -L {} {}", label_arg, dev_arg)
             } else {
-                format!("mkfs.ext4 -F '{}'", dev_path)
+                format!("mkfs.ext4 -F {}", dev_arg)
             }
         }
         "ext3" => {
             if !lbl.is_empty() {
-                format!("mkfs.ext3 -F -L '{}' '{}'", lbl, dev_path)
+                format!("mkfs.ext3 -F -L {} {}", label_arg, dev_arg)
             } else {
-                format!("mkfs.ext3 -F '{}'", dev_path)
+                format!("mkfs.ext3 -F {}", dev_arg)
             }
         }
         "xfs" => {
             if !lbl.is_empty() {
-                format!("mkfs.xfs -f -L '{}' '{}'", lbl, dev_path)
+                format!("mkfs.xfs -f -L {} {}", label_arg, dev_arg)
             } else {
-                format!("mkfs.xfs -f '{}'", dev_path)
+                format!("mkfs.xfs -f {}", dev_arg)
             }
         }
         "btrfs" => {
             if !lbl.is_empty() {
-                format!("mkfs.btrfs -f -L '{}' '{}'", lbl, dev_path)
+                format!("mkfs.btrfs -f -L {} {}", label_arg, dev_arg)
             } else {
-                format!("mkfs.btrfs -f '{}'", dev_path)
+                format!("mkfs.btrfs -f {}", dev_arg)
             }
         }
         "vfat" | "fat32" => {
             if !lbl.is_empty() {
-                format!("mkfs.vfat -F 32 -n '{}' '{}'", lbl, dev_path)
+                format!("mkfs.vfat -F 32 -n {} {}", label_arg, dev_arg)
             } else {
-                format!("mkfs.vfat -F 32 '{}'", dev_path)
+                format!("mkfs.vfat -F 32 {}", dev_arg)
             }
         }
         "ntfs" => {
             let q_flag = if quick { "-Q" } else { "-f" };
             if !lbl.is_empty() {
-                format!("mkfs.ntfs {} -L '{}' '{}'", q_flag, lbl, dev_path)
+                format!("mkfs.ntfs {} -L {} {}", q_flag, label_arg, dev_arg)
             } else {
-                format!("mkfs.ntfs {} '{}'", q_flag, dev_path)
+                format!("mkfs.ntfs {} {}", q_flag, dev_arg)
             }
         }
         "swap" => {
             if !lbl.is_empty() {
-                format!("mkswap -L '{}' '{}'", lbl, dev_path)
+                format!("mkswap -L {} {}", label_arg, dev_arg)
             } else {
-                format!("mkswap '{}'", dev_path)
+                format!("mkswap {}", dev_arg)
             }
         }
         other => return Err(format!("Unsupported filesystem type '{}'. Supported: ext4, ext3, xfs, btrfs, vfat, ntfs, swap", other)),
     };
 
-    let (stdout, code) = run_sudo(&state, &conn_id, &format!("{} 2>&1", format_cmd)).await;
+    let full_cmd = format!("{}\n{} 2>&1", preflight, format_cmd);
+    let (stdout, code) = run_sudo(&state, &conn_id, &full_cmd).await;
     if code != 0 {
         return Err(format!("Format to {} failed (exit code {}): {}", clean_fs, code, stdout.trim()));
     }
@@ -930,17 +1256,24 @@ pub async fn disk_set_label(
     let clean_dev = device.trim();
     let clean_fs = fstype.trim().to_lowercase();
     let clean_lbl = label.trim();
+    if !valid_device_path(clean_dev) || clean_lbl.len() > 64
+        || !clean_lbl.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.'))
+    {
+        return Err("Invalid device path or filesystem label.".into());
+    }
+    let dev_arg = shell_quote(clean_dev);
+    let label_arg = shell_quote(clean_lbl);
 
-    let cmd = if clean_fs.contains("ext") {
-        format!("e2label '{}' '{}'", clean_dev, clean_lbl)
+    let cmd = if matches!(clean_fs.as_str(), "ext2" | "ext3" | "ext4") {
+        format!("e2label {} {}", dev_arg, label_arg)
     } else if clean_fs == "xfs" {
-        format!("xfs_admin -L '{}' '{}'", clean_lbl, clean_dev)
+        format!("xfs_admin -L {} {}", label_arg, dev_arg)
     } else if clean_fs == "vfat" || clean_fs == "fat32" {
-        format!("fatlabel '{}' '{}'", clean_dev, clean_lbl)
+        format!("fatlabel {} {}", dev_arg, label_arg)
     } else if clean_fs == "btrfs" {
-        format!("btrfs filesystem label '{}' '{}'", clean_dev, clean_lbl)
+        format!("btrfs filesystem label {} {}", dev_arg, label_arg)
     } else if clean_fs == "ntfs" {
-        format!("ntfslabel '{}' '{}'", clean_dev, clean_lbl)
+        format!("ntfslabel {} {}", dev_arg, label_arg)
     } else {
         return Err(format!("Setting label for '{}' filesystem is not supported.", clean_fs));
     };
@@ -962,9 +1295,15 @@ pub async fn disk_check_filesystem(
     repair: bool,
 ) -> Result<String, String> {
     let clean_dev = device.trim();
+    if !valid_device_path(clean_dev) {
+        return Err("Invalid block device path.".into());
+    }
     let flag = if repair { "-y" } else { "-n" };
-    let cmd = format!("fsck {} '{}' 2>&1", flag, clean_dev);
-    let (stdout, _) = run_sudo(&state, &conn_id, &cmd).await;
+    let cmd = format!("fsck {} {} 2>&1", flag, shell_quote(clean_dev));
+    let (stdout, code) = run_sudo(&state, &conn_id, &cmd).await;
+    if code == -1 || code >= 4 {
+        return Err(format!("Filesystem check failed (exit code {}): {}", code, stdout.trim()));
+    }
     Ok(stdout)
 }
 
@@ -995,7 +1334,10 @@ pub async fn disk_get_swap_info(
         
         printf "%s|%s|%s|%s\n" "$TOTAL_B" "$USED_B" "$FREE_B" "$ACTIVE_FILE"
     "#;
-    let (stdout, _) = run_sudo(&state, &conn_id, script).await;
+    let (stdout, code) = run_sudo(&state, &conn_id, script).await;
+    if code != 0 {
+        return Err(format!("Failed to retrieve swap information: {}", stdout.trim()));
+    }
     let parts: Vec<&str> = stdout.trim().split('|').collect();
     let total_bytes: u64 = parts.get(0).and_then(|s| s.parse().ok()).unwrap_or(0);
     let used_bytes: u64 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -1023,6 +1365,9 @@ pub async fn disk_manage_swap(
 ) -> Result<String, String> {
     let act = action.trim().to_lowercase();
     let target_mb = size_mb.unwrap_or(2048);
+    if act == "set_size" && target_mb > 262144 {
+        return Err("Swap size cannot exceed 262144 MB (256 GiB).".into());
+    }
 
     let script = match act.as_str() {
         "disable" => r#"
@@ -1046,7 +1391,7 @@ swapoff -a 2>/dev/null || true
 
 if [ "$TARGET_MB" -eq 0 ]; then
     rm -f /swapfile
-    sed -i '\#/swapfile#d' /etc/fstab 2>/dev/null || true
+    sed -i '\|^/swapfile[[:space:]]|d' /etc/fstab 2>/dev/null || true
     echo "Swapfile successfully removed."
     exit 0
 fi
@@ -1107,7 +1452,10 @@ pub async fn disk_get_tmp_info(
             echo "unknown|0|0|0|0|false"
         fi
     "#;
-    let (stdout, _) = run_sudo(&state, &conn_id, script).await;
+    let (stdout, code) = run_sudo(&state, &conn_id, script).await;
+    if code != 0 {
+        return Err(format!("Failed to retrieve /tmp information: {}", stdout.trim()));
+    }
     let parts: Vec<&str> = stdout.trim().split('|').collect();
     let fs = parts.get(0).unwrap_or(&"unknown").to_string();
     let total_bytes: u64 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -1138,13 +1486,19 @@ pub async fn disk_manage_tmp(
     persist: bool,
 ) -> Result<String, String> {
     let clean_size = size.trim().to_uppercase();
-    if clean_size.is_empty() {
-        return Err("Size cannot be empty (e.g. '2G', '4G').".to_string());
+    let is_valid_size = !clean_size.is_empty()
+        && clean_size.len() <= 16
+        && clean_size.chars().enumerate().all(|(i, c)| {
+            c.is_ascii_digit() || (i == clean_size.len() - 1 && matches!(c, 'K' | 'M' | 'G' | 'T' | '%'))
+        })
+        && clean_size.chars().next().map_or(false, |c| c.is_ascii_digit());
+    if !is_valid_size {
+        return Err("Invalid /tmp size: expected integer with optional K/M/G/T/% suffix (e.g. '2G', '512M').".to_string());
     }
 
     let script = format!(r#"
 set -e
-SIZE="{size}"
+SIZE={size}
 
 # Check if /tmp is already mounted as tmpfs
 if findmnt -n -o FSTYPE /tmp 2>/dev/null | grep -qi "tmpfs"; then
@@ -1155,8 +1509,8 @@ fi
 
 # Persist in /etc/fstab if requested
 if [ "{persist}" = "true" ]; then
-    if grep -qs '[[:space:]]/tmp[[:space:]]' /etc/fstab; then
-        sed -i "s|.*[[:space:]]/tmp[[:space:]].*|tmpfs /tmp tmpfs defaults,noatime,mode=1777,size=$SIZE 0 0|" /etc/fstab
+    if grep -qEs '^[[:space:]]*[^#].*[[:space:]]/tmp[[:space:]]' /etc/fstab; then
+        sed -i -E "s|^([[:space:]]*[^#].*[[:space:]]/tmp[[:space:]].*)|tmpfs /tmp tmpfs defaults,noatime,mode=1777,size=$SIZE 0 0|" /etc/fstab
     else
         printf '\ntmpfs /tmp tmpfs defaults,noatime,mode=1777,size=%s 0 0\n' "$SIZE" >> /etc/fstab
     fi
@@ -1164,7 +1518,7 @@ fi
 
 systemctl daemon-reload 2>/dev/null || true
 echo "Successfully updated /tmp space to $SIZE (tmpfs active)."
-"#, size = clean_size, persist = persist);
+"#, size = shell_quote(&clean_size), persist = persist);
 
     let (stdout, code) = run_sudo(&state, &conn_id, &script).await;
     if code != 0 {
@@ -1172,4 +1526,44 @@ echo "Successfully updated /tmp space to $SIZE (tmpfs active)."
     }
 
     Ok(stdout.trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_validation_rejects_traversal_and_host_paths() {
+        assert!(valid_device_path("/dev/sda1"));
+        assert!(valid_device_path("nvme0n1p1"));
+        assert!(!valid_device_path("/etc/passwd"));
+        assert!(!valid_device_path("/dev/../etc/shadow"));
+        assert!(!valid_device_path("/dev/sda1;rm -rf /"));
+        assert!(!valid_device_path(" /dev/sda1 "));
+
+        assert!(valid_absolute_path("/mnt/data"));
+        assert!(!valid_absolute_path("relative/path"));
+        assert!(!valid_absolute_path("/mnt/bad\nline"));
+        assert_eq!(fstab_escape("/mnt/my data#1"), "/mnt/my\\040data\\0431");
+    }
+
+    #[test]
+    fn disk_unmount_script_has_valid_sh_syntax() {
+        let script = build_disk_unmount_script("/mnt/nvme1n1p1", true, true, true);
+        assert!(
+            !script.lines().any(|line| {
+                let trimmed = line.trim_start();
+                trimmed.starts_with(';') && !trimmed.starts_with(";;")
+            }),
+            "Generated unmount script must never start a line with ';':\n{}",
+            script
+        );
+        assert!(script.contains("esac\numount -f -l -- '/mnt/nvme1n1p1'"));
+        assert!(script.contains("if [ -f /etc/fstab ]; then"));
+        assert!(script.contains("TARGET_FSTAB='/mnt/nvme1n1p1' awk"));
+
+        let simple = build_disk_unmount_script("/mnt/data", false, false, false);
+        assert!(simple.contains("esac\numount -- '/mnt/data'"));
+        assert!(!simple.contains("/etc/fstab"));
+    }
 }

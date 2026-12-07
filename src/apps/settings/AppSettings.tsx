@@ -7,12 +7,59 @@ import {
   Monitor, Volume2, Bell, Cpu, HardDrive, Wifi, Lock, Moon, 
   Sun, Search, Sparkles, SlidersHorizontal, RotateCcw, ChevronRight, 
   User, CheckCheck, X, Archive, Download, FolderArchive, Trash2, Eye, FileArchive, Folder,
-  ChevronDown, ChevronUp, FileText
+  ChevronDown, ChevronUp, FileText, Key, FileDown, ShieldAlert, Play, Film,
+  Rocket
 } from 'lucide-react';
 import { WALLPAPERS } from '../../shell/Desktop';
-import { sshExec } from '../../lib/tauri-bridge';
+import {
+  validateTimezone,
+  validateDateTime,
+  validateWallpaperUpload,
+  validateWallpaperUrl,
+  validateSettingsBackupPayload,
+  compareSettingsTimestamps,
+  getDefaultSettings,
+  exportSettingsSummaryToMarkdown
+} from './settings-utils';
+import {
+  sshExec,
+  policyGetMode,
+  policySetMode,
+  backupExportConfig,
+  backupImportConfig,
+  getRuntimeCapabilities,
+  authGetStatus,
+  authTotpSetup,
+  authTotpEnable,
+  authTotpDisable,
+  tokensList,
+  tokensCreate,
+  tokensRevoke,
+  vaultRotateKey,
+  teamList,
+  teamAdd,
+  teamSetRole,
+  teamRemove,
+  ssoGetConfig,
+  ssoSetConfig,
+  approvalList,
+  approvalRequest,
+  approvalDecide,
+  recordingsList,
+  recordingsGet,
+  auditVerifyChain,
+  auditExportSiem,
+  WorkspaceSecurityPolicy,
+  ScopedApiToken,
+  TeamMember,
+  SsoOidcConfig,
+  CommandApprovalRecord,
+  SessionRecordingMeta,
+  AuditChainVerification,
+} from '../../lib/tauri-bridge';
 import { useWindowManager } from '../../lib/hooks/useWindowManager';
 import { SshDesktopLogo } from '../../components/SshDesktopLogo';
+import { TerminalRecordingsModal } from '../terminal/components/TerminalRecordingsModal';
 import { useUserPrivilege } from '../../lib/permissions';
 import { 
   saveSettingsToServer, 
@@ -36,6 +83,13 @@ import {
   BackupArchiveEntry,
   TarArchiveContentItem
 } from '../../lib/server-backup';
+import { 
+  checkForUpdates, 
+  isAutoCheckEnabled, 
+  setAutoCheckEnabled, 
+  CURRENT_VERSION, 
+  UpdateCheckResult 
+} from '../../lib/update-checker';
 
 const ACCENT_COLORS = [
   { name: 'Sapphire Blue', value: '#89B4FA' },
@@ -70,8 +124,42 @@ export default function AppSettings() {
   const { openApp } = useWindowManager();
 
   const [activeTab, setActiveTab] = useState<
-    'appearance' | 'wallpaper' | 'backup' | 'datetime' | 'terminal' | 'editor' | 'dock' | 'ssh' | 'about'
+    'appearance' | 'wallpaper' | 'backup' | 'security' | 'datetime' | 'terminal' | 'editor' | 'dock' | 'ssh' | 'about'
   >('appearance');
+  const [securityPolicy, setSecurityPolicy] = useState<WorkspaceSecurityPolicy>({ role: 'admin', blockMetadataEgress: true });
+  const [policyStatusMsg, setPolicyStatusMsg] = useState<string | null>(null);
+  const configImportRef = useRef<HTMLInputElement | null>(null);
+  const [totpEnabled, setTotpEnabled] = useState(false);
+  const [totpSetup, setTotpSetup] = useState<{ secret: string; otpauth_url: string } | null>(null);
+  const [totpVerifyCode, setTotpVerifyCode] = useState('');
+  const [totpDisablePassword, setTotpDisablePassword] = useState('');
+  const [totpDisableCode, setTotpDisableCode] = useState('');
+  const [apiTokens, setApiTokens] = useState<ScopedApiToken[]>([]);
+  const [newTokenName, setNewTokenName] = useState('');
+  const [newTokenRole, setNewTokenRole] = useState<'admin' | 'operator' | 'read_only'>('read_only');
+  const [newTokenExpiryDays, setNewTokenExpiryDays] = useState('90');
+  const [createdTokenSecret, setCreatedTokenSecret] = useState<string | null>(null);
+  const [runtimeCaps, setRuntimeCaps] = useState<any>(null);
+  const [teamMembers, setTeamMembers] = useState<TeamMember[]>([]);
+  const [newTeamUser, setNewTeamUser] = useState('');
+  const [newTeamPass, setNewTeamPass] = useState('');
+  const [newTeamRole, setNewTeamRole] = useState<'admin' | 'operator' | 'read_only'>('operator');
+  const [ssoCfg, setSsoCfg] = useState<SsoOidcConfig>({
+    enabled: false,
+    provider_name: 'OIDC Identity Provider',
+    issuer_url: '',
+    client_id: '',
+    redirect_uri: '',
+    default_role: 'read_only',
+  });
+  const [auditVerification, setAuditVerification] = useState<AuditChainVerification | null>(null);
+  const [approvals, setApprovals] = useState<CommandApprovalRecord[]>([]);
+  const [approvalActionInput, setApprovalActionInput] = useState('firewall_reset');
+  const [approvalTargetInput, setApprovalTargetInput] = useState('');
+  const [approvalReasonInput, setApprovalReasonInput] = useState('');
+  const [recordings, setRecordings] = useState<SessionRecordingMeta[]>([]);
+  const [showRecordingsModal, setShowRecordingsModal] = useState(false);
+  const [selectedPlayRecordingId, setSelectedPlayRecordingId] = useState<string | null>(null);
   const [navSearch, setNavSearch] = useState('');
   const [customUrl, setCustomUrl] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -211,6 +299,40 @@ export default function AppSettings() {
     archiveName: string;
     archivePath: string;
   } | null>(null);
+
+  // Modals for Encrypted Backup, Decrypted Restore & Factory Reset
+  const [encryptModalOpen, setEncryptModalOpen] = useState(false);
+  const [encryptPassphrase, setEncryptPassphrase] = useState('');
+  const [confirmEncryptPassphrase, setConfirmEncryptPassphrase] = useState('');
+  const [encryptError, setEncryptError] = useState<string | null>(null);
+
+  const [decryptModalData, setDecryptModalData] = useState<{ payload: any } | null>(null);
+  const [decryptPassphrase, setDecryptPassphrase] = useState('');
+  const [decryptError, setDecryptError] = useState<string | null>(null);
+
+  const [resetModalOpen, setResetModalOpen] = useState(false);
+  const [preserveConnectionsOnReset, setPreserveConnectionsOnReset] = useState(true);
+  const [wallpaperError, setWallpaperError] = useState<string | null>(null);
+
+  // Global Keyboard Navigation (Escape closes modals, Ctrl+F focuses search)
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (inspectModal) setInspectModal(null);
+        if (restoreConfirmModal) setRestoreConfirmModal(null);
+        if (deleteArchiveConfirmModal) setDeleteArchiveConfirmModal(null);
+        if (encryptModalOpen) setEncryptModalOpen(false);
+        if (decryptModalData) setDecryptModalData(null);
+        if (resetModalOpen) setResetModalOpen(false);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        const searchInput = document.querySelector('input[placeholder*="Search"]') as HTMLInputElement;
+        searchInput?.focus();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [inspectModal, restoreConfirmModal, deleteArchiveConfirmModal, encryptModalOpen, decryptModalData, resetModalOpen]);
 
   const tarUploadInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -395,24 +517,6 @@ export default function AppSettings() {
     }
   };
 
-  // Auto-sync debounced when settings change in AppSettings if autoSyncServer is enabled
-  const autoSyncTimerRef = useRef<any>(null);
-  useEffect(() => {
-    if (!autoSyncServer || !activeConnectionId || !userHome) return;
-    if (autoSyncTimerRef.current) clearTimeout(autoSyncTimerRef.current);
-    autoSyncTimerRef.current = setTimeout(() => {
-      saveSettingsToServer(
-        activeConnectionId,
-        userHome,
-        useSettingsStore.getState(),
-        { username: username || activeServer?.username || 'user' }
-      ).catch(() => {});
-    }, 1500);
-    return () => {
-      if (autoSyncTimerRef.current) clearTimeout(autoSyncTimerRef.current);
-    };
-  }, [theme, accentColor, wallpaper, dockPosition, autoHideDock, terminalFontSize, autoSyncServer, activeConnectionId, userHome, username, activeServer?.username]);
-
   // Server Date & Time States
   const [serverLocalTime, setServerLocalTime] = useState<string>('Loading...');
   const [serverTimezone, setServerTimezone] = useState<string>('UTC');
@@ -435,6 +539,30 @@ export default function AppSettings() {
   const [hostUname, setHostUname] = useState<string>('—');
   const [hostUptime, setHostUptime] = useState<string>('—');
   const [hostMemory, setHostMemory] = useState<string>('—');
+
+  // Software Updates State
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<string | null>(null);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [autoCheckUpdates, setAutoCheckUpdatesState] = useState<boolean>(() => isAutoCheckEnabled());
+
+  const handleManualCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    setUpdateStatus('Checking for latest releases on GitHub...');
+    try {
+      const res = await checkForUpdates(true);
+      setUpdateResult(res);
+      if (res.hasUpdate) {
+        setUpdateStatus(`Update available: v${res.latestVersion}`);
+      } else {
+        setUpdateStatus(`SSH Desktop is up to date (v${CURRENT_VERSION})`);
+      }
+    } catch {
+      setUpdateStatus('Unable to reach release servers. Please check your network connection.');
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
 
   const fetchServerTimeInfo = useCallback(async () => {
     if (!activeConnectionId) {
@@ -493,12 +621,18 @@ export default function AppSettings() {
   // Set Timezone Handler
   const handleSetTimezone = async () => {
     if (!activeConnectionId || !selectedTz) return;
+    const v = validateTimezone(selectedTz);
+    if (!v.valid) {
+      setTimeMessage({ text: v.error || 'Invalid timezone identifier.', isError: true });
+      return;
+    }
     setIsTimeLoading(true);
     setTimeMessage(null);
     try {
-      const res = await sshExec(activeConnectionId, `sudo timedatectl set-timezone "${selectedTz}" || timedatectl set-timezone "${selectedTz}"`);
+      const cleanTz = v.cleanData;
+      const res = await sshExec(activeConnectionId, `sudo timedatectl set-timezone "${cleanTz}" || timedatectl set-timezone "${cleanTz}"`);
       if (res.exit_code === 0 || !res.stderr) {
-        setTimeMessage({ text: `Timezone updated to ${selectedTz} successfully!`, isError: false });
+        setTimeMessage({ text: `Timezone updated to ${cleanTz} successfully!`, isError: false });
         await fetchServerTimeInfo();
       } else {
         setTimeMessage({ text: res.stderr || 'Permission denied: Please grant sudo permissions.', isError: true });
@@ -513,10 +647,15 @@ export default function AppSettings() {
   // Set Manual Date & Time Handler
   const handleSetManualTime = async () => {
     if (!activeConnectionId || !manualDate || !manualTime) return;
+    const v = validateDateTime(manualDate, manualTime);
+    if (!v.valid) {
+      setTimeMessage({ text: v.error || 'Invalid date or time format.', isError: true });
+      return;
+    }
     setIsTimeLoading(true);
     setTimeMessage(null);
     try {
-      const formatted = `${manualDate} ${manualTime}`;
+      const formatted = v.cleanData;
       const cmd = `sudo timedatectl set-ntp false; sudo timedatectl set-time "${formatted}" || timedatectl set-time "${formatted}"`;
       const res = await sshExec(activeConnectionId, cmd);
       if (res.exit_code === 0 || !res.stderr) {
@@ -556,13 +695,19 @@ export default function AppSettings() {
     setTimeMessage(null);
     try {
       const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+      const tzVal = validateTimezone(localTz);
+      const safeTz = tzVal.valid ? tzVal.cleanData : 'UTC';
+
       const now = new Date();
       const pad = (n: number) => String(n).padStart(2, '0');
-      const formattedTime = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+      const formattedDate = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+      const formattedClock = `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+      const dtVal = validateDateTime(formattedDate, formattedClock);
+      const safeDt = dtVal.valid ? dtVal.cleanData : `${formattedDate} ${formattedClock}`;
 
-      const cmd = `sudo timedatectl set-timezone "${localTz}"; sudo timedatectl set-ntp false; sudo timedatectl set-time "${formattedTime}"`;
+      const cmd = `sudo timedatectl set-timezone "${safeTz}"; sudo timedatectl set-ntp false; sudo timedatectl set-time "${safeDt}"`;
       await sshExec(activeConnectionId, cmd);
-      setTimeMessage({ text: `Server synced with local computer time (${formattedTime} ${localTz})!`, isError: false });
+      setTimeMessage({ text: `Server synced with local computer time (${safeDt} ${safeTz})!`, isError: false });
       await fetchServerTimeInfo();
     } catch (err: any) {
       setTimeMessage({ text: err?.message || String(err), isError: true });
@@ -574,6 +719,13 @@ export default function AppSettings() {
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!e.target.files || e.target.files.length === 0) return;
     const file = e.target.files[0];
+    const val = validateWallpaperUpload({ size: file.size, type: file.type, name: file.name });
+    if (!val.valid) {
+      setWallpaperError(val.error || 'Invalid wallpaper file');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
+    setWallpaperError(null);
     const reader = new FileReader();
     reader.onload = (event) => {
       if (typeof event.target?.result === 'string') {
@@ -586,8 +738,371 @@ export default function AppSettings() {
   const handleApplyUrl = (e: React.FormEvent) => {
     e.preventDefault();
     if (!customUrl.trim()) return;
-    updateSettings({ wallpaper: customUrl.trim() });
+    const val = validateWallpaperUrl(customUrl);
+    if (!val.valid) {
+      setWallpaperError(val.error || 'Invalid wallpaper URL');
+      return;
+    }
+    setWallpaperError(null);
+    updateSettings({ wallpaper: val.cleanData });
     setCustomUrl('');
+  };
+
+  useEffect(() => {
+    if (activeTab === 'security') {
+      policyGetMode().then(setSecurityPolicy).catch(() => {});
+      authGetStatus().then((st) => setTotpEnabled(Boolean(st.totp_enabled))).catch(() => {});
+      tokensList().then((list) => setApiTokens(Array.isArray(list) ? list : [])).catch(() => {});
+      getRuntimeCapabilities().then(setRuntimeCaps).catch(() => {});
+      teamList().then((list) => setTeamMembers(Array.isArray(list) ? list : [])).catch(() => {});
+      ssoGetConfig().then(setSsoCfg).catch(() => {});
+      approvalList().then((list) => setApprovals(Array.isArray(list) ? list : [])).catch(() => {});
+      setRecordings([]);
+      recordingsList(activeConnectionId || undefined)
+        .then((list) => setRecordings(Array.isArray(list) ? list : []))
+        .catch(() => setRecordings([]));
+      auditVerifyChain().then(setAuditVerification).catch(() => {});
+    }
+  }, [activeTab, activeConnectionId]);
+
+  const handleAddTeamMember = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newTeamUser.trim() || !newTeamPass) return;
+    try {
+      await teamAdd(newTeamUser.trim(), newTeamPass, newTeamRole);
+      setNewTeamUser('');
+      setNewTeamPass('');
+      const list = await teamList();
+      setTeamMembers(Array.isArray(list) ? list : []);
+      setPolicyStatusMsg('Team administrator added cleanly.');
+    } catch (err: any) {
+      setPolicyStatusMsg(err?.message || 'Failed adding team member');
+    }
+  };
+
+  const handleToggleTeamRole = async (username: string, role: 'admin' | 'operator' | 'read_only', disabled?: boolean) => {
+    try {
+      await teamSetRole(username, role, disabled);
+      setTeamMembers(await teamList());
+      setPolicyStatusMsg(`Updated access for '${username}'.`);
+    } catch (err: any) {
+      setPolicyStatusMsg(err?.message || 'Failed updating team member');
+    }
+  };
+
+  const handleRemoveTeamMember = async (username: string) => {
+    try {
+      await teamRemove(username);
+      setTeamMembers(await teamList());
+      setPolicyStatusMsg(`Removed team member '${username}'.`);
+    } catch (err: any) {
+      setPolicyStatusMsg(err?.message || 'Failed removing team member');
+    }
+  };
+
+  const handleSaveSsoConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const saved = await ssoSetConfig(ssoCfg);
+      setSsoCfg(saved);
+      setPolicyStatusMsg('OIDC SSO settings saved cleanly.');
+    } catch (err: any) {
+      setPolicyStatusMsg(err?.message || 'Failed saving OIDC SSO configuration');
+    }
+  };
+
+  const handleRequestApproval = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!approvalTargetInput.trim()) return;
+    try {
+      await approvalRequest(approvalActionInput.trim(), approvalTargetInput.trim(), approvalReasonInput.trim());
+      setApprovalTargetInput('');
+      setApprovalReasonInput('');
+      setApprovals(await approvalList());
+      setPolicyStatusMsg('Approval request submitted.');
+    } catch (err: any) {
+      setPolicyStatusMsg(err?.message || 'Failed submitting approval request');
+    }
+  };
+
+  const handleDecideApproval = async (id: string, decision: 'approved' | 'rejected') => {
+    try {
+      await approvalDecide(id, decision);
+      setApprovals(await approvalList());
+      setPolicyStatusMsg(`Approval request ${decision}.`);
+    } catch (err: any) {
+      setPolicyStatusMsg(err?.message || 'Failed deciding approval request');
+    }
+  };
+
+  const handleDownloadRecording = async (meta: SessionRecordingMeta) => {
+    try {
+      const cast = await recordingsGet(meta.id, activeConnectionId || undefined);
+      const blob = new Blob([cast], { type: 'application/x-asciicast' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `sshdesktop-session-${meta.id.slice(0, 8)}.cast`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err: any) {
+      setPolicyStatusMsg(err?.message || 'Failed downloading session recording');
+    }
+  };
+
+  const handleStartTotpSetup = async () => {
+    try {
+      const setup = await authTotpSetup();
+      setTotpSetup({ secret: setup.secret, otpauth_url: setup.otpauth_url });
+      setTotpVerifyCode('');
+      setPolicyStatusMsg('Enter the Secret Key into Google Authenticator / 1Password / Authy, then verify a 6-digit code.');
+    } catch (e: any) {
+      setPolicyStatusMsg(e?.message || 'Failed to initiate TOTP setup');
+    }
+  };
+
+  const handleEnableTotp = async () => {
+    if (!totpSetup) return;
+    try {
+      await authTotpEnable(totpSetup.secret, totpVerifyCode.trim());
+      setTotpEnabled(true);
+      setTotpSetup(null);
+      setTotpVerifyCode('');
+      setPolicyStatusMsg('Two-factor authentication (TOTP) enabled.');
+    } catch (e: any) {
+      setPolicyStatusMsg(e?.message || 'TOTP verification failed');
+    }
+  };
+
+  const handleDisableTotp = async () => {
+    try {
+      await authTotpDisable(totpDisablePassword, totpDisableCode.trim());
+      setTotpEnabled(false);
+      setTotpDisablePassword('');
+      setTotpDisableCode('');
+      setPolicyStatusMsg('Two-factor authentication (TOTP) disabled.');
+    } catch (e: any) {
+      setPolicyStatusMsg(e?.message || 'Failed to disable TOTP');
+    }
+  };
+
+  const handleCreateApiToken = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newTokenName.trim()) return;
+    try {
+      const daysNum = parseInt(newTokenExpiryDays, 10);
+      const created = await tokensCreate(
+        newTokenName.trim(),
+        newTokenRole,
+        Number.isFinite(daysNum) && daysNum > 0 ? daysNum : undefined,
+      );
+      setCreatedTokenSecret(created.token);
+      setNewTokenName('');
+      const refreshed = await tokensList();
+      setApiTokens(Array.isArray(refreshed) ? refreshed : []);
+      setPolicyStatusMsg(`Scoped API token '${created.name}' minted. Copy the secret now; it will not be shown again.`);
+    } catch (err: any) {
+      setPolicyStatusMsg(err?.message || 'Failed to create scoped API token');
+    }
+  };
+
+  const handleRevokeApiToken = async (id: string) => {
+    try {
+      await tokensRevoke(id);
+      const refreshed = await tokensList();
+      setApiTokens(Array.isArray(refreshed) ? refreshed : []);
+      setPolicyStatusMsg('API token revoked.');
+    } catch (err: any) {
+      setPolicyStatusMsg(err?.message || 'Failed to revoke API token');
+    }
+  };
+
+  const handleRotateVaultKey = async () => {
+    try {
+      const res = await vaultRotateKey();
+      setPolicyStatusMsg(`Vault master encryption key rotated (${res.entriesReencrypted ?? 0} secret(s) re-encrypted).`);
+    } catch (err: any) {
+      setPolicyStatusMsg(err?.message || 'Failed to rotate vault encryption key');
+    }
+  };
+
+  const handleUpdateSecurityPolicy = async (role: 'admin' | 'operator' | 'read_only', blockMeta: boolean) => {
+    try {
+      const updated = await policySetMode(role, blockMeta);
+      setSecurityPolicy(updated);
+      setPolicyStatusMsg(`Security policy saved: role=${updated.role}, metadataEgressBlocked=${updated.blockMetadataEgress}`);
+    } catch (e: any) {
+      setPolicyStatusMsg(e?.message || 'Failed to update security policy');
+    }
+  };
+
+  const deriveBackupAesKey = async (passphrase: string, salt: Uint8Array, usages: KeyUsage[]): Promise<CryptoKey> => {
+    const enc = new TextEncoder();
+    const keyMat = await window.crypto.subtle.importKey('raw', enc.encode(passphrase), 'PBKDF2', false, ['deriveKey']);
+    return window.crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt: salt as BufferSource, iterations: 100_000, hash: 'SHA-256' },
+      keyMat,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      usages
+    );
+  };
+
+  const handleExportWorkspaceBundle = async () => {
+    try {
+      const bundle = await backupExportConfig();
+      if (!bundle) throw new Error('Backup export returned empty response');
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `sshdesktop-config-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setPolicyStatusMsg('Workspace configuration backup downloaded (secrets stripped safely).');
+    } catch (e: any) {
+      setPolicyStatusMsg(e?.message || 'Failed to export workspace backup');
+    }
+  };
+
+  const handleExportEncryptedBundle = () => {
+    setEncryptPassphrase('');
+    setConfirmEncryptPassphrase('');
+    setEncryptError(null);
+    setEncryptModalOpen(true);
+  };
+
+  const executeExportEncryptedBundle = async () => {
+    if (!encryptPassphrase || encryptPassphrase.length < 6) {
+      setEncryptError('Passphrase must be at least 6 characters long.');
+      return;
+    }
+    if (confirmEncryptPassphrase && encryptPassphrase !== confirmEncryptPassphrase) {
+      setEncryptError('Passphrases do not match.');
+      return;
+    }
+    setEncryptError(null);
+    try {
+      const bundle = await backupExportConfig();
+      if (!bundle) throw new Error('Backup export returned empty response');
+      const salt = window.crypto.getRandomValues(new Uint8Array(16));
+      const iv = window.crypto.getRandomValues(new Uint8Array(12));
+      const key = await deriveBackupAesKey(encryptPassphrase, salt, ['encrypt']);
+      const pt = new TextEncoder().encode(JSON.stringify(bundle));
+      const ct = new Uint8Array(await window.crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, pt));
+      const payload = {
+        schema: 'sshdesktop-encrypted-v1',
+        salt: Array.from(salt),
+        iv: Array.from(iv),
+        ciphertext: Array.from(ct),
+        createdAt: new Date().toISOString(),
+      };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/octet-stream' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `sshdesktop-backup-encrypted-${new Date().toISOString().slice(0, 10)}.sshdesk.enc`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setEncryptModalOpen(false);
+      setPolicyStatusMsg('Encrypted workspace configuration backup downloaded.');
+    } catch (e: any) {
+      setEncryptError(e?.message || 'Failed to export encrypted backup');
+    }
+  };
+
+  const handleImportWorkspaceBundle = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const rawText = await file.text();
+      let parsed = JSON.parse(rawText);
+      if (parsed.schema === 'sshdesktop-encrypted-v1') {
+        setDecryptModalData({ payload: parsed });
+        setDecryptPassphrase('');
+        setDecryptError(null);
+        return;
+      }
+      const val = validateSettingsBackupPayload(parsed);
+      if (!val.valid) {
+        throw new Error(val.error || 'Invalid configuration backup bundle format');
+      }
+      await backupImportConfig(val.cleanData || parsed);
+      setPolicyStatusMsg('Workspace configuration bundle restored cleanly.');
+    } catch (err: any) {
+      setPolicyStatusMsg(err?.message || 'Invalid or corrupted backup bundle');
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const executeDecryptAndRestore = async () => {
+    if (!decryptModalData || !decryptPassphrase) {
+      setDecryptError('Please enter the decryption passphrase.');
+      return;
+    }
+    setDecryptError(null);
+    try {
+      const parsed = decryptModalData.payload;
+      const salt = new Uint8Array(parsed.salt);
+      const iv = new Uint8Array(parsed.iv);
+      const key = await deriveBackupAesKey(decryptPassphrase, salt, ['decrypt']);
+      const pt = await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, new Uint8Array(parsed.ciphertext));
+      const rawDecrypted = JSON.parse(new TextDecoder().decode(pt));
+      const val = validateSettingsBackupPayload(rawDecrypted);
+      if (!val.valid) {
+        throw new Error(val.error || 'Decrypted payload failed schema validation');
+      }
+      await backupImportConfig(val.cleanData || rawDecrypted);
+      setDecryptModalData(null);
+      setPolicyStatusMsg('Encrypted workspace configuration bundle decrypted and restored cleanly.');
+    } catch (err: any) {
+      setDecryptError('Decryption failed: Incorrect passphrase or corrupted backup file.');
+    }
+  };
+
+  const handleResetSettings = (preserveConnections: boolean = true) => {
+    const defaults = getDefaultSettings();
+    updateSettings(defaults);
+    if (!preserveConnections) {
+      try {
+        localStorage.removeItem('sshdesktop_desktop_stickies');
+        localStorage.removeItem('sshdesktop_desktop_icon_positions');
+      } catch {}
+    }
+    setResetModalOpen(false);
+    setPolicyStatusMsg('Workspace settings have been reset to factory defaults.');
+  };
+
+  const handleExportSummaryMarkdown = () => {
+    const currentSettings = useSettingsStore.getState();
+    const md = exportSettingsSummaryToMarkdown(currentSettings, serverFileStatus || undefined);
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `sshdesktop-settings-summary-${new Date().toISOString().slice(0, 10)}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setPolicyStatusMsg('Settings summary Markdown report downloaded.');
+  };
+
+  const handleDownloadSiemExport = async (format: 'cef' | 'syslog' | 'ndjson') => {
+    try {
+      const content = await auditExportSiem(format);
+      const ext = format === 'cef' ? 'cef' : format === 'syslog' ? 'log' : 'ndjson';
+      const mime = format === 'ndjson' ? 'application/x-ndjson' : 'text/plain';
+      const blob = new Blob([content], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `sshdesktop-audit-${new Date().toISOString().slice(0, 10)}.${ext}`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setPolicyStatusMsg(`SIEM audit export (${format.toUpperCase()}) downloaded successfully.`);
+    } catch (e: any) {
+      setPolicyStatusMsg(e?.message || `Failed to export SIEM audit logs in ${format}`);
+    }
   };
 
   // Sidebar navigation items
@@ -595,6 +1110,7 @@ export default function AppSettings() {
     { id: 'appearance', label: 'Appearance', icon: Palette, color: 'text-pink-400' },
     { id: 'wallpaper', label: 'Wallpaper (4K)', icon: ImageIcon, color: 'text-blue-400' },
     { id: 'backup', label: 'Backup & Restore', icon: FolderArchive, color: 'text-emerald-400' },
+    { id: 'security', label: 'Security Policy & Governance', icon: ShieldCheck, color: 'text-amber-400' },
     { id: 'datetime', label: 'Date & Time (Server)', icon: Clock, color: 'text-teal-400' },
     { id: 'terminal', label: 'Terminal Emulator', icon: Terminal, color: 'text-sky-400' },
     { id: 'editor', label: 'Code Editor', icon: FileCode, color: 'text-purple-400' },
@@ -787,11 +1303,19 @@ export default function AppSettings() {
                 />
                 <button
                   type="submit"
-                  className="px-4 py-2 bg-white/10 hover:bg-white/20 text-white text-xs font-semibold rounded-xl transition-all active:scale-95 shrink-0"
+                  className="px-4 py-2 bg-white/10 hover:bg-white/20 text-white text-xs font-semibold rounded-xl transition-all active:scale-95 shrink-0 cursor-pointer"
                 >
                   Apply URL
                 </button>
               </form>
+
+              {/* Wallpaper Validation Alert */}
+              {wallpaperError && (
+                <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs flex items-center space-x-2 animate-in fade-in duration-200">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
+                  <span>{wallpaperError}</span>
+                </div>
+              )}
 
               {/* Wallpaper Grid */}
               <div className="grid grid-cols-2 gap-3.5">
@@ -1660,23 +2184,41 @@ export default function AppSettings() {
               </div>
 
               <div className="bg-[#1e1e2e]/90 border border-white/10 rounded-2xl divide-y divide-white/5 shadow-xl backdrop-blur-md overflow-hidden">
-                <div className="p-4 flex items-center justify-between">
+                <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div>
-                    <span className="text-xs font-semibold text-white block">Dock Screen Position</span>
-                    <span className="text-[11px] text-gray-400">Screen edge where application dock is docked</span>
+                    <span className="text-xs font-semibold text-white block">Start Bar (Dock) Screen Position</span>
+                    <span className="text-[11px] text-gray-400">Choose which screen edge hosts the Start Bar & app switcher</span>
                   </div>
-                  <div className="flex bg-[#12121e] p-1 rounded-xl border border-white/10 text-xs">
-                    {(['bottom', 'left'] as const).map(pos => (
-                      <button
-                        key={pos}
-                        onClick={() => updateSettings({ dockPosition: pos })}
-                        className={`px-3 py-1 rounded-lg capitalize transition-all ${
-                          dockPosition === pos ? 'bg-blue-600 text-white font-semibold' : 'text-gray-400 hover:text-white'
-                        }`}
-                      >
-                        {pos}
-                      </button>
-                    ))}
+                  <div className="grid grid-cols-4 gap-1.5 bg-[#12121e] p-1.5 rounded-xl border border-white/10 text-xs">
+                    {([
+                      { id: 'bottom', label: 'Bottom', barClass: 'bottom-1 left-1.5 right-1.5 h-1' },
+                      { id: 'left', label: 'Left', barClass: 'left-1 top-1.5 bottom-1.5 w-1' },
+                      { id: 'right', label: 'Right', barClass: 'right-1 top-1.5 bottom-1.5 w-1' },
+                      { id: 'top', label: 'Top', barClass: 'top-1.5 left-1.5 right-1.5 h-1' },
+                    ] as const).map(pos => {
+                      const active = dockPosition === pos.id;
+                      return (
+                        <button
+                          key={pos.id}
+                          type="button"
+                          onClick={() => updateSettings({ dockPosition: pos.id })}
+                          className={`px-2.5 py-1.5 rounded-lg capitalize transition-all flex flex-col items-center space-y-1 cursor-pointer ${
+                            active
+                              ? 'bg-blue-600 text-white font-semibold shadow-md'
+                              : 'text-gray-400 hover:text-white hover:bg-white/5'
+                          }`}
+                        >
+                          <div className={`w-7 h-4.5 rounded border relative ${
+                            active ? 'border-white/60 bg-white/10' : 'border-white/20 bg-black/30'
+                          }`}>
+                            <span className={`absolute rounded-full ${pos.barClass} ${
+                              active ? 'bg-white' : 'bg-blue-400/70'
+                            }`} />
+                          </div>
+                          <span className="text-[10px] leading-none">{pos.label}</span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 
@@ -1696,7 +2238,9 @@ export default function AppSettings() {
                 <div className="p-4 flex items-center justify-between">
                   <div>
                     <span className="text-xs font-semibold text-white block">Auto-Hide Dock (Start Bar)</span>
-                    <span className="text-[11px] text-gray-400">Automatically hide dock until mouse hovers bottom edge</span>
+                    <span className="text-[11px] text-gray-400">
+                      Automatically hide Start Bar until cursor hovers the {dockPosition} edge
+                    </span>
                   </div>
                   <button
                     onClick={() => updateSettings({ autoHideDock: !autoHideDock })}
@@ -1741,6 +2285,591 @@ export default function AppSettings() {
             </div>
           )}
 
+          {/* TAB: ENTERPRISE SECURITY POLICY & CONFIG BACKUP */}
+          {activeTab === 'security' && (
+            <div className="space-y-6">
+              <div>
+                <h2 className="text-lg font-bold text-white tracking-tight">Security Policy &amp; Workspace Governance</h2>
+                <p className="text-xs text-gray-400">Enforce backend command role restrictions, cloud metadata egress blocking, and non-secret workspace config backups.</p>
+              </div>
+
+              {policyStatusMsg && (
+                <div className="p-3 rounded-xl bg-blue-500/15 border border-blue-500/30 text-blue-200 text-xs">{policyStatusMsg}</div>
+              )}
+
+              <div className="bg-[#1e1e2e]/90 border border-white/10 rounded-2xl p-5 space-y-4 shadow-xl">
+                <div>
+                  <span className="text-xs font-bold text-white block">Active Workspace Enforcement Role</span>
+                  <p className="text-[11px] text-gray-400 mt-0.5">Enforced on both the Rust native backend and Node web server for firewall, user, disk, and schema operations.</p>
+                </div>
+                <div className="grid grid-cols-3 gap-3">
+                  {([
+                    { id: 'admin', title: 'Administrator', desc: 'Full infrastructure and destructive ops access' },
+                    { id: 'operator', title: 'Operator', desc: 'Blocks disk format/partition, user delete & firewall reset' },
+                    { id: 'read_only', title: 'Read-Only', desc: 'Inspect logs/metrics/status; blocks all admin mutations' },
+                  ] as const).map(item => (
+                    <button
+                      key={item.id}
+                      onClick={() => handleUpdateSecurityPolicy(item.id, securityPolicy.blockMetadataEgress)}
+                      className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer ${
+                        securityPolicy.role === item.id
+                          ? 'bg-blue-600/20 border-blue-500 text-white'
+                          : 'bg-white/[0.03] border-white/10 text-gray-400 hover:text-white'
+                      }`}
+                    >
+                      <div className="text-xs font-bold">{item.title}</div>
+                      <div className="text-[11px] opacity-80 mt-1">{item.desc}</div>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="pt-3 border-t border-white/10 flex items-center justify-between">
+                  <div>
+                    <span className="text-xs font-semibold text-white block">Block Cloud Metadata Egress in SOCKS5</span>
+                    <span className="text-[11px] text-gray-400">Prevents SOCKS5 clients from pivoting to 169.254.169.254 / metadata endpoints</span>
+                  </div>
+                  <button
+                    onClick={() => handleUpdateSecurityPolicy(securityPolicy.role, !securityPolicy.blockMetadataEgress)}
+                    className={`w-11 h-6 rounded-full transition-colors relative cursor-pointer ${securityPolicy.blockMetadataEgress ? 'bg-emerald-600' : 'bg-white/10'}`}
+                  >
+                    <span className={`w-5 h-5 rounded-full bg-white absolute top-0.5 transition-transform ${securityPolicy.blockMetadataEgress ? 'left-5.5' : 'left-0.5'}`} />
+                  </button>
+                </div>
+              </div>
+
+              <div className="bg-[#1e1e2e]/90 border border-white/10 rounded-2xl p-5 space-y-3 shadow-xl">
+                <div>
+                  <span className="text-xs font-bold text-white block">Workspace Configuration Backup &amp; Restore</span>
+                  <span className="text-[11px] text-gray-400">Export or restore SSH connection profiles, settings, and security policy (passwords/passphrases remain protected in keychain/vault).</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    onClick={handleExportWorkspaceBundle}
+                    className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    Export Config (.json)
+                  </button>
+                  <button
+                    onClick={handleExportEncryptedBundle}
+                    className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer"
+                    title="Export AES-256-GCM encrypted backup protected by your passphrase"
+                  >
+                    Export Encrypted Backup (.enc)
+                  </button>
+                  <button
+                    onClick={() => configImportRef.current?.click()}
+                    className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    Restore Config Bundle
+                  </button>
+                  <input
+                    ref={configImportRef}
+                    type="file"
+                    accept="application/json,.json,.enc,.sshdesk"
+                    onChange={handleImportWorkspaceBundle}
+                    className="hidden"
+                  />
+                </div>
+              </div>
+
+              {/* Two-Factor Authentication (TOTP MFA) */}
+              <div className="bg-[#1e1e2e]/90 border border-white/10 rounded-2xl p-5 space-y-3 shadow-xl">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <span className="text-xs font-bold text-white block">Two-Factor Authentication (RFC 6238 TOTP)</span>
+                    <span className="text-[11px] text-gray-400">Require a 6-digit authenticator app code at web desktop login.</span>
+                  </div>
+                  <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase border ${
+                    totpEnabled
+                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
+                      : 'bg-white/10 text-gray-300 border-white/10'
+                  }`}>
+                    {totpEnabled ? 'Enabled' : 'Disabled'}
+                  </span>
+                </div>
+
+                {!totpEnabled && !totpSetup && (
+                  <button
+                    onClick={() => void handleStartTotpSetup()}
+                    className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    Set Up Authenticator App
+                  </button>
+                )}
+
+                {!totpEnabled && totpSetup && (
+                  <div className="space-y-3 p-3.5 rounded-xl bg-black/30 border border-indigo-500/30 text-xs">
+                    <div className="space-y-1">
+                      <div className="text-gray-400">Manual Setup Secret (Base32):</div>
+                      <code className="block bg-black/60 px-3 py-1.5 rounded-lg text-amber-300 font-mono select-all break-all">
+                        {totpSetup.secret}
+                      </code>
+                    </div>
+                    <div className="space-y-1">
+                      <div className="text-gray-400">OTPAuth Provisioning URI:</div>
+                      <code className="block bg-black/60 px-3 py-1.5 rounded-lg text-sky-300 font-mono text-[10px] select-all break-all">
+                        {totpSetup.otpauth_url}
+                      </code>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={8}
+                        placeholder="6-digit code"
+                        value={totpVerifyCode}
+                        onChange={(e) => setTotpVerifyCode(e.target.value.replace(/[^0-9]/g, ''))}
+                        className="px-3 py-1.5 rounded-lg bg-black/50 border border-white/10 text-white font-mono text-xs w-36"
+                      />
+                      <button
+                        onClick={() => void handleEnableTotp()}
+                        className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer"
+                      >
+                        Verify &amp; Enable
+                      </button>
+                      <button
+                        onClick={() => setTotpSetup(null)}
+                        className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-gray-300 text-xs cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {totpEnabled && (
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <input
+                      type="password"
+                      placeholder="Current password"
+                      value={totpDisablePassword}
+                      onChange={(e) => setTotpDisablePassword(e.target.value)}
+                      className="px-3 py-1.5 rounded-lg bg-black/40 border border-white/10 text-white text-xs w-44"
+                    />
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={8}
+                      placeholder="6-digit code"
+                      value={totpDisableCode}
+                      onChange={(e) => setTotpDisableCode(e.target.value.replace(/[^0-9]/g, ''))}
+                      className="px-3 py-1.5 rounded-lg bg-black/40 border border-white/10 text-white font-mono text-xs w-32"
+                    />
+                    <button
+                      onClick={() => void handleDisableTotp()}
+                      className="px-3.5 py-1.5 rounded-lg bg-rose-600/80 hover:bg-rose-600 text-white text-xs font-semibold cursor-pointer"
+                    >
+                      Disable TOTP MFA
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Scoped API Tokens */}
+              <div className="bg-[#1e1e2e]/90 border border-white/10 rounded-2xl p-5 space-y-4 shadow-xl">
+                <div>
+                  <span className="text-xs font-bold text-white block">Scoped Automation API Tokens</span>
+                  <span className="text-[11px] text-gray-400">Issue least-privilege Bearer tokens for CI/CD pipelines and scripts without sharing login passwords.</span>
+                </div>
+
+                {createdTokenSecret && (
+                  <div className="p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/30 space-y-1 text-xs">
+                    <div className="font-semibold text-emerald-300">Copy your new API token now (shown once):</div>
+                    <code className="block bg-black/60 px-3 py-1.5 rounded-lg text-white font-mono select-all break-all">
+                      {createdTokenSecret}
+                    </code>
+                  </div>
+                )}
+
+                <form onSubmit={handleCreateApiToken} className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    placeholder="Token label (e.g. ci-readonly)"
+                    value={newTokenName}
+                    onChange={(e) => setNewTokenName(e.target.value)}
+                    className="px-3 py-1.5 rounded-lg bg-black/40 border border-white/10 text-white text-xs flex-1 min-w-[160px]"
+                  />
+                  <select
+                    value={newTokenRole}
+                    onChange={(e) => setNewTokenRole(e.target.value as 'admin' | 'operator' | 'read_only')}
+                    className="px-3 py-1.5 rounded-lg bg-black/40 border border-white/10 text-white text-xs"
+                  >
+                    <option value="read_only">read_only</option>
+                    <option value="operator">operator</option>
+                    <option value="admin">admin</option>
+                  </select>
+                  <input
+                    type="number"
+                    min={1}
+                    max={3650}
+                    placeholder="Days"
+                    value={newTokenExpiryDays}
+                    onChange={(e) => setNewTokenExpiryDays(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-lg bg-black/40 border border-white/10 text-white text-xs w-20"
+                    title="Expiration in days"
+                  />
+                  <button
+                    type="submit"
+                    className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    Mint Token
+                  </button>
+                </form>
+
+                {apiTokens.length > 0 && (
+                  <div className="divide-y divide-white/10 border border-white/10 rounded-xl overflow-hidden text-xs">
+                    {apiTokens.map((t) => (
+                      <div key={t.id} className="px-3.5 py-2 flex items-center justify-between gap-3 bg-black/20">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="font-semibold text-white truncate">{t.name}</span>
+                            <span className="px-1.5 py-0.5 rounded bg-white/10 text-[10px] font-mono text-sky-300">{t.role}</span>
+                            <code className="text-[10px] text-gray-400 font-mono">{t.prefix}…</code>
+                            {t.revoked && <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 text-[10px] font-bold">REVOKED</span>}
+                          </div>
+                          <div className="text-[10px] text-gray-500">
+                            Created {t.createdAt || t.created_at || '—'} · Expires {(t.expiresAt || t.expires_at) || 'Never'}
+                          </div>
+                        </div>
+                        {!t.revoked && (
+                          <button
+                            onClick={() => void handleRevokeApiToken(t.id)}
+                            className="px-2.5 py-1 rounded-lg bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white text-[11px] font-semibold cursor-pointer shrink-0"
+                          >
+                            Revoke
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Vault Master Key Rotation (Web Mode Server Encrypted Vault) */}
+              {runtimeCaps?.features?.vault_rotation && (
+                <div className="bg-[#1e1e2e]/90 border border-white/10 rounded-2xl p-5 flex items-center justify-between gap-4 shadow-xl">
+                  <div>
+                    <span className="text-xs font-bold text-white block">Server Secret Vault Key Rotation</span>
+                    <span className="text-[11px] text-gray-400">Generate a fresh 256-bit AES-GCM master key and re-encrypt all stored database &amp; registry credentials.</span>
+                  </div>
+                  <button
+                    onClick={() => void handleRotateVaultKey()}
+                    className="px-4 py-2 rounded-xl bg-amber-600/80 hover:bg-amber-600 text-white text-xs font-semibold shrink-0 cursor-pointer"
+                  >
+                    Rotate Vault Master Key
+                  </button>
+                </div>
+              )}
+
+              {/* Team Administrators (Multi-User RBAC) */}
+              <div className="bg-[#1e1e2e]/90 border border-white/10 rounded-2xl p-5 space-y-4 shadow-xl">
+                <div>
+                  <span className="text-xs font-bold text-white block">Team Administrators &amp; Role Assignment</span>
+                  <span className="text-[11px] text-gray-400">Provision additional administrator, operator, or read-only accounts without sharing primary credentials.</span>
+                </div>
+                <form onSubmit={handleAddTeamMember} className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    placeholder="Username (3-64 chars)"
+                    value={newTeamUser}
+                    onChange={(e) => setNewTeamUser(e.target.value)}
+                    className="px-3 py-1.5 rounded-lg bg-black/40 border border-white/10 text-white text-xs w-44"
+                  />
+                  <input
+                    type="password"
+                    placeholder="Password (min 12 chars)"
+                    value={newTeamPass}
+                    onChange={(e) => setNewTeamPass(e.target.value)}
+                    className="px-3 py-1.5 rounded-lg bg-black/40 border border-white/10 text-white text-xs flex-1 min-w-[160px]"
+                  />
+                  <select
+                    value={newTeamRole}
+                    onChange={(e) => setNewTeamRole(e.target.value as 'admin' | 'operator' | 'read_only')}
+                    className="px-3 py-1.5 rounded-lg bg-black/40 border border-white/10 text-white text-xs"
+                  >
+                    <option value="read_only">read_only</option>
+                    <option value="operator">operator</option>
+                    <option value="admin">admin</option>
+                  </select>
+                  <button type="submit" className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold cursor-pointer">
+                    Add Member
+                  </button>
+                </form>
+                {teamMembers.length > 0 && (
+                  <div className="divide-y divide-white/10 border border-white/10 rounded-xl overflow-hidden text-xs">
+                    {teamMembers.map((m) => (
+                      <div key={m.username} className="px-3.5 py-2 flex items-center justify-between gap-2 bg-black/20">
+                        <div className="flex items-center gap-2">
+                          <span className="font-semibold text-white font-mono">{m.username}</span>
+                          {m.disabled && <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 text-[10px]">DISABLED</span>}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <select
+                            value={m.role}
+                            onChange={(e) => void handleToggleTeamRole(m.username, e.target.value as 'admin' | 'operator' | 'read_only', m.disabled)}
+                            className="px-2 py-1 rounded bg-black/40 border border-white/10 text-white text-[11px]"
+                          >
+                            <option value="read_only">read_only</option>
+                            <option value="operator">operator</option>
+                            <option value="admin">admin</option>
+                          </select>
+                          <button
+                            onClick={() => void handleToggleTeamRole(m.username, m.role, !m.disabled)}
+                            className="px-2 py-1 rounded bg-white/10 hover:bg-white/15 text-[11px] text-gray-200 cursor-pointer"
+                          >
+                            {m.disabled ? 'Enable' : 'Disable'}
+                          </button>
+                          <button
+                            onClick={() => void handleRemoveTeamMember(m.username)}
+                            className="px-2 py-1 rounded bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white text-[11px] cursor-pointer"
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Destructive Command Approval Workflow */}
+              <div className="bg-[#1e1e2e]/90 border border-white/10 rounded-2xl p-5 space-y-4 shadow-xl">
+                <div>
+                  <span className="text-xs font-bold text-white block">Destructive Change Approval Queue</span>
+                  <span className="text-[11px] text-gray-400">Request and record peer/admin sign-off before executing high-risk operations (disk format, firewall reset, key rotation).</span>
+                </div>
+                <form onSubmit={handleRequestApproval} className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={approvalActionInput}
+                    onChange={(e) => setApprovalActionInput(e.target.value)}
+                    className="px-3 py-1.5 rounded-lg bg-black/40 border border-white/10 text-white text-xs"
+                  >
+                    <option value="firewall_reset">firewall_reset</option>
+                    <option value="disk_format_filesystem">disk_format_filesystem</option>
+                    <option value="disk_delete_partition">disk_delete_partition</option>
+                    <option value="user_delete">user_delete</option>
+                    <option value="ssh_rotate_server_key">ssh_rotate_server_key</option>
+                  </select>
+                  <input
+                    type="text"
+                    placeholder="Target host / device (e.g. prod-db-1:/dev/sdb1)"
+                    value={approvalTargetInput}
+                    onChange={(e) => setApprovalTargetInput(e.target.value)}
+                    className="px-3 py-1.5 rounded-lg bg-black/40 border border-white/10 text-white text-xs flex-1 min-w-[160px]"
+                  />
+                  <input
+                    type="text"
+                    placeholder="Change ticket / reason"
+                    value={approvalReasonInput}
+                    onChange={(e) => setApprovalReasonInput(e.target.value)}
+                    className="px-3 py-1.5 rounded-lg bg-black/40 border border-white/10 text-white text-xs w-44"
+                  />
+                  <button type="submit" className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer">
+                    Request Sign-Off
+                  </button>
+                </form>
+                {approvals.length > 0 && (
+                  <div className="divide-y divide-white/10 border border-white/10 rounded-xl overflow-hidden text-xs max-h-56 overflow-y-auto">
+                    {approvals.slice(0, 20).map((ap) => (
+                      <div key={ap.id} className="px-3.5 py-2 flex items-center justify-between gap-2 bg-black/20">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-sky-300 font-semibold">{ap.action}</span>
+                            <span className="text-white truncate">{ap.target}</span>
+                            <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                              ap.status === 'approved' ? 'bg-emerald-500/20 text-emerald-300' :
+                              ap.status === 'rejected' ? 'bg-rose-500/20 text-rose-300' :
+                              'bg-amber-500/20 text-amber-300'
+                            }`}>{ap.status}</span>
+                          </div>
+                          {ap.reason && <div className="text-[10px] text-gray-400 truncate">Ticket: {ap.reason}</div>}
+                        </div>
+                        {ap.status === 'pending' && (
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              onClick={() => void handleDecideApproval(ap.id, 'approved')}
+                              className="px-2.5 py-1 rounded bg-emerald-600/25 hover:bg-emerald-600 text-emerald-300 hover:text-white text-[11px] font-semibold cursor-pointer"
+                            >
+                              Approve
+                            </button>
+                            <button
+                              onClick={() => void handleDecideApproval(ap.id, 'rejected')}
+                              className="px-2.5 py-1 rounded bg-rose-600/25 hover:bg-rose-600 text-rose-300 hover:text-white text-[11px] font-semibold cursor-pointer"
+                            >
+                              Reject
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* OIDC Single Sign-On Configuration */}
+              <form onSubmit={handleSaveSsoConfig} className="bg-[#1e1e2e]/90 border border-white/10 rounded-2xl p-5 space-y-3 shadow-xl">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <span className="text-xs font-bold text-white block">Enterprise SSO (OIDC / OAuth2 PKCE)</span>
+                    <span className="text-[11px] text-gray-400">Configure OpenID Connect discovery and PKCE redirect for centralized identity providers (Okta, Entra ID, Keycloak).</span>
+                  </div>
+                  <label className="flex items-center gap-2 text-xs text-gray-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={ssoCfg.enabled}
+                      onChange={(e) => setSsoCfg(prev => ({ ...prev, enabled: e.target.checked }))}
+                    />
+                    <span>Enable OIDC SSO</span>
+                  </label>
+                </div>
+                <div className="grid grid-cols-2 gap-3 text-xs">
+                  <input
+                    type="text"
+                    placeholder="Provider Display Name (e.g. Okta Prod)"
+                    value={ssoCfg.provider_name}
+                    onChange={(e) => setSsoCfg(prev => ({ ...prev, provider_name: e.target.value }))}
+                    className="px-3 py-1.5 rounded-lg bg-black/40 border border-white/10 text-white"
+                  />
+                  <input
+                    type="url"
+                    placeholder="OIDC Issuer URL (https://...)"
+                    value={ssoCfg.issuer_url}
+                    onChange={(e) => setSsoCfg(prev => ({ ...prev, issuer_url: e.target.value }))}
+                    className="px-3 py-1.5 rounded-lg bg-black/40 border border-white/10 text-white font-mono"
+                  />
+                  <input
+                    type="text"
+                    placeholder="Client ID"
+                    value={ssoCfg.client_id}
+                    onChange={(e) => setSsoCfg(prev => ({ ...prev, client_id: e.target.value }))}
+                    className="px-3 py-1.5 rounded-lg bg-black/40 border border-white/10 text-white font-mono"
+                  />
+                  <select
+                    value={ssoCfg.default_role}
+                    onChange={(e) => setSsoCfg(prev => ({ ...prev, default_role: e.target.value as 'admin' | 'operator' | 'read_only' }))}
+                    className="px-3 py-1.5 rounded-lg bg-black/40 border border-white/10 text-white"
+                  >
+                    <option value="read_only">Default SSO Role: read_only</option>
+                    <option value="operator">Default SSO Role: operator</option>
+                    <option value="admin">Default SSO Role: admin</option>
+                  </select>
+                </div>
+                <button type="submit" className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer">
+                  Save SSO Configuration
+                </button>
+              </form>
+
+              {/* Terminal Audit Recordings (.cast) */}
+              <div className="bg-[#1e1e2e]/90 border border-white/10 rounded-2xl p-5 space-y-3 shadow-xl">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <span className="text-xs font-bold text-white block">Terminal Session Audit Recordings (asciicast v2)</span>
+                    <span className="text-[11px] text-gray-400">Play back or download captured terminal session recordings saved from the SSH Terminal Record button.</span>
+                  </div>
+                  {recordings.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedPlayRecordingId(recordings[0].id);
+                        setShowRecordingsModal(true);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/30 text-xs font-semibold cursor-pointer flex items-center space-x-1.5 transition-colors"
+                      title="Open full interactive terminal session player"
+                    >
+                      <Film className="w-3.5 h-3.5" />
+                      <span>Open Player</span>
+                    </button>
+                  )}
+                </div>
+                {recordings.length === 0 ? (
+                  <div className="text-[11px] text-gray-500">No session recordings stored yet.</div>
+                ) : (
+                  <div className="divide-y divide-white/10 border border-white/10 rounded-xl overflow-hidden text-xs max-h-48 overflow-y-auto">
+                    {recordings.map((r) => (
+                      <div key={r.id} className="px-3.5 py-2 flex items-center justify-between gap-2 bg-black/20 hover:bg-white/[0.02] transition-colors">
+                        <div>
+                          <div className="text-white font-semibold">{r.title}</div>
+                          <div className="text-[10px] text-gray-400 font-mono">{r.host} · {(r.bytes / 1024).toFixed(1)} KB · {r.created_at}</div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedPlayRecordingId(r.id);
+                              setShowRecordingsModal(true);
+                            }}
+                            className="px-3 py-1 rounded-lg bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/30 text-[11px] font-semibold cursor-pointer flex items-center space-x-1 transition-colors"
+                            title="Play back this recording in the terminal player"
+                          >
+                            <Play className="w-3 h-3 fill-current" />
+                            <span>Play</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDownloadRecording(r)}
+                            className="px-3 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-sky-300 text-[11px] font-semibold cursor-pointer shrink-0 transition-colors"
+                            title="Download raw asciicast v2 file"
+                          >
+                            Download .cast
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Enterprise SIEM Integration & Audit Export */}
+              <div className="bg-[#1e1e2e]/90 border border-white/10 rounded-2xl p-5 space-y-3 shadow-xl">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <span className="text-xs font-bold text-white block">Enterprise SIEM Integration &amp; Audit Log Export</span>
+                    <span className="text-[11px] text-gray-400">Export cryptographically verified SHA-256 audit events formatted for enterprise SIEM ingestion (Splunk, ArcSight, QRadar, Datadog).</span>
+                  </div>
+                  <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase border ${
+                    auditVerification?.valid ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30' : 'bg-amber-500/20 text-amber-400 border-amber-500/30'
+                  }`}>
+                    {auditVerification?.valid ? `Chain Verified (${auditVerification.verified} events)` : 'Chain Active'}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                  <button
+                    onClick={() => void handleDownloadSiemExport('cef')}
+                    className="px-3.5 py-1.5 rounded-xl bg-amber-600/20 hover:bg-amber-600 text-amber-300 hover:text-white border border-amber-500/30 text-xs font-semibold cursor-pointer"
+                    title="Export Common Event Format (.cef) for ArcSight, Splunk, and IBM QRadar"
+                  >
+                    Export CEF (ArcSight/Splunk)
+                  </button>
+                  <button
+                    onClick={() => void handleDownloadSiemExport('syslog')}
+                    className="px-3.5 py-1.5 rounded-xl bg-cyan-600/20 hover:bg-cyan-600 text-cyan-300 hover:text-white border border-cyan-500/30 text-xs font-semibold cursor-pointer"
+                    title="Export RFC 5424 Syslog format for Datadog and Elastic"
+                  >
+                    Export RFC 5424 Syslog
+                  </button>
+                  <button
+                    onClick={() => void handleDownloadSiemExport('ndjson')}
+                    className="px-3.5 py-1.5 rounded-xl bg-purple-600/20 hover:bg-purple-600 text-purple-300 hover:text-white border border-purple-500/30 text-xs font-semibold cursor-pointer"
+                    title="Export NDJSON (JSON Lines) for Elasticsearch / Logstash"
+                  >
+                    Export NDJSON
+                  </button>
+                  <button
+                    onClick={() => {
+                      auditVerifyChain().then((v) => {
+                        setAuditVerification(v);
+                        setPolicyStatusMsg(v.valid ? `Audit trail cryptographically verified (${v.verified}/${v.total} events intact).` : 'Audit chain alert: tampering detected.');
+                      }).catch((e) => setPolicyStatusMsg(e?.message || 'Verification failed'));
+                    }}
+                    className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-gray-200 text-xs font-semibold cursor-pointer"
+                  >
+                    Verify Cryptographic Chain
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* TAB 8: ABOUT SSH DESKTOP */}
           {activeTab === 'about' && (
             <div className="space-y-6">
@@ -1755,6 +2884,17 @@ export default function AppSettings() {
                 </div>
 
                 <div className="w-full bg-[#14141e] p-4 rounded-2xl border border-white/10 text-xs text-gray-300 space-y-2 text-left font-mono">
+                  <div className="flex justify-between">
+                    <span className="text-gray-500">Official Web App:</span>
+                    <a
+                      href="https://sshdesktop.com"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-blue-400 hover:text-blue-300 underline"
+                    >
+                      https://sshdesktop.com
+                    </a>
+                  </div>
                   <div className="flex justify-between">
                     <span className="text-gray-500">Connected Server:</span>
                     <span className="text-white font-bold">{activeServer?.name || activeServer?.host || 'localhost'}</span>
@@ -1771,6 +2911,97 @@ export default function AppSettings() {
                     <span className="text-gray-500">Memory Allocation:</span>
                     <span className="text-purple-400">{hostMemory}</span>
                   </div>
+                </div>
+
+                <div className="w-full bg-[#14141e] p-4 rounded-2xl border border-white/10 text-xs text-left space-y-3">
+                  <div className="font-bold text-white flex items-center justify-between">
+                    <span>Workspace Governance &amp; Recovery</span>
+                    <span className="text-[10px] text-gray-400 font-normal">v1.0.0 Enterprise</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      onClick={handleExportSummaryMarkdown}
+                      className="px-3.5 py-1.5 rounded-xl bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/30 text-xs font-semibold cursor-pointer"
+                    >
+                      Export Settings Audit (.md)
+                    </button>
+                    <button
+                      onClick={() => setResetModalOpen(true)}
+                      className="px-3.5 py-1.5 rounded-xl bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/30 text-xs font-semibold cursor-pointer"
+                    >
+                      Reset to Factory Defaults
+                    </button>
+                  </div>
+                </div>
+
+                {/* Software Release & Updates Card */}
+                <div className="w-full bg-[#14141e] p-4 rounded-2xl border border-white/10 text-xs text-left space-y-3">
+                  <div className="font-bold text-white flex items-center justify-between">
+                    <div className="flex items-center space-x-2">
+                      <Rocket className="w-4 h-4 text-cyan-400" />
+                      <span>Software Updates</span>
+                    </div>
+                    <span className="text-[10px] text-gray-400 font-mono">Installed: v{CURRENT_VERSION}</span>
+                  </div>
+
+                  <p className="text-[11px] text-gray-400">
+                    SSH Desktop checks GitHub releases for certified binary updates across Windows (EXE/MSI), macOS (DMG), Linux Desktop (DEB/RPM), and Linux Server web mode.
+                  </p>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <div className="flex items-center space-x-2">
+                      <button
+                        onClick={handleManualCheckUpdate}
+                        disabled={checkingUpdate}
+                        className="px-3.5 py-1.5 rounded-xl bg-cyan-600/20 hover:bg-cyan-600 text-cyan-300 hover:text-white border border-cyan-500/30 text-xs font-semibold cursor-pointer flex items-center space-x-1.5 transition-all disabled:opacity-50"
+                      >
+                        {checkingUpdate ? (
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="w-3.5 h-3.5" />
+                        )}
+                        <span>{checkingUpdate ? 'Checking Releases...' : 'Check for Updates Now'}</span>
+                      </button>
+
+                      {updateResult?.hasUpdate && (
+                        <button
+                          onClick={() => {
+                            window.dispatchEvent(new CustomEvent('sshdesktop:open-update-modal', {
+                              detail: { manifest: updateResult.manifest }
+                            }));
+                          }}
+                          className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs shadow-md shadow-emerald-500/20 flex items-center space-x-1.5 cursor-pointer animate-pulse"
+                        >
+                          <Rocket className="w-3.5 h-3.5" />
+                          <span>View Release v{updateResult.latestVersion}</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <label className="flex items-center space-x-2 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={autoCheckUpdates}
+                        onChange={(e) => {
+                          const val = e.target.checked;
+                          setAutoCheckUpdatesState(val);
+                          setAutoCheckEnabled(val);
+                        }}
+                        className="rounded border-white/20 bg-black/40 text-cyan-500 focus:ring-0 cursor-pointer"
+                      />
+                      <span className="text-[11px] text-gray-300">Auto-check on startup</span>
+                    </label>
+                  </div>
+
+                  {updateStatus && (
+                    <div className={`text-[11px] font-mono px-3 py-1.5 rounded-lg border ${
+                      updateResult?.hasUpdate 
+                        ? 'bg-blue-500/10 border-blue-500/30 text-cyan-300' 
+                        : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                    }`}>
+                      {updateStatus}
+                    </div>
+                  )}
                 </div>
 
                 <div className="text-[11px] text-gray-500 leading-relaxed max-w-md">
@@ -1957,6 +3188,195 @@ export default function AppSettings() {
           </div>
         </div>
       )}
+
+      {/* 4. Modal: Export Encrypted Workspace Backup */}
+      {encryptModalOpen && (
+        <div className="fixed inset-0 z-[999999] flex items-center justify-center bg-black/75 backdrop-blur-md animate-in fade-in duration-200 p-4">
+          <div className="bg-[#181825] border border-emerald-500/30 rounded-2xl w-full max-w-md p-6 shadow-2xl space-y-4 animate-in zoom-in-95 duration-200">
+            <div className="w-12 h-12 rounded-2xl bg-emerald-500/20 text-emerald-400 flex items-center justify-center border border-emerald-500/30 mx-auto">
+              <Lock className="w-6 h-6" />
+            </div>
+
+            <div className="text-center space-y-1.5">
+              <h3 className="text-sm font-bold text-white">Export Encrypted Backup</h3>
+              <p className="text-xs text-gray-300 leading-relaxed">
+                Choose a strong passphrase to encrypt your workspace bundle with <span className="font-mono text-emerald-300 font-bold">AES-256-GCM</span> (PBKDF2 100,000 iterations).
+              </p>
+            </div>
+
+            <div className="space-y-3 pt-1">
+              <div>
+                <label className="block text-[11px] font-semibold text-gray-300 mb-1">Passphrase (min 6 characters)</label>
+                <input
+                  type="password"
+                  placeholder="Enter encryption passphrase..."
+                  value={encryptPassphrase}
+                  onChange={e => setEncryptPassphrase(e.target.value)}
+                  className="w-full bg-[#101018] border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-gray-300 mb-1">Confirm Passphrase</label>
+                <input
+                  type="password"
+                  placeholder="Confirm encryption passphrase..."
+                  value={confirmEncryptPassphrase}
+                  onChange={e => setConfirmEncryptPassphrase(e.target.value)}
+                  className="w-full bg-[#101018] border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              {encryptError && (
+                <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 text-[11px] flex items-center space-x-1.5">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
+                  <span>{encryptError}</span>
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center space-x-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEncryptModalOpen(false)}
+                className="flex-1 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={executeExportEncryptedBundle}
+                disabled={!encryptPassphrase || encryptPassphrase.length < 6}
+                className="flex-1 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center justify-center space-x-1.5 transition-all cursor-pointer shadow-lg shadow-emerald-600/30 disabled:opacity-50"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                <span>Encrypt &amp; Download</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 5. Modal: Decrypt & Restore Workspace Backup */}
+      {decryptModalData && (
+        <div className="fixed inset-0 z-[999999] flex items-center justify-center bg-black/75 backdrop-blur-md animate-in fade-in duration-200 p-4">
+          <div className="bg-[#181825] border border-indigo-500/30 rounded-2xl w-full max-w-md p-6 shadow-2xl space-y-4 animate-in zoom-in-95 duration-200">
+            <div className="w-12 h-12 rounded-2xl bg-indigo-500/20 text-indigo-400 flex items-center justify-center border border-indigo-500/30 mx-auto">
+              <Key className="w-6 h-6" />
+            </div>
+
+            <div className="text-center space-y-1.5">
+              <h3 className="text-sm font-bold text-white">Encrypted Backup Detected</h3>
+              <p className="text-xs text-gray-300 leading-relaxed">
+                This configuration file is protected with <span className="font-mono text-indigo-300 font-bold">AES-256-GCM</span>. Enter your decryption passphrase to unlock and restore.
+              </p>
+            </div>
+
+            <div className="space-y-3 pt-1">
+              <div>
+                <label className="block text-[11px] font-semibold text-gray-300 mb-1">Decryption Passphrase</label>
+                <input
+                  type="password"
+                  placeholder="Enter decryption passphrase..."
+                  value={decryptPassphrase}
+                  onChange={e => setDecryptPassphrase(e.target.value)}
+                  className="w-full bg-[#101018] border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              {decryptError && (
+                <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 text-[11px] flex items-center space-x-1.5">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
+                  <span>{decryptError}</span>
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center space-x-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setDecryptModalData(null)}
+                className="flex-1 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={executeDecryptAndRestore}
+                disabled={!decryptPassphrase}
+                className="flex-1 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center justify-center space-x-1.5 transition-all cursor-pointer shadow-lg shadow-indigo-600/30 disabled:opacity-50"
+              >
+                <Key className="w-3.5 h-3.5" />
+                <span>Decrypt &amp; Restore</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 6. Modal: Factory Reset Confirmation */}
+      {resetModalOpen && (
+        <div className="fixed inset-0 z-[999999] flex items-center justify-center bg-black/75 backdrop-blur-md animate-in fade-in duration-200 p-4">
+          <div className="bg-[#181825] border border-rose-500/30 rounded-2xl w-full max-w-md p-6 shadow-2xl space-y-4 animate-in zoom-in-95 duration-200">
+            <div className="w-12 h-12 rounded-2xl bg-rose-500/20 text-rose-400 flex items-center justify-center border border-rose-500/30 mx-auto">
+              <RotateCcw className="w-6 h-6" />
+            </div>
+
+            <div className="text-center space-y-1.5">
+              <h3 className="text-sm font-bold text-white">Reset Settings to Factory Defaults</h3>
+              <p className="text-xs text-gray-300 leading-relaxed">
+                This will reset all desktop appearance options, terminal font sizing, dock preferences, and polling intervals to standard factory defaults.
+              </p>
+            </div>
+
+            <div className="bg-[#101018] p-3.5 rounded-xl border border-white/10 space-y-2">
+              <label className="flex items-center space-x-2 text-xs text-gray-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={preserveConnectionsOnReset}
+                  onChange={e => setPreserveConnectionsOnReset(e.target.checked)}
+                  className="rounded border-white/20 bg-black/40 text-blue-500 focus:ring-0"
+                />
+                <span>Preserve saved SSH connections &amp; profiles</span>
+              </label>
+              <p className="text-[10px] text-gray-400 pl-6">
+                Recommended: Keeps your configured hosts intact while resetting visual and shell settings.
+              </p>
+            </div>
+
+            <div className="flex items-center space-x-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setResetModalOpen(false)}
+                className="flex-1 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => handleResetSettings(preserveConnectionsOnReset)}
+                className="flex-1 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold flex items-center justify-center space-x-1.5 transition-all cursor-pointer shadow-lg shadow-rose-600/30"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Confirm Reset</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Terminal Recordings Player Modal */}
+      <TerminalRecordingsModal
+        isOpen={showRecordingsModal}
+        initialSelectedId={selectedPlayRecordingId}
+        connId={activeConnectionId || undefined}
+        onClose={() => {
+          setShowRecordingsModal(false);
+          setSelectedPlayRecordingId(null);
+          recordingsList(activeConnectionId || undefined)
+            .then((list) => setRecordings(Array.isArray(list) ? list : []))
+            .catch(() => setRecordings([]));
+        }}
+      />
     </div>
   );
 }

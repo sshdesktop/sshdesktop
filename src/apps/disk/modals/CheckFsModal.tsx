@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
-import { X, Wrench, RefreshCw, AlertCircle, CheckCircle2, Terminal } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { X, Wrench, RefreshCw, AlertCircle, CheckCircle2, Terminal, AlertTriangle, ShieldCheck } from 'lucide-react';
 import { BlockDeviceInfo, diskCheckFilesystem } from '../../../lib/tauri-bridge';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface CheckFsModalProps {
   partition: BlockDeviceInfo;
@@ -18,13 +19,24 @@ export default function CheckFsModal({
   const [output, setOutput] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const isMounted = Boolean(partition.mountpoint && partition.mountpoint !== '—');
+
+  // Handle Escape key
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onClose]);
+
   const handleRunCheck = async () => {
     setRunning(true);
     setError(null);
     setOutput(null);
     try {
       const devPath = partition.path || `/dev/${partition.name}`;
-      const res = await diskCheckFilesystem(connId, devPath, partition.fstype, repair);
+      const res = await diskCheckFilesystem(connId, devPath, partition.fstype, isMounted ? false : repair);
       setOutput(res || 'Check completed with no errors reported.');
     } catch (err: any) {
       setError(err?.message || String(err));
@@ -34,7 +46,7 @@ export default function CheckFsModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-150">
+    <PortalModal isOpen={Boolean(partition)} onClose={onClose}>
       <div className="bg-[#181825]/95 border border-white/20 rounded-3xl max-w-lg w-full shadow-2xl p-6 space-y-4">
         {/* Header */}
         <div className="flex items-center justify-between pb-3 border-b border-white/10">
@@ -64,19 +76,34 @@ export default function CheckFsModal({
           </div>
         )}
 
+        {isMounted && (
+          <div className="p-3 bg-amber-500/15 border border-amber-500/30 rounded-2xl text-xs text-amber-200 flex items-start space-x-2.5">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <b className="block">Filesystem Mounted on {partition.mountpoint}</b>
+              <span>
+                To prevent filesystem corruption, repair mode (-y) is restricted while mounted. A safe non-destructive read-only check (-n) will be performed.
+              </span>
+            </div>
+          </div>
+        )}
+
         <div className="space-y-4 text-xs">
           {/* Controls */}
           <div className="flex items-center justify-between p-3 bg-white/[0.02] border border-white/5 rounded-2xl">
-            <label className="flex items-center space-x-2.5 cursor-pointer">
+            <label className={`flex items-center space-x-2.5 ${isMounted ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}>
               <input
                 type="checkbox"
-                checked={repair}
+                checked={repair && !isMounted}
+                disabled={isMounted}
                 onChange={(e) => setRepair(e.target.checked)}
-                className="w-4 h-4 rounded bg-black/40 border-white/20 text-emerald-600 focus:ring-0 cursor-pointer"
+                className="w-4 h-4 rounded bg-black/40 border-white/20 text-emerald-600 focus:ring-0"
               />
               <div>
                 <div className="text-white font-medium">Automatic Repair Mode (-y)</div>
-                <div className="text-[10px] text-gray-400">Fix detected superblock/inode inconsistencies automatically</div>
+                <div className="text-[10px] text-gray-400">
+                  {isMounted ? 'Disabled while volume is mounted' : 'Fix detected superblock/inode inconsistencies automatically'}
+                </div>
               </div>
             </label>
 
@@ -86,7 +113,7 @@ export default function CheckFsModal({
               className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-xl font-semibold shadow-md active:scale-95 transition-all flex items-center space-x-1.5"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${running ? 'animate-spin' : ''}`} />
-              <span>{running ? 'Checking...' : 'Run fsck'}</span>
+              <span>{running ? 'Checking...' : isMounted ? 'Run Safe Check' : 'Run fsck'}</span>
             </button>
           </div>
 
@@ -108,7 +135,7 @@ export default function CheckFsModal({
               </pre>
             ) : !running && (
               <div className="text-gray-600 pt-8 text-center">
-                Click "Run fsck" above to start filesystem integrity analysis.
+                Click "{isMounted ? 'Run Safe Check' : 'Run fsck'}" above to start filesystem integrity analysis.
               </div>
             )}
           </div>
@@ -124,6 +151,6 @@ export default function CheckFsModal({
           </div>
         </div>
       </div>
-    </div>
+    </PortalModal>
   );
 }

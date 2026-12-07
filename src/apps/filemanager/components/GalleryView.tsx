@@ -23,7 +23,7 @@ interface GalleryViewProps {
   handleContextMenu: (e: React.MouseEvent, file?: RemoteFile) => void;
   handleMoveItems: (items: string[], targetDir: string) => void;
   handleQuickLookToggle: (file: RemoteFile, open: boolean) => void;
-  openFileTarget: (filename: string) => void;
+  openFileTarget: (fileOrName: RemoteFile | string) => void;
 }
 
 export const GalleryView: React.FC<GalleryViewProps> = ({
@@ -105,7 +105,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
               </button>
               {selectedFileObj.type === 'file' && !isMediaFile(selectedFileObj) && (
                 <button
-                  onClick={() => openFileTarget(selectedFileObj.name)}
+                  onClick={() => openFileTarget(selectedFileObj.fullPath || selectedFileObj.name)}
                   className="px-4 py-1.5 bg-white/10 hover:bg-white/20 text-white rounded-xl text-xs font-medium transition-colors"
                 >
                   Open in Editor

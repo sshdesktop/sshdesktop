@@ -13,6 +13,8 @@ export interface SavedConnection {
   color?: string;
   group?: string;
   tags?: string[];
+  keepalive_interval_sec?: number;
+  proxy_jump?: string;
   lastConnected?: number;
   last_connected_at?: number;
   created_at?: number;
@@ -43,6 +45,10 @@ export interface Notification {
   type: 'success' | 'error' | 'warning' | 'info';
   timestamp: number;
   read: boolean;
+  duration?: number;
+  actionLabel?: string;
+  actionId?: string;
+  source?: string;
 }
 
 // Add more types as needed for backend structs...
@@ -60,6 +66,7 @@ export interface UserPrivilegeInfo {
   is_root: boolean;
   has_sudo: boolean;
   sudo_type: 'root' | 'passwordless' | 'password' | 'none';
+  sudo_verified?: boolean;
   groups: string[];
 }
 

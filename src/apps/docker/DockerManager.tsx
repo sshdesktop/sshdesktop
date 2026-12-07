@@ -15,7 +15,7 @@ import { listen } from '@tauri-apps/api/event';
 import { 
   dockerContainers, dockerAction, dockerLogs, dockerImages, dockerImageRemove, 
   sshExec, sshExecStream, sshExecStop, sftpDownloadToDownloads,
-  packageInstall, serviceAction
+  packageInstall, serviceAction, storeSecretLoad, storeSecretSave
 } from '../../lib/tauri-bridge';
 import { useConnectionStore, useEditorStore } from '../../lib/store';
 import { useWindowManager } from '../../lib/hooks/useWindowManager';
@@ -23,6 +23,8 @@ import { useUserPrivilege } from '../../lib/permissions';
 import PermissionAlertBanner from '../../components/PermissionAlertBanner';
 import PermissionAlertModal from '../../components/PermissionAlertModal';
 import { PortalContextMenu } from '../../components/PortalContextMenu';
+import { PortalModal } from '../../components/PortalModal';
+import { notifySuccess, notifyError, notifyWarning, notifyInfo } from '../../components/alert-utils';
 
 export * from './types';
 export * from './templates';
@@ -31,6 +33,7 @@ import {
   DockerAuthInfo, SavedDockerCredential, ResourceDeleteTarget, ResourceInUseItem
 } from './types';
 import { DOCKERFILE_TEMPLATES, COMPOSE_TEMPLATES, POPULAR_IMAGES } from './templates';
+import { sq, buildDockerRunCommand } from './docker-service';
 import { DockerDeleteModal } from './components/DockerDeleteModal';
 import { DockerInspectModal } from './components/DockerInspectModal';
 import { DockerPruneModal } from './components/DockerPruneModal';
@@ -77,23 +80,17 @@ export default function DockerManager() {
 
   // Create Volume Modal State
   const [showCreateVolumeModal, setShowCreateVolumeModal] = useState(false);
-  const [volCreateName, setVolCreateName] = useState('');
-  const [volCreateDriver, setVolCreateDriver] = useState('local');
-  const [volCreateOpts, setVolCreateOpts] = useState('');
-  const [volCreateLabels, setVolCreateLabels] = useState('');
   const [isSubmittingVol, setIsSubmittingVol] = useState(false);
 
   // Create Network Modal State
   const [showCreateNetworkModal, setShowCreateNetworkModal] = useState(false);
-  const [netCreateName, setNetCreateName] = useState('');
-  const [netCreateDriver, setNetCreateDriver] = useState('bridge');
-  const [netCreateSubnet, setNetCreateSubnet] = useState('');
-  const [netCreateGateway, setNetCreateGateway] = useState('');
-  const [netCreateIpRange, setNetCreateIpRange] = useState('');
-  const [netCreateInternal, setNetCreateInternal] = useState(false);
-  const [netCreateAttachable, setNetCreateAttachable] = useState(false);
-  const [netCreateIpv6, setNetCreateIpv6] = useState(false);
   const [isSubmittingNet, setIsSubmittingNet] = useState(false);
+
+  // Global Action Confirmation Modal
+  const [globalConfirmModal, setGlobalConfirmModal] = useState<{ action: 'stop-all' | 'restart-all'; count: number } | null>(null);
+
+  // Resource Inspect Modal Type
+  const [inspectResourceType, setInspectResourceType] = useState<'container' | 'volume' | 'network' | 'image'>('container');
 
   // Docker Daemon Lifecycle & Installation State
   const [dockerDaemonState, setDockerDaemonState] = useState<'running' | 'stopped' | 'not_installed' | 'checking'>('checking');
@@ -150,7 +147,7 @@ export default function DockerManager() {
   const [inspectTarget, setInspectTarget] = useState<ContainerItem | null>(null);
   const [inspectData, setInspectData] = useState<ContainerInspectData | null>(null);
   const [inspectLoading, setInspectLoading] = useState(false);
-  const [inspectTab, setInspectTab] = useState<'overview' | 'env' | 'ports' | 'mounts'>('overview');
+  const [inspectTab, setInspectTab] = useState<'overview' | 'env' | 'ports' | 'mounts' | 'raw'>('overview');
 
   // Logs Modal State
   const [selectedLogs, setSelectedLogs] = useState<ContainerItem | null>(null);
@@ -169,6 +166,9 @@ export default function DockerManager() {
   const [runVolumes, setRunVolumes] = useState('');
   const [runEnv, setRunEnv] = useState('');
   const [runRestart, setRunRestart] = useState('unless-stopped');
+  const [runMemoryLimit, setRunMemoryLimit] = useState('512m');
+  const [runCpuLimit, setRunCpuLimit] = useState('1');
+  const [runPidsLimit, setRunPidsLimit] = useState('256');
   const [isSubmittingRun, setIsSubmittingRun] = useState(false);
   const [runModalError, setRunModalError] = useState<string | null>(null);
 
@@ -190,7 +190,7 @@ export default function DockerManager() {
   const [systemDfText, setSystemDfText] = useState('');
 
   const activeConnId = useConnectionStore(s => s.activeConnectionId) || 'default';
-  const { hasSudo, isRoot, username, userPrivilege } = useUserPrivilege();
+  const { hasSudo, isRoot, username, userPrivilege, isSudoAuthenticated, requestSudoElevation } = useUserPrivilege();
   const [restrictedAction, setRestrictedAction] = useState<string | null>(null);
   const isDockerPermitted = hasSudo || isRoot || (userPrivilege?.groups || []).includes('docker');
   const { openApp } = useWindowManager();
@@ -277,12 +277,16 @@ export default function DockerManager() {
     }
   }, [editorOutput]);
 
-  // Clean up Tauri stream event listener on unmount
+  // Clean up Tauri stream event listener & background execution on unmount
   useEffect(() => {
     return () => {
       if (unlistenRef.current) {
         unlistenRef.current();
         unlistenRef.current = null;
+      }
+      if (currentStreamIdRef.current) {
+        sshExecStop(currentStreamIdRef.current).catch(() => {});
+        currentStreamIdRef.current = null;
       }
     };
   }, []);
@@ -290,6 +294,11 @@ export default function DockerManager() {
   const showNotification = (message: string, type: 'success' | 'error' = 'success') => {
     setActionFeedback({ message, type });
     setTimeout(() => setActionFeedback(null), 4000);
+    if (type === 'error') {
+      notifyError(message, 'Docker Error', 'Docker');
+    } else {
+      notifySuccess(message, 'Docker', 'Docker');
+    }
   };
 
   // Check Docker Registry Auth / Logged in User
@@ -385,6 +394,12 @@ export default function DockerManager() {
       setRestrictedAction('Start Docker Daemon Service');
       return;
     }
+    if (!isRoot && !isSudoAuthenticated) {
+      requestSudoElevation('Start Docker Daemon Service', () => {
+        handleStartDockerService();
+      }, 'Docker Manager');
+      return;
+    }
     setServiceActionLoading('start');
     showNotification('Starting Docker daemon service...');
     try {
@@ -404,6 +419,12 @@ export default function DockerManager() {
   const handleEnableDockerService = async () => {
     if (!hasSudo && !isRoot) {
       setRestrictedAction('Enable Docker Service on Boot');
+      return;
+    }
+    if (!isRoot && !isSudoAuthenticated) {
+      requestSudoElevation('Enable Docker Service on Boot', () => {
+        handleEnableDockerService();
+      }, 'Docker Manager');
       return;
     }
     setServiceActionLoading('enable');
@@ -427,6 +448,12 @@ export default function DockerManager() {
       setRestrictedAction('Install Docker Engine');
       return;
     }
+    if (!isRoot && !isSudoAuthenticated) {
+      requestSudoElevation('Install Docker Engine', () => {
+        handleInstallDocker();
+      }, 'Docker Manager');
+      return;
+    }
     setServiceActionLoading('install');
     showNotification('Installing Docker Engine across distribution repositories...');
     try {
@@ -444,7 +471,7 @@ export default function DockerManager() {
       } else {
         // Fallback: try convenience command
         try {
-          const fallbackCmd = '((command -v dnf >/dev/null && dnf install -y docker 2>&1) || (command -v yum >/dev/null && (amazon-linux-extras install -y docker 2>/dev/null || yum install -y docker 2>&1)) || (command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io 2>&1) || (curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh 2>&1)) && (systemctl enable --now docker 2>/dev/null || true)';
+          const fallbackCmd = '( (command -v dnf >/dev/null && dnf install -y docker 2>&1) || (command -v yum >/dev/null && (amazon-linux-extras install -y docker 2>/dev/null || yum install -y docker 2>&1)) || (command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io 2>&1) || (curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh 2>&1) ) && (systemctl enable --now docker 2>/dev/null || true)';
           await sshExec(activeConnId, fallbackCmd);
           showNotification('Docker installed and daemon started successfully!');
           await checkDaemonStatus();
@@ -469,7 +496,7 @@ export default function DockerManager() {
     setActionLoadingId(loadKey);
     showNotification(`Pushing ${targetTag} to ${dockerAuth?.registry || 'registry'}...`);
     try {
-      const res = await sshExec(activeConnId, `docker push "${targetTag}"`);
+      const res = await sshExec(activeConnId, `docker push ${sq(targetTag)}`);
       if (res.exit_code === 0) {
         showNotification(`Successfully pushed image ${targetTag}!`);
       } else {
@@ -589,14 +616,36 @@ export default function DockerManager() {
     loadDockerData();
   }, [loadDockerData]);
 
-  // Load saved credentials from localStorage
+  // Load saved registry entries from secure vault (migrating & scrubbing any legacy localStorage entries)
   useEffect(() => {
-    try {
-      const saved = localStorage.getItem('sshdesktop_docker_credentials') || localStorage.getItem('clouddesk_docker_credentials');
-      if (saved) {
-        setSavedCredentialsList(JSON.parse(saved));
-      }
-    } catch {}
+    let active = true;
+    (async () => {
+      try {
+        const legacyRaw = localStorage.getItem('sshdesktop_docker_credentials') || localStorage.getItem('clouddesk_docker_credentials');
+        if (legacyRaw) {
+          const parsed = JSON.parse(legacyRaw);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            const sanitized = parsed.map((c: any) => ({
+              id: String(c.id || ''),
+              registry: String(c.registry || 'docker.io'),
+              username: String(c.username || ''),
+              savedAt: String(c.savedAt || ''),
+            }));
+            await storeSecretSave('docker-registry:saved-list', JSON.stringify(sanitized));
+            if (active) setSavedCredentialsList(sanitized);
+          }
+          localStorage.removeItem('sshdesktop_docker_credentials');
+          localStorage.removeItem('clouddesk_docker_credentials');
+          return;
+        }
+        const vaultRaw = await storeSecretLoad('docker-registry:saved-list');
+        if (vaultRaw && active) {
+          const parsed = JSON.parse(vaultRaw);
+          if (Array.isArray(parsed)) setSavedCredentialsList(parsed);
+        }
+      } catch {}
+    })();
+    return () => { active = false; };
   }, []);
 
   const handleDockerLogin = async (e: React.FormEvent) => {
@@ -609,8 +658,7 @@ export default function DockerManager() {
     setLoginError(null);
     try {
       const reg = loginRegistry.trim() || 'docker.io';
-      const escapedPwd = loginPassword.replace(/'/g, "'\\''");
-      const cmd = `printf '%s\\n' '${escapedPwd}' | docker login -u '${loginUsername.trim()}' --password-stdin ${reg === 'docker.io' ? '' : `'${reg}'`}`.trim();
+      const cmd = `printf '%s\\n' ${sq(loginPassword)} | docker login -u ${sq(loginUsername.trim())} --password-stdin ${reg === 'docker.io' ? '' : sq(reg)}`.trim();
       const res = await sshExec(activeConnId, cmd);
       if (res.exit_code === 0 && (res.stdout.toLowerCase().includes('succeeded') || !res.stderr)) {
         showNotification(`Logged in to Docker registry as ${loginUsername.trim()}`);
@@ -621,13 +669,8 @@ export default function DockerManager() {
             username: loginUsername.trim(),
             savedAt: new Date().toLocaleDateString(),
           };
-          const existing = JSON.parse(
-            localStorage.getItem('sshdesktop_docker_credentials') ||
-            localStorage.getItem('clouddesk_docker_credentials') ||
-            '[]'
-          );
-          const updated = [newCred, ...existing.filter((c: any) => c.id !== newCred.id)];
-          localStorage.setItem('sshdesktop_docker_credentials', JSON.stringify(updated));
+          const updated = [newCred, ...savedCredentialsList.filter((c) => c.id !== newCred.id)];
+          await storeSecretSave('docker-registry:saved-list', JSON.stringify(updated)).catch(() => {});
           setSavedCredentialsList(updated);
         }
         setShowLoginModal(false);
@@ -646,7 +689,7 @@ export default function DockerManager() {
   const handleDockerLogout = async (registryToLogout?: string) => {
     const reg = registryToLogout || dockerAuth?.registry || 'docker.io';
     try {
-      const cmd = `docker logout ${reg === 'docker.io' ? '' : `'${reg}'`}`.trim();
+      const cmd = `docker logout ${reg === 'docker.io' ? '' : sq(reg)}`.trim();
       await sshExec(activeConnId, cmd);
       showNotification(`Logged out from ${reg}`);
       await checkDockerAuth();
@@ -734,86 +777,6 @@ export default function DockerManager() {
     setSelectedRowIndex(null);
   }, [activeTab]);
 
-  // Create Volume Submit
-  const handleCreateVolume = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!volCreateName.trim()) {
-      alert('Volume name is required.');
-      return;
-    }
-    setIsSubmittingVol(true);
-    try {
-      let cmd = 'docker volume create';
-      if (volCreateDriver.trim()) cmd += ` --driver ${volCreateDriver.trim()}`;
-      if (volCreateOpts.trim()) {
-        volCreateOpts.split(',').forEach(o => {
-          if (o.trim()) cmd += ` --opt ${o.trim()}`;
-        });
-      }
-      if (volCreateLabels.trim()) {
-        volCreateLabels.split(',').forEach(l => {
-          if (l.trim()) cmd += ` --label ${l.trim()}`;
-        });
-      }
-      cmd += ` ${volCreateName.trim()}`;
-      const res = await sshExec(activeConnId, cmd);
-      if (res.exit_code === 0) {
-        showNotification(`Volume "${volCreateName.trim()}" created successfully!`);
-        setShowCreateVolumeModal(false);
-        setVolCreateName('');
-        setVolCreateOpts('');
-        setVolCreateLabels('');
-        await loadDockerData();
-      } else {
-        alert(`Failed to create volume:\n${res.stderr || res.stdout}`);
-      }
-    } catch (err: any) {
-      alert(`Error creating volume: ${err?.message || err}`);
-    } finally {
-      setIsSubmittingVol(false);
-    }
-  };
-
-  // Create Network Submit
-  const handleCreateNetwork = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!netCreateName.trim()) {
-      alert('Network name is required.');
-      return;
-    }
-    setIsSubmittingNet(true);
-    try {
-      let cmd = 'docker network create';
-      if (netCreateDriver) cmd += ` --driver ${netCreateDriver}`;
-      if (netCreateSubnet.trim()) cmd += ` --subnet ${netCreateSubnet.trim()}`;
-      if (netCreateGateway.trim()) cmd += ` --gateway ${netCreateGateway.trim()}`;
-      if (netCreateIpRange.trim()) cmd += ` --ip-range ${netCreateIpRange.trim()}`;
-      if (netCreateInternal) cmd += ` --internal`;
-      if (netCreateAttachable) cmd += ` --attachable`;
-      if (netCreateIpv6) cmd += ` --ipv6`;
-      cmd += ` ${netCreateName.trim()}`;
-      const res = await sshExec(activeConnId, cmd);
-      if (res.exit_code === 0) {
-        showNotification(`Network "${netCreateName.trim()}" created successfully!`);
-        setShowCreateNetworkModal(false);
-        setNetCreateName('');
-        setNetCreateSubnet('');
-        setNetCreateGateway('');
-        setNetCreateIpRange('');
-        setNetCreateInternal(false);
-        setNetCreateAttachable(false);
-        setNetCreateIpv6(false);
-        await loadDockerData();
-      } else {
-        alert(`Failed to create network:\n${res.stderr || res.stdout}`);
-      }
-    } catch (err: any) {
-      alert(`Error creating network: ${err?.message || err}`);
-    } finally {
-      setIsSubmittingNet(false);
-    }
-  };
-
   // Docker Editor Handlers
   const handleTemplateChange = (tmplKey: string) => {
     setSelectedTemplate(tmplKey);
@@ -841,15 +804,15 @@ export default function DockerManager() {
     const filename = editorMode === 'dockerfile' ? 'Dockerfile' : 'docker-compose.yml';
     const filePath = `${editorPath.replace(/\/$/, '')}/${filename}`;
     try {
-      const res = await sshExec(activeConnId, `cat "${filePath}" 2>/dev/null`);
+      const res = await sshExec(activeConnId, `cat ${sq(filePath)} 2>/dev/null`);
       if (res.exit_code === 0 && res.stdout) {
         setEditorContent(res.stdout);
         showNotification(`Loaded ${filename} from ${editorPath}`);
       } else {
-        alert(`Could not load ${filename} at ${filePath}:\n${res.stderr || 'File does not exist'}`);
+        showNotification(`Could not load ${filename} at ${filePath}: ${res.stderr || 'File does not exist'}`, 'error');
       }
     } catch (err: any) {
-      alert(`Error loading file: ${err?.message || err}`);
+      showNotification(`Error loading file: ${err?.message || err}`, 'error');
     }
   };
 
@@ -857,16 +820,16 @@ export default function DockerManager() {
     const filename = editorMode === 'dockerfile' ? 'Dockerfile' : 'docker-compose.yml';
     const filePath = `${editorPath.replace(/\/$/, '')}/${filename}`;
     try {
-      const eofTag = `DOCKER_${Date.now()}_EOF`;
-      const cmd = `mkdir -p "${editorPath}" && cat << '${eofTag}' > "${filePath}"\n${editorContent}\n${eofTag}`;
+      const b64 = btoa(unescape(encodeURIComponent(editorContent)));
+      const cmd = `mkdir -p ${sq(editorPath)} && echo ${sq(b64)} | base64 -d > ${sq(filePath)}`;
       const res = await sshExec(activeConnId, cmd);
       if (res.exit_code === 0) {
         showNotification(`Saved ${filename} to ${editorPath}`);
       } else {
-        alert(`Failed to save ${filename}:\n${res.stderr}`);
+        showNotification(`Failed to save ${filename}: ${res.stderr || res.stdout}`, 'error');
       }
     } catch (err: any) {
-      alert(`Error saving file: ${err?.message || err}`);
+      showNotification(`Error saving file: ${err?.message || err}`, 'error');
     }
   };
 
@@ -946,7 +909,7 @@ export default function DockerManager() {
   const handleBuildImage = async () => {
     await handleSaveEditorFile();
     const tag = editorImageTag.trim() || 'myapp:latest';
-    const cmd = `cd "${editorPath}" && docker build -t "${tag}" .`;
+    const cmd = `cd ${sq(editorPath)} && docker build -t ${sq(tag)} .`;
     await runStreamingDockerCommand(cmd, `Building Docker image: ${tag} in ${editorPath}...`);
   };
 
@@ -954,7 +917,7 @@ export default function DockerManager() {
     await handleSaveEditorFile();
     const tag = editorImageTag.trim() || 'myapp:latest';
     const containerName = `app-${Date.now().toString().slice(-4)}`;
-    const cmd = `cd "${editorPath}" && docker build -t "${tag}" . && echo "\n==> Starting container '${containerName}'..." && docker run -d --name "${containerName}" "${tag}"`;
+    const cmd = `cd ${sq(editorPath)} && docker build -t ${sq(tag)} . && printf '\\n==> Starting container %s...\\n' ${sq(containerName)} && docker run -d --name ${sq(containerName)} ${sq(tag)}`;
     await runStreamingDockerCommand(cmd, `Building & Running Docker image: ${tag}...`);
   };
 
@@ -967,7 +930,7 @@ export default function DockerManager() {
     else if (action === 'logs') composeActionCmd = 'docker compose logs --tail=100 2>&1 || docker-compose logs --tail=100 2>&1';
     else if (action === 'ps') composeActionCmd = 'docker compose ps 2>&1 || docker-compose ps 2>&1';
 
-    const cmd = `cd "${editorPath}" && (${composeActionCmd})`;
+    const cmd = `cd ${sq(editorPath)} && (${composeActionCmd})`;
     await runStreamingDockerCommand(cmd, `Running Docker Compose ${action.toUpperCase()} in ${editorPath}...`);
   };
 
@@ -1257,10 +1220,12 @@ export default function DockerManager() {
   useEffect(() => {
     if (!autoRefresh) return;
     const interval = setInterval(() => {
-      loadDockerData();
+      if (!isEditorRunning && !isDeletingResource && !isPruning) {
+        loadDockerData();
+      }
     }, 5000);
     return () => clearInterval(interval);
-  }, [autoRefresh, loadDockerData]);
+  }, [autoRefresh, loadDockerData, isEditorRunning, isDeletingResource, isPruning]);
 
   // Helper to find which containers reference a given image
   const getContainersUsingImage = useCallback((img: ImageItem): ContainerItem[] => {
@@ -1301,7 +1266,11 @@ export default function DockerManager() {
 
   // Connect into container directly via native Terminal app (dedicated container tab & robust PTY handshake)
   const handleOpenInteractiveTerminal = (c: ContainerItem) => {
-    const shellCmd = `docker exec -it ${c.id} sh -c "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi"\n`;
+    if (c.status !== 'running') {
+      showNotification(`Cannot attach terminal: Container "${c.name}" is ${c.status}. Start it first.`, 'error');
+      return;
+    }
+    const shellCmd = `docker exec -it ${sq(c.id)} sh -c "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi"\n`;
     openDockerTerminalInApp(c.id, c.name, shellCmd);
     openApp('terminal', 'Terminal');
     showNotification(`Connected interactive shell for container ${c.name}`);
@@ -1368,28 +1337,40 @@ export default function DockerManager() {
 
   // Global action on all containers
   const handleGlobalAction = async (action: 'start-all' | 'stop-all' | 'restart-all') => {
-    let targets: ContainerItem[] = [];
     if (action === 'start-all') {
-      targets = containers.filter(c => c.status !== 'running');
+      const targets = containers.filter(c => c.status !== 'running');
       if (targets.length === 0) {
         showNotification('All containers are already running');
         return;
       }
+      await executeGlobalAction('start-all', targets);
     } else if (action === 'stop-all') {
-      targets = containers.filter(c => c.status === 'running');
+      const targets = containers.filter(c => c.status === 'running');
       if (targets.length === 0) {
         showNotification('No running containers to stop');
         return;
       }
-      if (!confirm(`Stop all ${targets.length} running container(s)?`)) return;
+      setGlobalConfirmModal({ action: 'stop-all', count: targets.length });
     } else if (action === 'restart-all') {
-      targets = containers.filter(c => c.status === 'running');
+      const targets = containers.filter(c => c.status === 'running');
       if (targets.length === 0) {
         showNotification('No running containers to restart');
         return;
       }
-      if (!confirm(`Restart all ${targets.length} running container(s)?`)) return;
+      setGlobalConfirmModal({ action: 'restart-all', count: targets.length });
     }
+  };
+
+  const executeGlobalAction = async (action: 'start-all' | 'stop-all' | 'restart-all', overrideTargets?: ContainerItem[]) => {
+    let targets = overrideTargets;
+    if (!targets) {
+      if (action === 'start-all') {
+        targets = containers.filter(c => c.status !== 'running');
+      } else {
+        targets = containers.filter(c => c.status === 'running');
+      }
+    }
+    if (targets.length === 0) return;
 
     setActionLoadingId('global');
     let ok = 0;
@@ -1409,13 +1390,62 @@ export default function DockerManager() {
     setActionLoadingId(null);
   };
 
+  // Generic Resource Inspector for Volumes, Networks, and Images
+  const openGenericInspector = async (
+    type: 'volume' | 'network' | 'image',
+    id: string,
+    name: string
+  ) => {
+    setInspectResourceType(type);
+    setInspectTarget({
+      id,
+      name,
+      image: '',
+      status: 'stopped',
+      statusText: type,
+      ports: '',
+      created: '',
+      cpu: '',
+      mem: '',
+    });
+    setInspectLoading(true);
+    setInspectTab('raw');
+    try {
+      const inspectRes = await sshExec(activeConnId, `docker ${type} inspect ${sq(id)}`);
+      let formattedJson = inspectRes.stdout || '';
+      try {
+        formattedJson = JSON.stringify(JSON.parse(inspectRes.stdout), null, 2);
+      } catch {}
+      setInspectData({
+        id,
+        name,
+        image: '',
+        status: type,
+        startedAt: '',
+        ipAddress: '',
+        gateway: '',
+        macAddress: '',
+        restartPolicy: '',
+        env: [],
+        ports: [],
+        mounts: [],
+        rawJson: formattedJson || inspectRes.stderr || 'No inspect output available',
+      });
+    } catch (err: any) {
+      showNotification(`Inspect error: ${err?.message || err}`, 'error');
+    } finally {
+      setInspectLoading(false);
+    }
+  };
+
   // Inspect Container
   const openInspector = async (container: ContainerItem) => {
+    setInspectResourceType('container');
     setInspectTarget(container);
     setInspectLoading(true);
     setInspectTab('overview');
     try {
-      const inspectRes = await sshExec(activeConnId, `docker inspect ${container.id}`);
+      const inspectRes = await sshExec(activeConnId, `docker inspect ${sq(container.id)}`);
       if (inspectRes.stdout) {
         const rawArr = JSON.parse(inspectRes.stdout);
         const data = rawArr[0] || {};
@@ -1524,32 +1554,17 @@ export default function DockerManager() {
     setIsSubmittingRun(true);
     setRunModalError(null);
     try {
-      let cmd = `docker run -d`;
-      if (runName.trim()) cmd += ` --name ${runName.trim()}`;
-      if (runRestart) cmd += ` --restart ${runRestart}`;
-      
-      if (runPorts.trim()) {
-        const portList = runPorts.split(',').map(p => p.trim()).filter(Boolean);
-        portList.forEach(p => {
-          cmd += ` -p ${p}`;
-        });
-      }
-
-      if (runVolumes.trim()) {
-        const volList = runVolumes.split(',').map(v => v.trim()).filter(Boolean);
-        volList.forEach(v => {
-          cmd += ` -v ${v}`;
-        });
-      }
-
-      if (runEnv.trim()) {
-        const envList = runEnv.split(',').map(e => e.trim()).filter(Boolean);
-        envList.forEach(envItem => {
-          cmd += ` -e ${envItem}`;
-        });
-      }
-
-      cmd += ` ${runImage.trim()}`;
+      const cmd = buildDockerRunCommand({
+        image: runImage,
+        name: runName,
+        restart: runRestart,
+        memoryLimit: runMemoryLimit,
+        cpuLimit: runCpuLimit,
+        pidsLimit: runPidsLimit,
+        ports: runPorts,
+        volumes: runVolumes,
+        env: runEnv,
+      });
 
       const res = await sshExec(activeConnId, cmd);
       if (res.exit_code === 0) {
@@ -1580,7 +1595,7 @@ export default function DockerManager() {
     setIsPulling(true);
     setPullLogs(`Pulling ${target} from Docker Hub registry...\nPlease wait, this may take a moment.`);
     try {
-      const res = await sshExec(activeConnId, `docker pull ${target}`);
+      const res = await sshExec(activeConnId, `docker pull ${sq(target)}`);
       if (res.exit_code === 0) {
         setPullLogs(`Successfully pulled ${target}!\n\n${res.stdout}`);
         showNotification(`Image ${target} pulled successfully`);
@@ -1602,7 +1617,7 @@ export default function DockerManager() {
     setIsExecRunning(true);
     setExecOutput('Executing inside container...');
     try {
-      const res = await sshExec(activeConnId, `docker exec ${execTarget.id} ${execCmd.trim()}`);
+      const res = await sshExec(activeConnId, `docker exec ${sq(execTarget.id)} sh -c ${sq(execCmd.trim())}`);
       setExecOutput(res.stdout || res.stderr || 'Command executed with no output.');
     } catch (err: any) {
       setExecOutput(`Execution failed: ${err?.message || err}`);
@@ -1662,7 +1677,7 @@ export default function DockerManager() {
   const promptDeleteVolume = async (vol: VolumeItem) => {
     let usingContainers: ResourceInUseItem[] = [];
     try {
-      const res = await sshExec(activeConnId, `docker ps -a --filter volume="${vol.name}" --format "{{.ID}}|{{.Names}}|{{.Status}}"`);
+      const res = await sshExec(activeConnId, `docker ps -a --filter ${sq(`volume=${vol.name}`)} --format "{{.ID}}|{{.Names}}|{{.Status}}"`);
       if (res.stdout && res.stdout.trim()) {
         usingContainers = res.stdout.trim().split('\n').filter(Boolean).map(l => {
           const [id, name, status] = l.split('|');
@@ -1686,7 +1701,7 @@ export default function DockerManager() {
     let usingContainers: ResourceInUseItem[] = [];
     if (!isSystemNetwork) {
       try {
-        const res = await sshExec(activeConnId, `docker network inspect ${net.id} --format "{{range .Containers}}{{.Name}}|{{.IPv4Address}},{{end}}"`);
+        const res = await sshExec(activeConnId, `docker network inspect ${sq(net.id)} --format "{{range .Containers}}{{.Name}}|{{.IPv4Address}},{{end}}"`);
         if (res.stdout && res.stdout.trim()) {
           const parts = res.stdout.trim().split(',').filter(Boolean);
           usingContainers = parts.map(p => {
@@ -1751,7 +1766,7 @@ export default function DockerManager() {
           break;
         }
         case 'volume': {
-          const res = await sshExec(activeConnId, `docker volume rm ${target.id}`);
+          const res = await sshExec(activeConnId, `docker volume rm ${sq(target.id)}`);
           if (res.exit_code === 0) {
             showNotification(`Volume "${target.name}" removed successfully`);
           } else {
@@ -1760,7 +1775,7 @@ export default function DockerManager() {
           break;
         }
         case 'network': {
-          const res = await sshExec(activeConnId, `docker network rm ${target.id}`);
+          const res = await sshExec(activeConnId, `docker network rm ${sq(target.id)}`);
           if (res.exit_code === 0) {
             showNotification(`Network "${target.name}" removed successfully`);
           } else {
@@ -1807,7 +1822,7 @@ export default function DockerManager() {
     try {
       const sourceRef = tagTargetImage.repository === '<none>' ? tagTargetImage.id : `${tagTargetImage.repository}:${tagTargetImage.tag}`;
       const targetRef = `${tagNewRepo.trim()}:${tagNewTag.trim() || 'latest'}`;
-      const res = await sshExec(activeConnId, `docker tag "${sourceRef}" "${targetRef}"`);
+      const res = await sshExec(activeConnId, `docker tag ${sq(sourceRef)} ${sq(targetRef)}`);
       if (res.exit_code === 0) {
         showNotification(`Successfully tagged image as ${targetRef}`);
         setShowTagModal(false);
@@ -1841,10 +1856,10 @@ export default function DockerManager() {
     setIsCommitting(true);
     try {
       const pauseFlag = commitPause ? '' : '--pause=false';
-      const authorFlag = commitAuthor.trim() ? `-a "${commitAuthor.replace(/"/g, '\\"')}"` : '';
-      const msgFlag = commitMessage.trim() ? `-m "${commitMessage.replace(/"/g, '\\"')}"` : '';
+      const authorFlag = commitAuthor.trim() ? `-a ${sq(commitAuthor.trim())}` : '';
+      const msgFlag = commitMessage.trim() ? `-m ${sq(commitMessage.trim())}` : '';
       const targetRef = `${commitRepo.trim()}:${commitTag.trim() || 'latest'}`;
-      const cmd = `docker commit ${pauseFlag} ${authorFlag} ${msgFlag} ${commitTargetContainer.id} "${targetRef}"`.trim();
+      const cmd = `docker commit ${pauseFlag} ${authorFlag} ${msgFlag} ${sq(commitTargetContainer.id)} ${sq(targetRef)}`.trim();
       const res = await sshExec(activeConnId, cmd);
       if (res.exit_code === 0) {
         showNotification(`Committed container ${commitTargetContainer.name} to ${targetRef}`);
@@ -1874,7 +1889,7 @@ export default function DockerManager() {
       const remoteArchive = `/tmp/docker_dl_${Date.now()}_${safeName}.tar.gz`;
 
       // 1. Export and compress image on remote host
-      const exportRes = await sshExec(activeConnId, `docker save "${imageRef}" | gzip > "${remoteArchive}"`);
+      const exportRes = await sshExec(activeConnId, `docker save ${sq(imageRef)} | gzip > ${sq(remoteArchive)}`);
       if (exportRes.exit_code !== 0) {
         throw new Error(exportRes.stderr || exportRes.stdout || 'docker save failed on remote server');
       }
@@ -1885,7 +1900,7 @@ export default function DockerManager() {
 
       // 3. Remove remote temporary archive
       setDownloadStatusText('Cleaning up remote temporary file...');
-      await sshExec(activeConnId, `rm -f "${remoteArchive}"`);
+      await sshExec(activeConnId, `rm -f ${sq(remoteArchive)}`);
 
       setDownloadStatusText(`Saved to: ${localSavedPath || 'Downloads folder'}`);
       showNotification(`Image ${imageRef} downloaded to local machine!`);
@@ -1922,11 +1937,16 @@ export default function DockerManager() {
       else if (type === 'volumes') cmd = 'docker volume prune -f';
 
       const res = await sshExec(activeConnId, cmd);
-      alert(`Prune Result:\n${res.stdout || res.stderr || 'Cleanup complete'}`);
+      if (res.exit_code === 0) {
+        const lastLine = (res.stdout || '').split('\n').filter(Boolean).pop() || 'Cleanup complete';
+        showNotification(`Prune completed: ${lastLine}`);
+      } else {
+        showNotification(`Prune failed: ${res.stderr || res.stdout || 'Unknown error'}`, 'error');
+      }
       await loadDockerData();
       setShowPruneModal(false);
     } catch (err: any) {
-      alert(`Prune failed: ${err?.message || err}`);
+      showNotification(`Prune error: ${err?.message || err}`, 'error');
     } finally {
       setIsPruning(false);
     }
@@ -3508,6 +3528,9 @@ export default function DockerManager() {
         restart={runRestart}
         volumes={runVolumes}
         env={runEnv}
+        memoryLimit={runMemoryLimit}
+        cpuLimit={runCpuLimit}
+        pidsLimit={runPidsLimit}
         error={runModalError}
         isSubmitting={isSubmittingRun}
         onImageChange={setRunImage}
@@ -3516,6 +3539,9 @@ export default function DockerManager() {
         onRestartChange={setRunRestart}
         onVolumesChange={setRunVolumes}
         onEnvChange={setRunEnv}
+        onMemoryLimitChange={setRunMemoryLimit}
+        onCpuLimitChange={setRunCpuLimit}
+        onPidsLimitChange={setRunPidsLimit}
         onClose={() => { setShowRunModal(false); setRunModalError(null); }}
         onSubmit={handleRunSubmit}
       />
@@ -3551,17 +3577,61 @@ export default function DockerManager() {
         onFilterChange={setLogsFilter}
       />
 
-      {/* ================= MODAL: CONTAINER INSPECTOR ================= */}
+      {/* ================= MODAL: RESOURCE INSPECTOR ================= */}
       <DockerInspectModal
         container={inspectTarget}
         inspectData={inspectData}
+        resourceType={inspectResourceType}
         isLoading={inspectLoading}
         onClose={() => setInspectTarget(null)}
       />
 
+      {/* ================= GLOBAL ACTIONS CONFIRMATION MODAL ================= */}
+      {globalConfirmModal && (
+        <PortalModal isOpen={!!globalConfirmModal} onClose={() => setGlobalConfirmModal(null)}>
+          <div className="bg-[#181825] border border-amber-500/30 rounded-3xl w-full max-w-md p-6 shadow-2xl space-y-4">
+            <div className="flex items-center space-x-3">
+              <div className="p-2.5 rounded-2xl bg-amber-500/10 border border-amber-500/20">
+                <AlertTriangle className="w-5 h-5 text-amber-400" />
+              </div>
+              <div>
+                <h3 className="text-base font-semibold text-white">
+                  {globalConfirmModal.action === 'stop-all' ? 'Stop All Running Containers?' : 'Restart All Running Containers?'}
+                </h3>
+                <p className="text-xs text-gray-400 mt-0.5">
+                  This action will affect {globalConfirmModal.count} running container{globalConfirmModal.count > 1 ? 's' : ''}.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end space-x-3 pt-2">
+              <button
+                onClick={() => setGlobalConfirmModal(null)}
+                className="px-4 py-2 rounded-xl text-xs font-medium text-gray-300 hover:text-white bg-white/5 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={() => {
+                  const act = globalConfirmModal.action;
+                  setGlobalConfirmModal(null);
+                  executeGlobalAction(act);
+                }}
+                className={`px-4 py-2 rounded-xl text-xs font-semibold text-white cursor-pointer active:scale-95 transition-all shadow-lg ${
+                  globalConfirmModal.action === 'stop-all'
+                    ? 'bg-amber-600 hover:bg-amber-500 shadow-amber-600/30'
+                    : 'bg-cyan-600 hover:bg-cyan-500 shadow-cyan-600/30'
+                }`}
+              >
+                {globalConfirmModal.action === 'stop-all' ? 'Stop Containers' : 'Restart Containers'}
+              </button>
+            </div>
+          </div>
+        </PortalModal>
+      )}
+
       {/* ================= MODAL: EXEC QUICK COMMAND ================= */}
       {execTarget && (
-        <div className="fixed inset-0 bg-black/75 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-200">
+        <PortalModal isOpen={!!execTarget} onClose={() => setExecTarget(null)}>
           <div className="bg-[#1c1d2e] border border-white/20 rounded-3xl w-full max-w-2xl shadow-2xl overflow-hidden flex flex-col">
             <div className="px-6 py-4 bg-[#141422] border-b border-white/10 flex items-center justify-between">
               <div className="flex items-center space-x-3">
@@ -3656,7 +3726,7 @@ export default function DockerManager() {
               )}
             </form>
           </div>
-        </div>
+        </PortalModal>
       )}
 
       {/* ================= MODAL: SYSTEM PRUNE ASSISTANT ================= */}
@@ -3675,8 +3745,7 @@ export default function DockerManager() {
         savedCredentialsList={savedCredentialsList}
         onClose={() => setShowLoginModal(false)}
         onLogin={async (reg: string, user: string, pwd: string, save: boolean) => {
-          const escapedPwd = pwd.replace(/'/g, "'\\''");
-          const cmd = `printf '%s\\n' '${escapedPwd}' | docker login -u '${user.trim()}' --password-stdin ${reg === 'docker.io' ? '' : `'${reg}'`}`.trim();
+          const cmd = `printf '%s\\n' ${sq(pwd)} | docker login -u ${sq(user.trim())} --password-stdin ${reg === 'docker.io' ? '' : sq(reg)}`.trim();
           const res = await sshExec(activeConnId, cmd);
           if (res.exit_code === 0 && (res.stdout.toLowerCase().includes('succeeded') || !res.stderr)) {
             showNotification(`Logged in to Docker registry as ${user.trim()}`);
@@ -3687,14 +3756,9 @@ export default function DockerManager() {
                 username: user.trim(),
                 savedAt: new Date().toLocaleDateString(),
               };
-              const existing = JSON.parse(
-                localStorage.getItem('sshdesktop_docker_credentials') ||
-                localStorage.getItem('clouddesk_docker_credentials') ||
-                '[]'
-              );
-              const filtered = existing.filter((c: any) => c.id !== newCred.id);
+              const filtered = savedCredentialsList.filter(c => c.id !== newCred.id);
               const updated = [newCred, ...filtered];
-              localStorage.setItem('sshdesktop_docker_credentials', JSON.stringify(updated));
+              await storeSecretSave('docker-registry:saved-list', JSON.stringify(updated)).catch(() => {});
               setSavedCredentialsList(updated);
             }
             await checkDockerAuth();
@@ -3705,7 +3769,7 @@ export default function DockerManager() {
         onLogout={handleDockerLogout}
         onDeleteCredential={(id: string) => {
           const updated = savedCredentialsList.filter(c => c.id !== id);
-          localStorage.setItem('sshdesktop_docker_credentials', JSON.stringify(updated));
+          void storeSecretSave('docker-registry:saved-list', JSON.stringify(updated)).catch(() => {});
           setSavedCredentialsList(updated);
         }}
       />
@@ -3718,10 +3782,16 @@ export default function DockerManager() {
         onCreate={async (vName, vDriver, vOpts, vLabels) => {
           setIsSubmittingVol(true);
           try {
-            const driverFlag = vDriver ? `-d ${vDriver}` : '';
-            const optFlags = vOpts ? vOpts.split(',').map(o => `--opt ${o.trim()}`).join(' ') : '';
-            const labelFlags = vLabels ? vLabels.split(',').map(l => `--label ${l.trim()}`).join(' ') : '';
-            const cmd = `docker volume create ${driverFlag} ${optFlags} ${labelFlags} ${vName}`.trim().replace(/\s+/g, ' ');
+            const driverFlag = vDriver ? `-d ${sq(vDriver)}` : '';
+            const optFlags = vOpts ? vOpts.split(',').map(o => `--opt ${sq(o.trim())}`).join(' ') : '';
+            const labelFlags = vLabels ? vLabels.split(',').map(l => `--label ${sq(l.trim())}`).join(' ') : '';
+            const cmd = [
+              'docker volume create',
+              driverFlag,
+              optFlags,
+              labelFlags,
+              sq(vName),
+            ].filter(Boolean).join(' ');
             const res = await sshExec(activeConnId, cmd);
             if (res.exit_code === 0) {
               showNotification(`Volume ${vName} created successfully`);
@@ -3746,14 +3816,24 @@ export default function DockerManager() {
         onCreate={async (netData) => {
           setIsSubmittingNet(true);
           try {
-            const driverFlag = `-d ${netData.driver}`;
-            const subnetFlag = netData.subnet ? `--subnet=${netData.subnet}` : '';
-            const gatewayFlag = netData.gateway ? `--gateway=${netData.gateway}` : '';
-            const ipRangeFlag = netData.ipRange ? `--ip-range=${netData.ipRange}` : '';
+            const driverFlag = `-d ${sq(netData.driver)}`;
+            const subnetFlag = netData.subnet ? `--subnet=${sq(netData.subnet)}` : '';
+            const gatewayFlag = netData.gateway ? `--gateway=${sq(netData.gateway)}` : '';
+            const ipRangeFlag = netData.ipRange ? `--ip-range=${sq(netData.ipRange)}` : '';
             const internalFlag = netData.internal ? '--internal' : '';
             const attachableFlag = netData.attachable ? '--attachable' : '';
             const ipv6Flag = netData.ipv6 ? '--ipv6' : '';
-            const cmd = `docker network create ${driverFlag} ${subnetFlag} ${gatewayFlag} ${ipRangeFlag} ${internalFlag} ${attachableFlag} ${ipv6Flag} ${netData.name}`.trim().replace(/\s+/g, ' ');
+            const cmd = [
+              'docker network create',
+              driverFlag,
+              subnetFlag,
+              gatewayFlag,
+              ipRangeFlag,
+              internalFlag,
+              attachableFlag,
+              ipv6Flag,
+              sq(netData.name),
+            ].filter(Boolean).join(' ');
             const res = await sshExec(activeConnId, cmd);
             if (res.exit_code === 0) {
               showNotification(`Network ${netData.name} created successfully`);
@@ -3780,7 +3860,7 @@ export default function DockerManager() {
           try {
             const src = img.repository === '<none>' ? img.id : `${img.repository}:${img.tag}`;
             const target = `${targetRepo}:${targetTag}`;
-            const res = await sshExec(activeConnId, `docker tag ${src} ${target}`);
+            const res = await sshExec(activeConnId, `docker tag ${sq(src)} ${sq(target)}`);
             if (res.exit_code === 0) {
               showNotification(`Tagged ${src} as ${target}`);
               setShowTagModal(false);
@@ -3806,10 +3886,10 @@ export default function DockerManager() {
           setIsCommitting(true);
           try {
             const pauseFlag = pause ? '' : '--pause=false';
-            const authorFlag = author ? `-a "${author.replace(/"/g, '\\"')}"` : '';
-            const msgFlag = msg ? `-m "${msg.replace(/"/g, '\\"')}"` : '';
+            const authorFlag = author ? `-a ${sq(author)}` : '';
+            const msgFlag = msg ? `-m ${sq(msg)}` : '';
             const targetRef = `${targetRepo}:${targetTag || 'latest'}`;
-            const cmd = `docker commit ${pauseFlag} ${authorFlag} ${msgFlag} ${c.id} "${targetRef}"`.trim();
+            const cmd = `docker commit ${pauseFlag} ${authorFlag} ${msgFlag} ${sq(c.id)} ${sq(targetRef)}`.trim();
             const res = await sshExec(activeConnId, cmd);
             if (res.exit_code === 0) {
               showNotification(`Container committed to ${targetRef}`);
@@ -3837,7 +3917,7 @@ export default function DockerManager() {
 
       {/* ================= DOWNLOAD IMAGE LOCAL MODAL ================= */}
       {isDownloadingImage && downloadTargetImage && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-md flex items-center justify-center p-4">
+        <PortalModal isOpen={Boolean(isDownloadingImage && downloadTargetImage)} onClose={() => { if (downloadError) { setIsDownloadingImage(false); setDownloadTargetImage(null); } }}>
           <div className="bg-[#1e1e2e] border border-white/15 rounded-3xl w-full max-w-md overflow-hidden shadow-2xl p-6 space-y-4 animate-in zoom-in-95 duration-200">
             <div className="flex items-center space-x-3">
               <div className="w-10 h-10 rounded-2xl bg-emerald-500/20 border border-emerald-500/30 flex items-center justify-center">
@@ -3880,7 +3960,7 @@ export default function DockerManager() {
               </div>
             )}
           </div>
-        </div>
+        </PortalModal>
       )}
 
       {/* ================= CONTEXT MENU ================= */}
@@ -4165,17 +4245,12 @@ export default function DockerManager() {
               </div>
 
               <button
-                onClick={async () => {
+                onClick={() => {
                   const vol = contextMenu.volume!;
                   setContextMenu(null);
-                  try {
-                    const res = await sshExec(activeConnId, `docker volume inspect ${vol.name}`);
-                    alert(`Volume Inspect (${vol.name}):\n\n${res.stdout || res.stderr}`);
-                  } catch (e: any) {
-                    alert(`Inspect error: ${e?.message || e}`);
-                  }
+                  openGenericInspector('volume', vol.name, vol.name);
                 }}
-                className="w-full px-3 py-1.5 text-left flex items-center space-x-2 hover:bg-white/10 text-purple-300 transition-colors"
+                className="w-full px-3 py-1.5 text-left flex items-center space-x-2 hover:bg-white/10 text-purple-300 transition-colors cursor-pointer"
               >
                 <Info className="w-3.5 h-3.5" />
                 <span>Inspect Volume</span>
@@ -4216,17 +4291,12 @@ export default function DockerManager() {
               </div>
 
               <button
-                onClick={async () => {
+                onClick={() => {
                   const net = contextMenu.network!;
                   setContextMenu(null);
-                  try {
-                    const res = await sshExec(activeConnId, `docker network inspect ${net.id}`);
-                    alert(`Network Inspect (${net.name}):\n\n${res.stdout || res.stderr}`);
-                  } catch (e: any) {
-                    alert(`Inspect error: ${e?.message || e}`);
-                  }
+                  openGenericInspector('network', net.id, net.name);
                 }}
-                className="w-full px-3 py-1.5 text-left flex items-center space-x-2 hover:bg-white/10 text-cyan-300 transition-colors"
+                className="w-full px-3 py-1.5 text-left flex items-center space-x-2 hover:bg-white/10 text-cyan-300 transition-colors cursor-pointer"
               >
                 <Info className="w-3.5 h-3.5" />
                 <span>Inspect Network</span>

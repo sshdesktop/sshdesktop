@@ -14,7 +14,9 @@ import {
   Clock 
 } from 'lucide-react';
 import { DbEngine, ColumnDefinition } from '../types';
+import { escapeSqlIdentifier, escapeSqlLiteral } from '../database-utils';
 import { dbExecuteQuery } from '../../../lib/tauri-bridge';
+import { PortalModal } from '../../../components/PortalModal';
 
 export interface RowCreateModalProps {
   isOpen: boolean;
@@ -132,34 +134,20 @@ export const RowCreateModal: React.FC<RowCreateModalProps> = ({
 
       const val = formData[col.name];
       if (val !== undefined && val !== '') {
-        const colIdentifier = ['mysql', 'mariadb'].includes(engine) 
-          ? `\`${col.name}\`` 
-          : engine === 'mssql' 
-            ? `[${col.name}]` 
-            : `"${col.name}"`;
+        const colIdentifier = escapeSqlIdentifier(col.name, engine);
         colsToInsert.push(colIdentifier);
 
         if (val === null || val === 'NULL') {
           valsToInsert.push('NULL');
         } else if (typeof val === 'number' || (!isNaN(Number(val)) && ['int', 'integer', 'bigint', 'smallint', 'tinyint', 'float', 'double', 'decimal', 'numeric', 'real'].some(t => col.type.toLowerCase().includes(t)))) {
           valsToInsert.push(String(val));
-        } else if (typeof val === 'boolean' || val === 'true' || val === 'false') {
-          if (engine === 'mssql') {
-            valsToInsert.push(val === true || val === 'true' ? '1' : '0');
-          } else {
-            valsToInsert.push(val === true || val === 'true' ? 'TRUE' : 'FALSE');
-          }
         } else {
-          valsToInsert.push(`'${String(val).replace(/'/g, "''")}'`);
+          valsToInsert.push(escapeSqlLiteral(val, engine));
         }
       }
     });
 
-    const tblIdentifier = ['mysql', 'mariadb'].includes(engine) 
-      ? `\`${tableName}\`` 
-      : engine === 'mssql' 
-        ? `[${tableName}]` 
-        : `"${tableName}"`;
+    const tblIdentifier = escapeSqlIdentifier(tableName, engine);
 
     if (colsToInsert.length === 0) {
       if (['mysql', 'mariadb'].includes(engine)) {
@@ -234,7 +222,7 @@ export const RowCreateModal: React.FC<RowCreateModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-md flex items-center justify-center p-4">
+    <PortalModal isOpen={isOpen} onClose={onClose}>
       <div className="bg-[#1e1e2e]/95 border border-white/10 rounded-2xl shadow-2xl w-full max-w-2xl overflow-hidden flex flex-col max-h-[90vh] animate-in fade-in zoom-in duration-150">
         
         {/* Header */}
@@ -513,7 +501,7 @@ export const RowCreateModal: React.FC<RowCreateModalProps> = ({
         </form>
 
       </div>
-    </div>
+    </PortalModal>
   );
 };
 

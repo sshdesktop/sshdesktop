@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Database,
   Plus,
@@ -17,6 +17,7 @@ import {
   Loader2
 } from 'lucide-react';
 import { DbConnectionProfile, DbEngine } from './types';
+import { validateProfilesArray } from './database-utils';
 import { ConnectModal } from './modals/ConnectModal';
 import { PostgresStudio } from './engines/PostgresStudio';
 import { MysqlStudio } from './engines/MysqlStudio';
@@ -29,9 +30,63 @@ import { DynamoStudio } from './engines/DynamoStudio';
 import { CosmosStudio } from './engines/CosmosStudio';
 import { CassandraStudio } from './engines/CassandraStudio';
 import { Db2Studio } from './engines/Db2Studio';
+import { notifySuccess, notifyError, notifyInfo } from '../../components/alert-utils';
 import { DatabaseErrorBoundary } from './components';
-import { dbConnect, sftpReadTextFile, sftpWriteTextFile } from '../../lib/tauri-bridge';
+import {
+  dbConnect,
+  dbDisconnect,
+  sftpReadTextFile,
+  sftpWriteTextFile,
+  storeSecretSave,
+  storeSecretLoad,
+  storeSecretDelete,
+  getRuntimeCapabilities,
+} from '../../lib/tauri-bridge';
 import { useConnectionStore } from '../../lib/store';
+
+const UNIMPLEMENTED_ENGINES = new Set<DbEngine>(['oracle', 'db2']);
+
+function stripProfileSecrets(p: DbConnectionProfile): DbConnectionProfile {
+  const { password: _p, accessKeyId: _a, secretAccessKey: _s, ...safe } = p;
+  return safe;
+}
+
+async function saveProfileSecretsToVault(p: DbConnectionProfile): Promise<void> {
+  const ops: Promise<any>[] = [];
+  if (p.saveCredentials === false) {
+    ops.push(
+      storeSecretDelete(`db-profile:${p.id}:password`),
+      storeSecretDelete(`db-profile:${p.id}:accessKeyId`),
+      storeSecretDelete(`db-profile:${p.id}:secretAccessKey`)
+    );
+  } else {
+    if (p.password !== undefined) {
+      ops.push(p.password ? storeSecretSave(`db-profile:${p.id}:password`, p.password) : storeSecretDelete(`db-profile:${p.id}:password`));
+    }
+    if (p.accessKeyId !== undefined) {
+      ops.push(p.accessKeyId ? storeSecretSave(`db-profile:${p.id}:accessKeyId`, p.accessKeyId) : storeSecretDelete(`db-profile:${p.id}:accessKeyId`));
+    }
+    if (p.secretAccessKey !== undefined) {
+      ops.push(p.secretAccessKey ? storeSecretSave(`db-profile:${p.id}:secretAccessKey`, p.secretAccessKey) : storeSecretDelete(`db-profile:${p.id}:secretAccessKey`));
+    }
+  }
+  await Promise.allSettled(ops);
+}
+
+async function hydrateProfileSecretsFromVault(p: DbConnectionProfile): Promise<DbConnectionProfile> {
+  if (p.saveCredentials === false) return p;
+  const [pwd, accessKey, secretKey] = await Promise.all([
+    !p.password ? storeSecretLoad(`db-profile:${p.id}:password`).catch(() => null) : Promise.resolve(p.password),
+    !p.accessKeyId ? storeSecretLoad(`db-profile:${p.id}:accessKeyId`).catch(() => null) : Promise.resolve(p.accessKeyId),
+    !p.secretAccessKey ? storeSecretLoad(`db-profile:${p.id}:secretAccessKey`).catch(() => null) : Promise.resolve(p.secretAccessKey),
+  ]);
+  return {
+    ...p,
+    ...(pwd ? { password: pwd } : {}),
+    ...(accessKey ? { accessKeyId: accessKey } : {}),
+    ...(secretKey ? { secretAccessKey: secretKey } : {}),
+  };
+}
 
 const ENGINE_BADGES: Record<DbEngine, { label: string; icon: string; color: string }> = {
   postgresql: { label: 'PostgreSQL', icon: '🐘', color: 'from-blue-600/20 to-blue-800/10 border-blue-500/30 text-blue-400' },
@@ -41,11 +96,11 @@ const ENGINE_BADGES: Record<DbEngine, { label: string; icon: string; color: stri
   mssql: { label: 'SQL Server', icon: '🏢', color: 'from-red-600/20 to-red-800/10 border-red-500/30 text-red-400' },
   mongodb: { label: 'MongoDB', icon: '🍃', color: 'from-green-600/20 to-green-800/10 border-green-500/30 text-green-400' },
   redis: { label: 'Redis', icon: '⚡', color: 'from-rose-600/20 to-rose-800/10 border-rose-500/30 text-rose-400' },
-  oracle: { label: 'Oracle Database', icon: '🏛️', color: 'from-orange-600/20 to-orange-800/10 border-orange-500/30 text-orange-400' },
-  dynamodb: { label: 'Amazon DynamoDB', icon: '📦', color: 'from-amber-600/20 to-amber-800/10 border-amber-500/30 text-amber-400' },
-  cosmos: { label: 'Azure Cosmos DB', icon: '🪐', color: 'from-sky-600/20 to-sky-800/10 border-sky-500/30 text-sky-400' },
-  cassandra: { label: 'Apache Cassandra', icon: '👁️', color: 'from-violet-600/20 to-violet-800/10 border-violet-500/30 text-violet-400' },
-  db2: { label: 'IBM DB2', icon: '🔷', color: 'from-indigo-600/20 to-indigo-800/10 border-indigo-500/30 text-indigo-400' },
+  oracle: { label: 'Oracle (SDK Req.)', icon: '🏛️', color: 'from-orange-600/20 to-orange-800/10 border-orange-500/30 text-orange-400' },
+  dynamodb: { label: 'DynamoDB', icon: '📦', color: 'from-amber-600/20 to-amber-800/10 border-amber-500/30 text-amber-400' },
+  cosmos: { label: 'Cosmos DB', icon: '🪐', color: 'from-sky-600/20 to-sky-800/10 border-sky-500/30 text-sky-400' },
+  cassandra: { label: 'Cassandra', icon: '👁️', color: 'from-violet-600/20 to-violet-800/10 border-violet-500/30 text-violet-400' },
+  db2: { label: 'IBM DB2 (CLI Req.)', icon: '🔷', color: 'from-indigo-600/20 to-indigo-800/10 border-indigo-500/30 text-indigo-400' },
 };
 
 export const DatabaseHub: React.FC = () => {
@@ -55,7 +110,22 @@ export const DatabaseHub: React.FC = () => {
   const [profiles, setProfiles] = useState<DbConnectionProfile[]>(() => {
     try {
       const saved = localStorage.getItem('sshdesktop_db_profiles_v2') || localStorage.getItem('clouddesk_db_profiles_v2');
-      if (saved) return JSON.parse(saved);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        const validated = validateProfilesArray(parsed);
+        if (validated.valid && validated.profiles.length > 0) {
+          // One-time migration: move any legacy plaintext secrets from localStorage into the vault
+          validated.profiles.forEach((p) => {
+            if (p.password || p.accessKeyId || p.secretAccessKey) {
+              void saveProfileSecretsToVault(p);
+            }
+          });
+          const sanitized = validated.profiles.map(stripProfileSecrets);
+          localStorage.setItem('sshdesktop_db_profiles_v2', JSON.stringify(sanitized));
+          localStorage.removeItem('clouddesk_db_profiles_v2');
+          return sanitized;
+        }
+      }
     } catch {}
     return [
       {
@@ -107,11 +177,27 @@ export const DatabaseHub: React.FC = () => {
   });
 
   const [activeProfile, setActiveProfile] = useState<DbConnectionProfile | null>(null);
+  const activeProfileRef = useRef<DbConnectionProfile | null>(activeProfile);
+  activeProfileRef.current = activeProfile;
+
+  // Clean up database session & tunnel on unmount
+  useEffect(() => {
+    return () => {
+      if (activeProfileRef.current) {
+        dbDisconnect(activeProfileRef.current.id).catch(() => {});
+      }
+    };
+  }, []);
   const [isConnectModalOpen, setIsConnectModalOpen] = useState(false);
   const [editingProfile, setEditingProfile] = useState<DbConnectionProfile | null>(null);
   const [searchFilter, setSearchFilter] = useState('');
   const [connectingId, setConnectingId] = useState<string | null>(null);
   const [connectionError, setConnectionError] = useState<{ id: string; message: string } | null>(null);
+  const [runtimeCaps, setRuntimeCaps] = useState<any>(null);
+
+  useEffect(() => {
+    getRuntimeCapabilities().then(setRuntimeCaps).catch(() => {});
+  }, []);
 
   const username = activeSshServer?.username || 'root';
   const userHome = username === 'root' ? '/root' : `/home/${username}`;
@@ -127,10 +213,11 @@ export const DatabaseHub: React.FC = () => {
         }
         if (text) {
           const parsed = JSON.parse(text);
-          if (Array.isArray(parsed) && parsed.length > 0) {
+          const validated = validateProfilesArray(parsed);
+          if (validated.valid && validated.profiles.length > 0) {
             setProfiles(prev => {
-              const map = new Map(prev.map(p => [p.id, p]));
-              parsed.forEach((p: DbConnectionProfile) => map.set(p.id, p));
+              const map = new Map(prev.map(p => [p.id, stripProfileSecrets(p)]));
+              validated.profiles.forEach((p: DbConnectionProfile) => map.set(p.id, stripProfileSecrets(p)));
               return Array.from(map.values());
             });
           }
@@ -140,36 +227,39 @@ export const DatabaseHub: React.FC = () => {
     loadServerDbProfiles();
   }, [activeSshId, userHome]);
 
-  // Persist database profiles to localStorage and server ~/.sshdesktop/database_profiles.json
+  // Persist non-secret database metadata to localStorage and server ~/.sshdesktop/database_profiles.json.
+  // Secrets (password, accessKeyId, secretAccessKey) are stored strictly in OS Keychain / Server Vault.
   useEffect(() => {
+    const metadataOnly = profiles.map(stripProfileSecrets);
     try {
-      localStorage.setItem('sshdesktop_db_profiles_v2', JSON.stringify(profiles));
+      localStorage.setItem('sshdesktop_db_profiles_v2', JSON.stringify(metadataOnly));
     } catch {}
 
     if (activeSshId) {
-      const toSave = profiles.map(p => {
-        if (p.saveCredentials === false) {
-          const { password, ...rest } = p;
-          return rest;
-        }
-        return p;
-      });
-      sftpWriteTextFile(activeSshId, `${userHome}/.sshdesktop/database_profiles.json`, JSON.stringify(toSave, null, 2)).catch(() => {});
+      sftpWriteTextFile(activeSshId, `${userHome}/.sshdesktop/database_profiles.json`, JSON.stringify(metadataOnly, null, 2)).catch(() => {});
     }
   }, [profiles, activeSshId, userHome]);
 
   const handleOpenStudio = async (p: DbConnectionProfile) => {
+    if (UNIMPLEMENTED_ENGINES.has(p.engine)) {
+      setConnectionError({
+        id: p.id,
+        message: `${ENGINE_BADGES[p.engine]?.label || p.engine} driver is planned and not yet implemented in this release.`,
+      });
+      return;
+    }
     if (connectingId) return;
     setConnectingId(p.id);
     setConnectionError(null);
 
+    const hydrated = await hydrateProfileSecretsFromVault(p);
     // Auto-detect if SSH tunnel is needed
     const currentActiveSshId = useConnectionStore.getState().activeConnectionId;
-    const shouldTunnel = p.useSsh ?? (Boolean(currentActiveSshId) && (p.host === '127.0.0.1' || p.host === 'localhost' || !p.host));
+    const shouldTunnel = hydrated.useSsh ?? (Boolean(currentActiveSshId) && (hydrated.host === '127.0.0.1' || hydrated.host === 'localhost' || !hydrated.host));
     const effectiveProfile: DbConnectionProfile = {
-      ...p,
+      ...hydrated,
       useSsh: shouldTunnel,
-      sshConnectionId: p.sshConnectionId || (currentActiveSshId || undefined),
+      sshConnectionId: hydrated.sshConnectionId || (currentActiveSshId || undefined),
     };
 
     try {
@@ -196,47 +286,72 @@ export const DatabaseHub: React.FC = () => {
         sid: effectiveProfile.sid,
       });
 
-      // Update stored profile with verified connection config
-      setProfiles(prev => prev.map(item => item.id === p.id ? effectiveProfile : item));
+      // Store metadata only in state/storage; secrets stay in vault / in-memory active session
+      const safeMetadata = stripProfileSecrets(effectiveProfile);
+      setProfiles(prev => prev.map(item => item.id === p.id ? safeMetadata : item));
       setActiveProfile(effectiveProfile);
+      notifySuccess(`Connected to ${effectiveProfile.name || effectiveProfile.database || effectiveProfile.engine}`, 'Database Connected', 'Database');
     } catch (err: any) {
       console.error('Failed to connect to database:', err);
       const msg = String(err?.message || err);
       setConnectionError({ id: p.id, message: msg });
+      notifyError(`Database connection failed: ${msg}`, 'Database Error', 'Database');
     } finally {
       setConnectingId(null);
     }
   };
 
   const handleConnected = (profile: DbConnectionProfile) => {
+    void saveProfileSecretsToVault(profile);
+    const safeMetadata = stripProfileSecrets(profile);
     setProfiles(prev => {
       const existing = prev.findIndex(p => p.id === profile.id);
       if (existing >= 0) {
         const copy = [...prev];
-        copy[existing] = profile;
+        copy[existing] = safeMetadata;
         return copy;
       }
-      return [profile, ...prev];
+      return [safeMetadata, ...prev];
     });
 
     // Auto-open dedicated studio window
     setActiveProfile(profile);
+    notifySuccess(`Saved and connected to ${profile.name || profile.database || profile.engine}`, 'Database Connected', 'Database');
   };
+
+  const handleCloseStudio = useCallback(async () => {
+    if (activeProfileRef.current) {
+      try {
+        await dbDisconnect(activeProfileRef.current.id);
+      } catch (e) {
+        console.warn('Error disconnecting database session:', e);
+      }
+    }
+    setActiveProfile(null);
+  }, []);
 
   const handleDeleteProfile = (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
     setProfiles(prev => prev.filter(p => p.id !== id));
+    void Promise.allSettled([
+      storeSecretDelete(`db-profile:${id}:password`),
+      storeSecretDelete(`db-profile:${id}:accessKeyId`),
+      storeSecretDelete(`db-profile:${id}:secretAccessKey`),
+    ]);
     if (activeProfile?.id === id) {
+      dbDisconnect(id).catch(() => {});
       setActiveProfile(null);
     }
     if (connectionError?.id === id) {
       setConnectionError(null);
     }
+    notifyInfo(`Profile "${id}" removed`, 'Database Profile', 'Database');
   };
 
-  const handleEditProfile = (p: DbConnectionProfile, e: React.MouseEvent) => {
+  const handleEditProfile = async (p: DbConnectionProfile, e: React.MouseEvent) => {
     e.stopPropagation();
-    setEditingProfile(p);
+    const hydrated = await hydrateProfileSecretsFromVault(p);
+    setEditingProfile(hydrated);
     setIsConnectModalOpen(true);
   };
 
@@ -247,7 +362,7 @@ export const DatabaseHub: React.FC = () => {
         {/* Back / Switch Bar */}
         <div className="h-8 bg-black/40 border-b border-white/10 px-3 flex items-center justify-between text-xs shrink-0 z-10">
           <button
-            onClick={() => setActiveProfile(null)}
+            onClick={handleCloseStudio}
             className="flex items-center gap-1.5 text-gray-400 hover:text-white transition-colors"
           >
             <span>← Database Studios Hub</span>
@@ -260,7 +375,7 @@ export const DatabaseHub: React.FC = () => {
             )}
             <span className="text-[11px] text-gray-300 font-mono font-medium">{activeProfile.name}</span>
             <button
-              onClick={() => setActiveProfile(null)}
+              onClick={handleCloseStudio}
               className="px-2 py-0.5 rounded text-[10px] bg-white/10 text-gray-300 hover:text-white hover:bg-white/15 transition-colors"
             >
               Switch Database
@@ -270,18 +385,18 @@ export const DatabaseHub: React.FC = () => {
 
         {/* Studio Window Body */}
         <div className="flex-1 overflow-hidden bg-[#181825]">
-          <DatabaseErrorBoundary onBackToHub={() => setActiveProfile(null)} engineName={activeProfile.engine}>
-            {(activeProfile.engine === 'postgresql' || (activeProfile.engine as string) === 'postgres') && <PostgresStudio profile={activeProfile} onDisconnect={() => setActiveProfile(null)} />}
-            {(activeProfile.engine === 'mysql' || activeProfile.engine === 'mariadb') && <MysqlStudio profile={activeProfile} onDisconnect={() => setActiveProfile(null)} />}
-            {(activeProfile.engine === 'mssql' || (activeProfile.engine as string) === 'sqlserver') && <MssqlStudio profile={activeProfile} onDisconnect={() => setActiveProfile(null)} />}
-            {(activeProfile.engine === 'sqlite' || (activeProfile.engine as string) === 'sqlite3') && <SqliteStudio profile={activeProfile} onDisconnect={() => setActiveProfile(null)} />}
-            {(activeProfile.engine === 'mongodb' || (activeProfile.engine as string) === 'mongo') && <MongoStudio profile={activeProfile} onDisconnect={() => setActiveProfile(null)} />}
-            {activeProfile.engine === 'redis' && <RedisStudio profile={activeProfile} onDisconnect={() => setActiveProfile(null)} />}
-            {activeProfile.engine === 'oracle' && <OracleStudio profile={activeProfile} onDisconnect={() => setActiveProfile(null)} />}
-            {(activeProfile.engine === 'dynamodb' || (activeProfile.engine as string) === 'dynamo') && <DynamoStudio profile={activeProfile} onDisconnect={() => setActiveProfile(null)} />}
-            {(activeProfile.engine === 'cosmos' || (activeProfile.engine as string) === 'cosmosdb') && <CosmosStudio profile={activeProfile} onDisconnect={() => setActiveProfile(null)} />}
-            {activeProfile.engine === 'cassandra' && <CassandraStudio profile={activeProfile} onDisconnect={() => setActiveProfile(null)} />}
-            {activeProfile.engine === 'db2' && <Db2Studio profile={activeProfile} onDisconnect={() => setActiveProfile(null)} />}
+          <DatabaseErrorBoundary onBackToHub={handleCloseStudio} engineName={activeProfile.engine}>
+            {(activeProfile.engine === 'postgresql' || (activeProfile.engine as string) === 'postgres') && <PostgresStudio profile={activeProfile} onDisconnect={handleCloseStudio} />}
+            {(activeProfile.engine === 'mysql' || activeProfile.engine === 'mariadb') && <MysqlStudio profile={activeProfile} onDisconnect={handleCloseStudio} />}
+            {(activeProfile.engine === 'mssql' || (activeProfile.engine as string) === 'sqlserver') && <MssqlStudio profile={activeProfile} onDisconnect={handleCloseStudio} />}
+            {(activeProfile.engine === 'sqlite' || (activeProfile.engine as string) === 'sqlite3') && <SqliteStudio profile={activeProfile} onDisconnect={handleCloseStudio} />}
+            {(activeProfile.engine === 'mongodb' || (activeProfile.engine as string) === 'mongo') && <MongoStudio profile={activeProfile} onDisconnect={handleCloseStudio} />}
+            {activeProfile.engine === 'redis' && <RedisStudio profile={activeProfile} onDisconnect={handleCloseStudio} />}
+            {activeProfile.engine === 'oracle' && <OracleStudio profile={activeProfile} onDisconnect={handleCloseStudio} />}
+            {(activeProfile.engine === 'dynamodb' || (activeProfile.engine as string) === 'dynamo') && <DynamoStudio profile={activeProfile} onDisconnect={handleCloseStudio} />}
+            {(activeProfile.engine === 'cosmos' || (activeProfile.engine as string) === 'cosmosdb') && <CosmosStudio profile={activeProfile} onDisconnect={handleCloseStudio} />}
+            {activeProfile.engine === 'cassandra' && <CassandraStudio profile={activeProfile} onDisconnect={handleCloseStudio} />}
+            {activeProfile.engine === 'db2' && <Db2Studio profile={activeProfile} onDisconnect={handleCloseStudio} />}
             {!['postgresql', 'postgres', 'mysql', 'mariadb', 'mssql', 'sqlserver', 'sqlite', 'sqlite3', 'mongodb', 'mongo', 'redis', 'oracle', 'dynamodb', 'dynamo', 'cosmos', 'cosmosdb', 'cassandra', 'db2'].includes((activeProfile.engine as string).toLowerCase()) && (
               <div className="h-full flex flex-col items-center justify-center p-8 text-center text-gray-400">
                 <AlertCircle className="w-12 h-12 text-amber-400 mb-3" />
@@ -290,7 +405,7 @@ export const DatabaseHub: React.FC = () => {
                   The engine &ldquo;{activeProfile.engine}&rdquo; is not recognized by SSH Desktop Database Studios.
                 </p>
                 <button
-                  onClick={() => setActiveProfile(null)}
+                  onClick={handleCloseStudio}
                   className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-semibold shadow-lg transition-colors"
                 >
                   Return to Database Studios Hub
@@ -369,6 +484,14 @@ export const DatabaseHub: React.FC = () => {
       {/* Grid of Database Profiles */}
       <div className="flex-1 overflow-y-auto p-6">
         <div className="max-w-6xl mx-auto space-y-6">
+          {runtimeCaps?.runtime === 'web' && (
+            <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs flex items-center justify-between gap-3">
+              <span>
+                <strong>Web Runtime Capability Notice:</strong> Direct database client drivers (PostgreSQL, MySQL, MariaDB, SQLite, MSSQL, MongoDB, Redis) execute only inside the Native Tauri Desktop runtime. Profiles and encrypted vault credentials remain synced here.
+              </span>
+              <span className="px-2 py-0.5 rounded bg-amber-500/20 text-[10px] font-mono uppercase shrink-0">web-mode</span>
+            </div>
+          )}
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold text-gray-400 uppercase tracking-wider">
               Configured Database Servers ({filteredProfiles.length})

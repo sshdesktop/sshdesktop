@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use parking_lot::Mutex;
+use tauri::Manager;
 
 mod ssh;
 mod system;
@@ -11,11 +12,15 @@ mod store;
 mod database;
 mod archive;
 mod api_client;
+mod app;
 
 pub struct AppState {
     pub connections: Arc<Mutex<HashMap<String, ssh::connection::SshConnection>>>,
     pub terminals: Arc<Mutex<HashMap<String, ssh::terminal::TerminalSession>>>,
     pub sessions: Arc<tokio::sync::Mutex<HashMap<String, Arc<ssh::session::ClientHandle>>>>,
+    // Per-connection serialization prevents overlapping reconnects from racing
+    // while authenticating and replacing the same session ID.
+    pub connection_locks: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
 }
 
 #[tauri::command]
@@ -39,6 +44,10 @@ async fn open_browser_window(
     }
 
     let parsed_url = url::Url::parse(&url).map_err(|e| format!("Invalid URL: {}", e))?;
+    let scheme = parsed_url.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err("Only http:// and https:// URLs can be opened in the browser window.".into());
+    }
 
     if let Some(existing) = app.get_webview_window(&window_label) {
         let _ = existing.show();
@@ -63,8 +72,22 @@ async fn open_browser_window(
     .center();
 
     if let Some(ref proxy_str) = proxy_url {
-        if let Ok(proxy) = url::Url::parse(proxy_str) {
-            builder = builder.proxy_url(proxy);
+        let proxy = url::Url::parse(proxy_str).map_err(|e| format!("Invalid proxy URL: {}", e))?;
+        let proxy_scheme = proxy.scheme();
+        if !matches!(proxy_scheme, "socks5" | "socks5h" | "http" | "https") {
+            return Err("Proxy scheme must be socks5, socks5h, http, or https.".into());
+        }
+        builder = builder.proxy_url(proxy.clone());
+        #[cfg(windows)]
+        if let (Some(p_host), Some(p_port)) = (proxy.host_str(), proxy.port()) {
+            // wry overwrites its default args when additional_browser_args is set, so include
+            // --proxy-server plus --proxy-bypass-list=<-loopback> so WebView2 tunnels localhost/127.0.0.1 through SSH.
+            let effective_scheme = if proxy_scheme == "socks5h" { "socks5" } else { proxy_scheme };
+            let browser_args = format!(
+                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --proxy-server={}://{}:{} --proxy-bypass-list=<-loopback>",
+                effective_scheme, p_host, p_port
+            );
+            builder = builder.additional_browser_args(&browser_args);
         }
     }
 
@@ -136,6 +159,7 @@ fn main() {
         connections: Arc::new(Mutex::new(HashMap::new())),
         terminals: Arc::new(Mutex::new(HashMap::new())),
         sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        connection_locks: Arc::new(Mutex::new(HashMap::new())),
     };
 
     let db_manager = Arc::new(database::DatabaseManager::new());
@@ -154,6 +178,7 @@ fn main() {
             ssh::connection::ssh_list_connections,
             ssh::connection::ssh_test_connection,
             ssh::connection::ssh_get_user_privilege,
+            ssh::connection::ssh_set_sudo_password,
             ssh::terminal::terminal_create,
             ssh::terminal::terminal_write,
             ssh::terminal::terminal_resize,
@@ -173,6 +198,8 @@ fn main() {
             ssh::sftp::sftp_download,
             ssh::sftp::sftp_download_to_downloads,
             ssh::sftp::sftp_upload,
+            ssh::sftp::sftp_upload_chunk,
+            ssh::sftp::sftp_upload_cancel,
             ssh::sftp::sftp_read_file_base64,
             ssh::sftp::sftp_folder_size,
             ssh::exec::ssh_exec,
@@ -194,6 +221,7 @@ fn main() {
             ssh::key_gen::ssh_generate_key_pair,
             ssh::key_gen::ssh_list_local_keys,
             ssh::key_gen::ssh_install_public_key,
+            ssh::key_gen::ssh_rotate_server_key,
             ssh::agent::ssh_agent_get_status,
             
             // System commands
@@ -225,6 +253,7 @@ fn main() {
             system::package::package_search,
             system::package::package_install,
             system::package::package_remove,
+            system::package::package_preview,
             system::package::package_update,
             system::package::package_upgradable,
             system::package::package_detect_manager,
@@ -243,10 +272,12 @@ fn main() {
             system::user::group_remove_user,
             system::user::who_is_logged_in,
             system::user::last_logins,
+            system::user::user_audit_logs,
             system::cron::cron_list,
             system::cron::cron_list_all,
             system::cron::cron_add,
             system::cron::cron_remove,
+            system::cron::cron_rollback,
             system::logs::logs_journal,
             system::logs::logs_file,
             system::logs::logs_stream_start,
@@ -290,6 +321,9 @@ fn main() {
             store::connections::store_list_connections,
             store::connections::store_delete_connection,
             store::connections::store_update_connection,
+            store::connections::store_secret_save,
+            store::connections::store_secret_load,
+            store::connections::store_secret_delete,
             store::settings::settings_get,
             store::settings::settings_save,
 
@@ -329,10 +363,56 @@ fn main() {
             store::auth::auth_login,
             store::auth::auth_change_credentials,
             store::auth::auth_logout,
+            store::auth::auth_totp_setup,
+            store::auth::auth_totp_enable,
+            store::auth::auth_totp_disable,
+            store::auth::team_list,
+            store::auth::team_add,
+            store::auth::team_set_role,
+            store::auth::team_remove,
+            store::auth::sso_get_config,
+            store::auth::sso_set_config,
+
+            // Audit Log, Security Policy, Capabilities, API Tokens & Workspace Backup
+            store::audit::audit_get_logs,
+            store::audit::audit_verify_chain,
+            store::audit::audit_export_siem,
+            store::audit::policy_get_mode,
+            store::audit::policy_set_mode,
+            store::audit::runtime_capabilities,
+            store::audit::backup_export_config,
+            store::audit::backup_import_config,
+            store::audit::tokens_list,
+            store::audit::tokens_create,
+            store::audit::tokens_revoke,
+            store::audit::vault_rotate_key,
+            store::audit::approval_request,
+            store::audit::approval_list,
+            store::audit::approval_decide,
+            store::audit::recordings_list,
+            store::audit::recordings_save,
+            store::audit::recordings_get,
+            store::audit::recordings_delete,
 
             // Browser Reverse Proxy command
             store::proxy::browser_proxy_fetch,
+
+            // Centralized Lifecycle & Shutdown command
+            app::shutdown::app_request_shutdown,
         ])
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    api.prevent_close();
+                    let app = window.app_handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        use tauri::Manager;
+                        let state = app.state::<AppState>();
+                        let _ = app::shutdown::app_request_shutdown(app.clone(), state).await;
+                    });
+                }
+            }
+        })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

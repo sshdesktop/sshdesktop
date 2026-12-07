@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { appAlert, appPrompt } from '../../../lib/app-dialog';
 import {
   Table,
   Play,
@@ -425,7 +426,7 @@ export const MssqlStudio: React.FC<MssqlStudioProps> = ({ profile, onDisconnect 
     if (!selectedTable) return;
     const pkCol = structureCols.find(c => c.isPrimaryKey) || structureCols[0];
     if (!pkCol) {
-      alert('Cannot delete row: no primary key column defined.');
+      appAlert('Cannot delete row: no primary key column defined.');
       return;
     }
     const val = row[pkCol.name];
@@ -434,7 +435,7 @@ export const MssqlStudio: React.FC<MssqlStudioProps> = ({ profile, onDisconnect 
       await dbExecuteQuery(profile.id, `DELETE FROM [${selectedTable}] WHERE [${pkCol.name}] = ${whereVal};`);
       loadTableDataGrid(selectedTable);
     } catch (e: any) {
-      alert(`Delete Error: ${e?.message || e}`);
+      appAlert(`Delete Error: ${e?.message || e}`);
     }
   };
 
@@ -443,7 +444,7 @@ export const MssqlStudio: React.FC<MssqlStudioProps> = ({ profile, onDisconnect 
       await dbExecuteQuery(profile.id, `TRUNCATE TABLE [${tbl}];`);
       loadTableDataGrid(tbl);
     } catch (e: any) {
-      alert(`Truncate Error: ${e?.message || e}`);
+      appAlert(`Truncate Error: ${e?.message || e}`);
     }
   };
 
@@ -453,19 +454,19 @@ export const MssqlStudio: React.FC<MssqlStudioProps> = ({ profile, onDisconnect 
       loadMssqlSchema();
       if (selectedTable === tbl) setSelectedTable(null);
     } catch (e: any) {
-      alert(`Drop Error: ${e?.message || e}`);
+      appAlert(`Drop Error: ${e?.message || e}`);
     }
   };
 
   const handleRenameTable = async (tbl: string) => {
-    const newName = prompt(`Enter new name for table [${tbl}]:`, tbl);
+    const newName = await appPrompt(`Enter new name for table [${tbl}]:`, tbl, { title: 'Rename Table', confirmText: 'Rename' });
     if (!newName || newName === tbl) return;
     try {
       await dbExecuteQuery(profile.id, `EXEC sp_rename '${tbl}', '${newName}';`);
       loadMssqlSchema();
       if (selectedTable === tbl) setSelectedTable(newName);
     } catch (e: any) {
-      alert(`Rename Error: ${e?.message || e}`);
+      appAlert(`Rename Error: ${e?.message || e}`);
     }
   };
 
@@ -498,19 +499,10 @@ export const MssqlStudio: React.FC<MssqlStudioProps> = ({ profile, onDisconnect 
 
   const handleOpenDefinition = async (name: string, type: 'table' | 'view' | 'procedure' | 'function' | 'trigger') => {
     try {
-      let ddl = await dbGetObjectDefinition(profile.id, type, name, currentDb);
+      const ddl = await dbGetObjectDefinition(profile.id, type, name, currentDb);
       if (!ddl || ddl.trim().length === 0) {
-        if (type === 'procedure') {
-          ddl = `CREATE OR ALTER PROCEDURE [dbo].[${name}]\nAS\nBEGIN\n  SET NOCOUNT ON;\n  -- Routine body\nEND;`;
-        } else if (type === 'function') {
-          ddl = `CREATE OR ALTER FUNCTION [dbo].[${name}]()\nRETURNS INT\nAS\nBEGIN\n  RETURN 1;\nEND;`;
-        } else if (type === 'trigger') {
-          ddl = `CREATE OR ALTER TRIGGER [${name}]\nON [dbo].[${selectedTable || 'table_name'}]\nAFTER INSERT\nAS\nBEGIN\n  -- Trigger body\nEND;`;
-        } else if (type === 'view') {
-          ddl = `CREATE OR ALTER VIEW [dbo].[${name}]\nAS\nSELECT * FROM [dbo].[${selectedTable || 'table_name'}];`;
-        } else {
-          ddl = `sp_helptext '${name}';`;
-        }
+        appAlert(`Server did not return live DDL for ${type} "${name}". Verify VIEW DEFINITION permission.`);
+        return;
       }
 
       const newId = `tab-${Date.now()}`;
@@ -529,7 +521,7 @@ export const MssqlStudio: React.FC<MssqlStudioProps> = ({ profile, onDisconnect 
       setActiveTabId(newId);
       setActiveTab('editor');
     } catch (err: any) {
-      alert(`Failed to load definition for ${type} ${name}: ${err?.message || err}`);
+      appAlert(`Failed to load definition for ${type} ${name}: ${err?.message || err}`);
     }
   };
 

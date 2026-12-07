@@ -5,16 +5,33 @@ export type { WindowState } from './types';
 import { 
   sshConnect, sshDisconnect, settingsGet, settingsSave, 
   storeSaveConnection, storeDeleteConnection, storeListConnections,
-  sshGetUserPrivilege,
+  sshGetUserPrivilege, sshSetSudoPassword,
   markConnectionClosed, markConnectionOpened, isConnectionClosed
 } from './tauri-bridge';
 import { ensureServerDirectories } from './server-init';
+import {
+  calculateUsableDesktopArea,
+  calculateCascadeLayout,
+  calculateTileHorizontalLayout,
+  calculateTileVerticalLayout,
+  calculateTileGridLayout,
+  rebalanceOffscreenWindows,
+  WORKSPACE_PRESETS,
+  buildPresetWindowGeometries,
+} from '../shell/window-layout-utils';
+import {
+  clampNotificationQueue,
+  createNotification,
+  playAlertChime,
+} from '../components/alert-utils';
+import { DEFAULT_DAILY_USE_APPS, validatePinnedDockApps } from '../shell/dock-utils';
 
 interface ConnectionState {
   connections: SavedConnection[];
   activeConnectionId: string | null;
   userPrivilege: UserPrivilegeInfo | null;
   userPrivileges: Record<string, UserPrivilegeInfo>;
+  sudoDeactivatedMap: Record<string, boolean>;
   connectedServers: Map<string, { id: string; name: string; host: string; status: string }>;
   isDisconnected: boolean;
   disconnectReason: string | null;
@@ -24,6 +41,9 @@ interface ConnectionState {
   disconnectedServerId: string | null;
   setUserPrivilege: (priv: UserPrivilegeInfo | null, connId?: string) => void;
   fetchUserPrivilege: (connId?: string) => Promise<UserPrivilegeInfo>;
+  setSudoPassword: (password: string, remember?: boolean, connId?: string) => Promise<UserPrivilegeInfo>;
+  deactivateSudo: (connId?: string) => void;
+  activateSudo: (connId?: string) => void;
   addConnection: (conn: SavedConnection) => void;
   updateConnection: (id: string, updates: Partial<SavedConnection>) => void;
   removeConnection: (id: string) => void;
@@ -31,6 +51,8 @@ interface ConnectionState {
   setDisconnected: (isDisconnected: boolean, reason?: string | null, serverId?: string | null) => void;
   isAlertDismissed: boolean;
   dismissedServerId: string | null;
+  isShuttingDown: boolean;
+  setShuttingDown: (val: boolean) => void;
   dismissDisconnectAlert: (serverId?: string | null) => void;
   triggerDisconnectAlert: (reason?: string, serverId?: string | null) => void;
   resetReconnectAttempts: () => void;
@@ -49,11 +71,14 @@ export const useConnectionStore = create<ConnectionState>()(
       activeConnectionId: null,
       userPrivilege: null,
       userPrivileges: {},
+      sudoDeactivatedMap: {},
       connectedServers: new Map(),
       isDisconnected: false,
       disconnectReason: null,
       isAlertDismissed: false,
       dismissedServerId: null,
+      isShuttingDown: false,
+      setShuttingDown: (val) => set({ isShuttingDown: val }),
       isReconnecting: false,
       reconnectAttempts: 0,
       reconnectError: null,
@@ -90,13 +115,45 @@ export const useConnectionStore = create<ConnectionState>()(
             is_root: uname === 'root',
             has_sudo: uname === 'root',
             sudo_type: uname === 'root' ? 'root' : 'none',
+            sudo_verified: uname === 'root',
             groups: [uname],
           };
-          set(state => ({
-            userPrivileges: { ...state.userPrivileges, [id]: fallback },
-            userPrivilege: state.activeConnectionId === id ? fallback : state.userPrivilege,
-          }));
+          // Only cache fallback if this server is actually connected; avoid poisoning cache mid-switch
+          if (get().connectedServers.has(id)) {
+            set(state => ({
+              userPrivileges: { ...state.userPrivileges, [id]: fallback },
+              userPrivilege: state.activeConnectionId === id ? fallback : state.userPrivilege,
+            }));
+          }
           return fallback;
+        }
+      },
+      setSudoPassword: async (password: string, remember: boolean = false, connId?: string) => {
+        const id = connId || get().activeConnectionId || 'default';
+        const priv = await sshSetSudoPassword(id, password, remember);
+        set(state => ({
+          userPrivileges: { ...state.userPrivileges, [id]: { ...priv, sudo_verified: true } },
+          userPrivilege: state.activeConnectionId === id ? { ...priv, sudo_verified: true } : state.userPrivilege,
+          sudoDeactivatedMap: { ...state.sudoDeactivatedMap, [id]: false },
+          connections: state.connections.map(c => c.id === id ? { ...c, password } : c)
+        }));
+        return priv;
+      },
+      deactivateSudo: (connId?: string) => {
+        const id = connId || get().activeConnectionId;
+        if (!id) return;
+        set(state => ({
+          sudoDeactivatedMap: { ...state.sudoDeactivatedMap, [id]: true },
+        }));
+      },
+      activateSudo: (connId?: string) => {
+        const id = connId || get().activeConnectionId;
+        if (!id) return;
+        set(state => ({
+          sudoDeactivatedMap: { ...state.sudoDeactivatedMap, [id]: false },
+        }));
+        if (get().connectedServers.has(id)) {
+          get().fetchUserPrivilege(id).catch(() => {});
         }
       },
       addConnection: (conn) => {
@@ -121,6 +178,8 @@ export const useConnectionStore = create<ConnectionState>()(
           color: fullConn.color,
           group: fullConn.group,
           tags: fullConn.tags || [],
+          keepalive_interval_sec: (fullConn as any).keepalive_interval_sec ?? (fullConn as any).keepaliveIntervalSec,
+          proxy_jump: (fullConn as any).proxy_jump || (fullConn as any).proxyJump,
         }).catch((err) => {
           console.error('[SSH Desktop Store] Failed to save connection:', err);
         });
@@ -149,6 +208,8 @@ export const useConnectionStore = create<ConnectionState>()(
           color: updated.color,
           group: updated.group,
           tags: updated.tags || [],
+          keepalive_interval_sec: (updated as any).keepalive_interval_sec ?? (updated as any).keepaliveIntervalSec,
+          proxy_jump: (updated as any).proxy_jump || (updated as any).proxyJump,
         }).catch((err) => {
           console.error('[SSH Desktop Store] Failed to update connection:', err);
         });
@@ -176,11 +237,13 @@ export const useConnectionStore = create<ConnectionState>()(
           disconnectReason: null,
           disconnectedServerId: null,
         });
-        get().fetchUserPrivilege(id).then(priv => {
-          if (priv?.home_dir) {
-            ensureServerDirectories(id, priv.home_dir);
-          }
-        }).catch(() => {});
+        if (get().connectedServers.has(id)) {
+          get().fetchUserPrivilege(id).then(priv => {
+            if (priv?.home_dir) {
+              ensureServerDirectories(id, priv.home_dir);
+            }
+          }).catch(() => {});
+        }
       },
       dismissDisconnectAlert: (serverId) => {
         const targetId = serverId || get().disconnectedServerId || get().activeConnectionId;
@@ -209,6 +272,7 @@ export const useConnectionStore = create<ConnectionState>()(
         });
       },
       triggerDisconnectAlert: (reason, serverId) => {
+        if (get().isShuttingDown) return;
         const activeId = get().activeConnectionId;
         if (!activeId) return;
 
@@ -252,7 +316,7 @@ export const useConnectionStore = create<ConnectionState>()(
 
         if (effectiveAuth === 'key') {
           if (!effectiveKey || String(effectiveKey).trim().length === 0) {
-            throw new Error(`Missing SSH Private Key: Profile "${target.name || target.host}" is set to SSH Key authentication, but no private key file was found. Please select or upload your .pem key.`);
+            throw new Error(`Missing SSH Private Key: Profile "${target.name || target.host}" is set to SSH Key authentication, but no private key file was found. Please select or upload your SSH private key (OpenSSH, .pem, .key, id_ed25519).`);
           }
         }
 
@@ -271,6 +335,8 @@ export const useConnectionStore = create<ConnectionState>()(
           color: target.color,
           group: target.group,
           tags: target.tags || [],
+          keepalive_interval_sec: target.keepalive_interval_sec ?? target.keepaliveIntervalSec,
+          proxy_jump: target.proxy_jump || target.proxyJump,
         });
 
         // Persist to disk as well
@@ -288,15 +354,25 @@ export const useConnectionStore = create<ConnectionState>()(
           color: target.color,
           group: target.group,
           tags: target.tags || [],
+          keepalive_interval_sec: target.keepalive_interval_sec ?? target.keepaliveIntervalSec,
+          proxy_jump: target.proxy_jump || target.proxyJump,
         }).catch(() => {});
 
         // Only mark connected when backend verification succeeds
         const newMap = new Map(get().connectedServers);
         newMap.set(id, { id, name: target.name || target.host, host: target.host, status: 'connected' });
 
-        // Invalidate stale user privilege cache for this server id
+        // Ensure active connection in state preserves active session credentials for sudo elevation
+        set(state => ({
+          connections: state.connections.some(c => c.id === id)
+            ? state.connections.map(c => c.id === id ? { ...c, ...target } : c)
+            : [...state.connections, target]
+        }));
+
+        // Invalidate stale user privilege cache and reset deactivated override on fresh connect
         set(state => ({
           userPrivileges: { ...state.userPrivileges, [id]: undefined as any },
+          sudoDeactivatedMap: { ...state.sudoDeactivatedMap, [id]: false },
           userPrivilege: state.activeConnectionId === id ? null : state.userPrivilege,
         }));
 
@@ -358,6 +434,8 @@ export const useConnectionStore = create<ConnectionState>()(
         newMap.delete(id);
         const nextPrivs = { ...get().userPrivileges };
         delete nextPrivs[id];
+        const nextDeactivated = { ...get().sudoDeactivatedMap };
+        delete nextDeactivated[id];
         const remaining = Array.from(newMap.keys());
         const nextActiveId = get().activeConnectionId === id ? (remaining[0] || null) : get().activeConnectionId;
         const nextPriv = nextActiveId ? nextPrivs[nextActiveId] || null : null;
@@ -365,6 +443,7 @@ export const useConnectionStore = create<ConnectionState>()(
         set({
           connectedServers: newMap,
           userPrivileges: nextPrivs,
+          sudoDeactivatedMap: nextDeactivated,
           activeConnectionId: nextActiveId,
           userPrivilege: nextPriv,
           isDisconnected: false,
@@ -385,6 +464,8 @@ export const useConnectionStore = create<ConnectionState>()(
         newMap.delete(id);
         const nextPrivs = { ...get().userPrivileges };
         delete nextPrivs[id];
+        const nextDeactivated = { ...get().sudoDeactivatedMap };
+        delete nextDeactivated[id];
 
         const remainingConnected = Array.from(newMap.keys());
         const nextActiveId = remainingConnected.length > 0 ? remainingConnected[0] : null;
@@ -397,6 +478,7 @@ export const useConnectionStore = create<ConnectionState>()(
         set({
           connectedServers: newMap,
           userPrivileges: nextPrivs,
+          sudoDeactivatedMap: nextDeactivated,
           activeConnectionId: nextActiveId,
           userPrivilege: nextPriv,
           isDisconnected: false,
@@ -484,6 +566,8 @@ export const useConnectionStore = create<ConnectionState>()(
               authMethod: s.auth_method || s.authMethod || (s.private_key_path ? 'key' : 'password'),
               privateKeyPath: s.private_key_path || s.privateKeyPath,
               created_at: s.created_at || Date.now(),
+              keepalive_interval_sec: s.keepalive_interval_sec ?? s.keepaliveIntervalSec,
+              proxy_jump: s.proxy_jump || s.proxyJump,
             }));
             const map = new Map<string, SavedConnection>();
             state.connections.forEach(c => map.set(c.id, c));
@@ -518,8 +602,14 @@ interface WindowStoreState {
   bringToFront: (id: string) => void;
   minimizeAllWindows: () => void;
   restoreAllWindows: () => void;
-  restoreToNormal: (id: string, x: number, y: number) => void;
+  restoreToNormal: (id: string, x?: number, y?: number) => void;
   closeAllWindows: (serverId?: string) => void;
+  cascadeWindows: (serverId?: string) => void;
+  tileWindowsHorizontally: (serverId?: string) => void;
+  tileWindowsVertically: (serverId?: string) => void;
+  tileWindowsGrid: (serverId?: string) => void;
+  applyWorkspacePreset: (presetId: 'devops' | 'sre' | 'data_api' | 'secops', serverId?: string) => void;
+  rebalanceWindows: (viewportW?: number, viewportH?: number) => void;
 }
 
 export const useWindowStore = create<WindowStoreState>((set, get) => ({
@@ -572,15 +662,26 @@ export const useWindowStore = create<WindowStoreState>((set, get) => ({
     }
     set((state) => ({ windows: state.windows.filter(w => w.id !== id) }));
   },
-  focusWindow: (id) => set((state) => ({
-    windows: state.windows.map(w => ({
+  focusWindow: (id) => set((state) => {
+    const rawWindows = state.windows.map(w => ({
       ...w,
       focused: w.id === id,
       minimized: w.id === id ? false : w.minimized,
       zIndex: w.id === id ? Math.max(state.nextZIndex, 100) : Math.max(w.zIndex || 100, 100)
-    })),
-    nextZIndex: state.nextZIndex + 1
-  })),
+    }));
+    if (state.nextZIndex > 1000 || rawWindows.length > 8) {
+      const sorted = [...rawWindows].sort((a, b) => (a.zIndex || 100) - (b.zIndex || 100));
+      const compacted = sorted.map((w, idx) => ({ ...w, zIndex: 100 + idx }));
+      return {
+        windows: compacted,
+        nextZIndex: 100 + compacted.length
+      };
+    }
+    return {
+      windows: rawWindows,
+      nextZIndex: state.nextZIndex + 1
+    };
+  }),
   minimizeWindow: (id) => set((state) => ({
     windows: state.windows.map(w => w.id === id ? { ...w, minimized: true, focused: false } : w)
   })),
@@ -635,8 +736,8 @@ export const useWindowStore = create<WindowStoreState>((set, get) => ({
       snapState: 'none',
       minimized: false,
       focused: true,
-      x,
-      y,
+      x: typeof x === 'number' ? x : w.x,
+      y: typeof y === 'number' ? y : w.y,
     } : w)
   })),
   updatePosition: (id, x, y) => set((state) => ({
@@ -653,7 +754,175 @@ export const useWindowStore = create<WindowStoreState>((set, get) => ({
       focused: w.id === id
     })),
     nextZIndex: state.nextZIndex + 1
-  }))
+  })),
+  cascadeWindows: (serverId) => {
+    const state = get();
+    const activeServer = serverId || useConnectionStore.getState().activeConnectionId;
+    const targetWindows = state.windows.filter(w => !activeServer || !w.serverId || w.serverId === activeServer);
+    const viewport = {
+      w: typeof window !== 'undefined' ? window.innerWidth : 1920,
+      h: typeof window !== 'undefined' ? window.innerHeight : 1080
+    };
+    const { autoHideDock, dockPosition } = useSettingsStore.getState();
+    const usable = calculateUsableDesktopArea(viewport, { autoHideDock, dockPosition });
+    const layouts = calculateCascadeLayout(targetWindows, usable);
+    const layoutMap = new Map(layouts.map(l => [l.id, l]));
+
+    set((s) => ({
+      windows: s.windows.map(w => {
+        const layout = layoutMap.get(w.id);
+        if (!layout) return w;
+        return {
+          ...w,
+          x: layout.x,
+          y: layout.y,
+          width: layout.width,
+          height: layout.height,
+          maximized: false,
+          snapState: 'none',
+          minimized: false,
+        };
+      })
+    }));
+  },
+  tileWindowsHorizontally: (serverId) => {
+    const state = get();
+    const activeServer = serverId || useConnectionStore.getState().activeConnectionId;
+    const targetWindows = state.windows.filter(w => !activeServer || !w.serverId || w.serverId === activeServer);
+    const viewport = {
+      w: typeof window !== 'undefined' ? window.innerWidth : 1920,
+      h: typeof window !== 'undefined' ? window.innerHeight : 1080
+    };
+    const { autoHideDock, dockPosition } = useSettingsStore.getState();
+    const usable = calculateUsableDesktopArea(viewport, { autoHideDock, dockPosition });
+    const layouts = calculateTileHorizontalLayout(targetWindows, usable);
+    const layoutMap = new Map(layouts.map(l => [l.id, l]));
+
+    set((s) => ({
+      windows: s.windows.map(w => {
+        const layout = layoutMap.get(w.id);
+        if (!layout) return w;
+        return {
+          ...w,
+          x: layout.x,
+          y: layout.y,
+          width: layout.width,
+          height: layout.height,
+          maximized: false,
+          snapState: 'none',
+          minimized: false,
+        };
+      })
+    }));
+  },
+  tileWindowsVertically: (serverId) => {
+    const state = get();
+    const activeServer = serverId || useConnectionStore.getState().activeConnectionId;
+    const targetWindows = state.windows.filter(w => !activeServer || !w.serverId || w.serverId === activeServer);
+    const viewport = {
+      w: typeof window !== 'undefined' ? window.innerWidth : 1920,
+      h: typeof window !== 'undefined' ? window.innerHeight : 1080
+    };
+    const { autoHideDock, dockPosition } = useSettingsStore.getState();
+    const usable = calculateUsableDesktopArea(viewport, { autoHideDock, dockPosition });
+    const layouts = calculateTileVerticalLayout(targetWindows, usable);
+    const layoutMap = new Map(layouts.map(l => [l.id, l]));
+
+    set((s) => ({
+      windows: s.windows.map(w => {
+        const layout = layoutMap.get(w.id);
+        if (!layout) return w;
+        return {
+          ...w,
+          x: layout.x,
+          y: layout.y,
+          width: layout.width,
+          height: layout.height,
+          maximized: false,
+          snapState: 'none',
+          minimized: false,
+        };
+      })
+    }));
+  },
+  tileWindowsGrid: (serverId) => {
+    const state = get();
+    const activeServer = serverId || useConnectionStore.getState().activeConnectionId;
+    const targetWindows = state.windows.filter(w => !activeServer || !w.serverId || w.serverId === activeServer);
+    const viewport = {
+      w: typeof window !== 'undefined' ? window.innerWidth : 1920,
+      h: typeof window !== 'undefined' ? window.innerHeight : 1080
+    };
+    const { autoHideDock, dockPosition } = useSettingsStore.getState();
+    const usable = calculateUsableDesktopArea(viewport, { autoHideDock, dockPosition });
+    const layouts = calculateTileGridLayout(targetWindows, usable);
+    const layoutMap = new Map(layouts.map(l => [l.id, l]));
+
+    set((s) => ({
+      windows: s.windows.map(w => {
+        const layout = layoutMap.get(w.id);
+        if (!layout) return w;
+        return {
+          ...w,
+          x: layout.x,
+          y: layout.y,
+          width: layout.width,
+          height: layout.height,
+          maximized: false,
+          snapState: 'none',
+          minimized: false,
+        };
+      })
+    }));
+  },
+  applyWorkspacePreset: (presetId, serverId) => {
+    const preset = WORKSPACE_PRESETS[presetId];
+    if (!preset) return;
+    const activeServer = serverId || useConnectionStore.getState().activeConnectionId;
+    const viewport = {
+      w: typeof window !== 'undefined' ? window.innerWidth : 1920,
+      h: typeof window !== 'undefined' ? window.innerHeight : 1080
+    };
+    const { autoHideDock, dockPosition } = useSettingsStore.getState();
+    const usable = calculateUsableDesktopArea(viewport, { autoHideDock, dockPosition });
+    const geometries = buildPresetWindowGeometries(preset, usable);
+
+    set((state) => {
+      const otherWindows = state.windows.filter(w => activeServer && w.serverId && w.serverId !== activeServer);
+      const newWindows: WindowState[] = geometries.map((geo, idx) => ({
+        id: `win-${Date.now()}-${idx}`,
+        appId: geo.appId,
+        title: geo.title,
+        serverId: activeServer ?? undefined,
+        x: geo.x,
+        y: geo.y,
+        width: geo.width,
+        height: geo.height,
+        minimized: false,
+        maximized: false,
+        fullscreen: false,
+        snapState: 'none',
+        focused: idx === geometries.length - 1,
+        zIndex: 100 + idx,
+      }));
+
+      return {
+        windows: [...otherWindows, ...newWindows],
+        nextZIndex: 100 + newWindows.length + 1
+      };
+    });
+  },
+  rebalanceWindows: (viewportW, viewportH) => {
+    const state = get();
+    const viewport = {
+      w: viewportW || (typeof window !== 'undefined' ? window.innerWidth : 1920),
+      h: viewportH || (typeof window !== 'undefined' ? window.innerHeight : 1080)
+    };
+    const { autoHideDock, dockPosition } = useSettingsStore.getState();
+    const usable = calculateUsableDesktopArea(viewport, { autoHideDock, dockPosition });
+    const rebalanced = rebalanceOffscreenWindows(state.windows, usable);
+    set({ windows: rebalanced });
+  }
 }));
 
 export interface PinnedItem {
@@ -722,7 +991,7 @@ interface SettingsState {
   theme: 'dark' | 'light' | 'auto';
   accentColor: string;
   terminalFontSize: number;
-  dockPosition: 'bottom' | 'left';
+  dockPosition: 'bottom' | 'left' | 'right' | 'top';
   showHiddenFiles: boolean;
   pollingInterval: number;
   wallpaper: string;
@@ -731,11 +1000,67 @@ interface SettingsState {
   autoHideDock: boolean;
   favorites: string[];
   pinnedDesktopItems: PinnedItem[];
+  pinnedApps: string[];
   pinToDesktop: (item: PinnedItem) => void;
   unpinFromDesktop: (id: string) => void;
   addFavorite: (path: string) => void;
   removeFavorite: (path: string) => void;
-  updateSettings: (newSettings: Partial<Omit<SettingsState, 'updateSettings' | 'addFavorite' | 'removeFavorite' | 'pinToDesktop' | 'unpinFromDesktop'>>) => void;
+  togglePinApp: (appId: string) => void;
+  setPinnedApps: (apps: string[]) => void;
+  hydrateFromBackend: (saved: any) => void;
+  updateSettings: (
+    newSettings: Partial<
+      Omit<
+        SettingsState,
+        | 'updateSettings'
+        | 'hydrateFromBackend'
+        | 'addFavorite'
+        | 'removeFavorite'
+        | 'pinToDesktop'
+        | 'unpinFromDesktop'
+        | 'togglePinApp'
+        | 'setPinnedApps'
+      >
+    >
+  ) => void;
+}
+
+const VALID_DOCK_POSITIONS = ['bottom', 'left', 'right', 'top'] as const;
+let localSettingsMutatedInSession = false;
+
+function buildBackendSettingsPayload(
+  state: Pick<
+    SettingsState,
+    | 'theme'
+    | 'accentColor'
+    | 'terminalFontSize'
+    | 'dockPosition'
+    | 'autoHideDock'
+    | 'desktopIconSize'
+    | 'autoFullScreen'
+    | 'pollingInterval'
+    | 'showHiddenFiles'
+    | 'wallpaper'
+    | 'favorites'
+    | 'pinnedApps'
+  >
+) {
+  return {
+    theme: state.theme,
+    accent_color: state.accentColor,
+    terminal_font_size: state.terminalFontSize,
+    terminal_color_scheme: 'catppuccin-mocha',
+    editor_font_size: 14,
+    dock_position: state.dockPosition,
+    auto_hide_dock: Boolean(state.autoHideDock),
+    desktop_icon_size: state.desktopIconSize || 'medium',
+    auto_full_screen: Boolean(state.autoFullScreen),
+    polling_interval_ms: (state.pollingInterval || 15) * 1000,
+    show_hidden_files: state.showHiddenFiles,
+    wallpaper: state.wallpaper,
+    favorites: state.favorites,
+    pinned_apps: state.pinnedApps,
+  };
 }
 
 export const useSettingsStore = create<SettingsState>()(
@@ -753,6 +1078,7 @@ export const useSettingsStore = create<SettingsState>()(
       autoHideDock: false,
       favorites: ['/', '/home', '/etc', '/var/log', '/tmp'],
       pinnedDesktopItems: [],
+      pinnedApps: [...DEFAULT_DAILY_USE_APPS],
       pinToDesktop: (item) => set((state) => ({
         pinnedDesktopItems: [...state.pinnedDesktopItems.filter(p => p.id !== item.id), item]
       })),
@@ -761,71 +1087,94 @@ export const useSettingsStore = create<SettingsState>()(
       })),
       addFavorite: (path) => set((state) => {
         const nextFavs = Array.from(new Set([...state.favorites, path]));
-        settingsSave({
-          theme: state.theme,
-          accent_color: state.accentColor,
-          terminal_font_size: state.terminalFontSize,
-          terminal_color_scheme: 'catppuccin-mocha',
-          editor_font_size: 14,
-          dock_position: state.dockPosition,
-          polling_interval_ms: (state.pollingInterval || 15) * 1000,
-          show_hidden_files: state.showHiddenFiles,
-          wallpaper: state.wallpaper,
-          favorites: nextFavs,
-        }).catch(() => {});
+        const next = { ...state, favorites: nextFavs };
+        settingsSave(buildBackendSettingsPayload(next)).catch(() => {});
         return { favorites: nextFavs };
       }),
       removeFavorite: (path) => set((state) => {
         const nextFavs = state.favorites.filter(p => p !== path);
-        settingsSave({
-          theme: state.theme,
-          accent_color: state.accentColor,
-          terminal_font_size: state.terminalFontSize,
-          terminal_color_scheme: 'catppuccin-mocha',
-          editor_font_size: 14,
-          dock_position: state.dockPosition,
-          polling_interval_ms: (state.pollingInterval || 15) * 1000,
-          show_hidden_files: state.showHiddenFiles,
-          wallpaper: state.wallpaper,
-          favorites: nextFavs,
-        }).catch(() => {});
+        const next = { ...state, favorites: nextFavs };
+        settingsSave(buildBackendSettingsPayload(next)).catch(() => {});
         return { favorites: nextFavs };
       }),
+      togglePinApp: (appId: string) => set((state) => {
+        const isPinned = state.pinnedApps.includes(appId);
+        const nextPinned = isPinned
+          ? state.pinnedApps.filter(id => id !== appId)
+          : [...state.pinnedApps, appId];
+        const validated = validatePinnedDockApps(nextPinned).pinned;
+        const next = { ...state, pinnedApps: validated };
+        settingsSave(buildBackendSettingsPayload(next)).catch(() => {});
+        return { pinnedApps: validated };
+      }),
+      setPinnedApps: (apps: string[]) => set((state) => {
+        const validated = validatePinnedDockApps(apps).pinned;
+        const next = { ...state, pinnedApps: validated };
+        settingsSave(buildBackendSettingsPayload(next)).catch(() => {});
+        return { pinnedApps: validated };
+      }),
+      hydrateFromBackend: (saved) => {
+        if (!saved || typeof saved !== 'object') return;
+        set((state) => {
+          const canApplyPersistedLayout = saved._persisted !== false;
+          const nextDockPosition =
+            !localSettingsMutatedInSession &&
+            canApplyPersistedLayout &&
+            VALID_DOCK_POSITIONS.includes(saved.dock_position)
+              ? saved.dock_position
+              : state.dockPosition;
+          return {
+            theme: (saved.theme as any) || state.theme,
+            accentColor: saved.accent_color || state.accentColor,
+            terminalFontSize: saved.terminal_font_size || state.terminalFontSize,
+            dockPosition: nextDockPosition as any,
+            autoHideDock:
+              !localSettingsMutatedInSession &&
+              canApplyPersistedLayout &&
+              typeof saved.auto_hide_dock === 'boolean'
+                ? saved.auto_hide_dock
+                : state.autoHideDock,
+            desktopIconSize:
+              canApplyPersistedLayout &&
+              ['small', 'medium', 'large'].includes(saved.desktop_icon_size)
+                ? saved.desktop_icon_size
+                : state.desktopIconSize,
+            autoFullScreen:
+              canApplyPersistedLayout && typeof saved.auto_full_screen === 'boolean'
+                ? saved.auto_full_screen
+                : state.autoFullScreen,
+            showHiddenFiles:
+              saved.show_hidden_files !== undefined ? saved.show_hidden_files : state.showHiddenFiles,
+            pollingInterval: saved.polling_interval_ms
+              ? Math.round(saved.polling_interval_ms / 1000)
+              : state.pollingInterval,
+            wallpaper: saved.wallpaper || state.wallpaper,
+            favorites: saved.favorites || state.favorites,
+            pinnedApps:
+              saved.pinned_apps && Array.isArray(saved.pinned_apps)
+                ? validatePinnedDockApps(saved.pinned_apps).pinned
+                : state.pinnedApps,
+          };
+        });
+      },
       updateSettings: (newSettings) => set((state) => {
+        localSettingsMutatedInSession = true;
         const next = { ...state, ...newSettings };
-        settingsSave({
-          theme: next.theme,
-          accent_color: next.accentColor,
-          terminal_font_size: next.terminalFontSize,
-          terminal_color_scheme: 'catppuccin-mocha',
-          editor_font_size: 14,
-          dock_position: next.dockPosition,
-          polling_interval_ms: (next.pollingInterval || 15) * 1000,
-          show_hidden_files: next.showHiddenFiles,
-          wallpaper: next.wallpaper,
-          favorites: next.favorites,
-        }).catch(() => {});
+        if (!VALID_DOCK_POSITIONS.includes(next.dockPosition as any)) {
+          next.dockPosition = 'bottom';
+        }
+        const safePinned = next.pinnedApps ? validatePinnedDockApps(next.pinnedApps).pinned : state.pinnedApps;
+        next.pinnedApps = safePinned;
+        settingsSave(buildBackendSettingsPayload(next)).catch(() => {});
         return next;
       })
     }),
     {
       name: 'settings-storage',
       onRehydrateStorage: () => (state) => {
-        // Hydrate from .sshdesktop/settings.json if available
-        settingsGet().then((saved) => {
-          if (saved && state) {
-            state.updateSettings({
-              theme: (saved.theme as any) || state.theme,
-              accentColor: saved.accent_color || state.accentColor,
-              terminalFontSize: saved.terminal_font_size || state.terminalFontSize,
-              dockPosition: (saved.dock_position as any) || state.dockPosition,
-              showHiddenFiles: saved.show_hidden_files !== undefined ? saved.show_hidden_files : state.showHiddenFiles,
-              pollingInterval: saved.polling_interval_ms ? Math.round(saved.polling_interval_ms / 1000) : state.pollingInterval,
-              wallpaper: saved.wallpaper || state.wallpaper,
-              favorites: saved.favorites || state.favorites,
-            });
-          }
-        }).catch(() => {});
+        if (state && !VALID_DOCK_POSITIONS.includes(state.dockPosition)) {
+          state.dockPosition = 'bottom';
+        }
       }
     }
   )
@@ -833,23 +1182,77 @@ export const useSettingsStore = create<SettingsState>()(
 
 interface NotificationState {
   notifications: Notification[];
-  addNotification: (n: Omit<Notification, 'id' | 'timestamp' | 'read'>) => void;
+  dismissedToastIds: Set<string>;
+  isCenterOpen: boolean;
+  addNotification: (n: Omit<Notification, 'id' | 'timestamp' | 'read'> & { id?: string }) => string;
   markRead: (id: string) => void;
+  markAllRead: () => void;
+  dismissToast: (id: string) => void;
+  removeNotification: (id: string) => void;
   clearAll: () => void;
+  toggleNotificationCenter: (open?: boolean) => void;
 }
 
-export const useNotificationStore = create<NotificationState>((set) => ({
+export const useNotificationStore = create<NotificationState>((set, get) => ({
   notifications: [],
-  addNotification: (n) => set((state) => ({
-    notifications: [
-      { ...n, id: `notif-${Date.now()}`, timestamp: Date.now(), read: false },
-      ...state.notifications
-    ]
-  })),
+  dismissedToastIds: new Set<string>(),
+  isCenterOpen: false,
+  addNotification: (n) => {
+    const now = Date.now();
+    // Intelligent Enterprise Deduplication & Debounce:
+    // If an item with the same ID already exists in recent queue,
+    // or if an identical notification (same title, message, and type) arrived within 1500ms,
+    // ignore duplicate to prevent double alerts / double audio chimes.
+    const existing = get().notifications.find(
+      (item) =>
+        (Boolean(n.id) && item.id === n.id) ||
+        (item.title === n.title &&
+         item.message === n.message &&
+         item.type === n.type &&
+         now - item.timestamp < 1500)
+    );
+
+    if (existing) {
+      return existing.id;
+    }
+
+    const item = createNotification(n.title, n.message, n.type, {
+      id: n.id,
+      duration: n.duration,
+      actionLabel: n.actionLabel,
+      actionId: n.actionId,
+      source: n.source,
+    });
+    playAlertChime(item.type);
+
+    set((state) => ({
+      notifications: clampNotificationQueue([item, ...state.notifications])
+    }));
+    return item.id;
+  },
   markRead: (id) => set((state) => ({
     notifications: state.notifications.map(n => n.id === id ? { ...n, read: true } : n)
   })),
-  clearAll: () => set({ notifications: [] })
+  markAllRead: () => set((state) => ({
+    notifications: state.notifications.map(n => ({ ...n, read: true }))
+  })),
+  dismissToast: (id) => set((state) => {
+    const nextSet = new Set(state.dismissedToastIds);
+    nextSet.add(id);
+    return { dismissedToastIds: nextSet };
+  }),
+  removeNotification: (id) => set((state) => {
+    const nextSet = new Set(state.dismissedToastIds);
+    nextSet.delete(id);
+    return {
+      notifications: state.notifications.filter(n => n.id !== id),
+      dismissedToastIds: nextSet,
+    };
+  }),
+  clearAll: () => set({ notifications: [], dismissedToastIds: new Set<string>() }),
+  toggleNotificationCenter: (open) => set((state) => ({
+    isCenterOpen: typeof open === 'boolean' ? open : !state.isCenterOpen
+  })),
 }));
 
 export interface ServerTelemetry {

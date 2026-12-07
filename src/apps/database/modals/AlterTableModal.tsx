@@ -10,7 +10,9 @@ import {
   Table
 } from 'lucide-react';
 import { DbEngine, ColumnDefinition } from '../types';
+import { escapeSqlIdentifier, escapeSqlLiteral } from '../database-utils';
 import { dbExecuteOperation, dbExecuteQuery } from '../../../lib/tauri-bridge';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface AlterTableModalProps {
   isOpen: boolean;
@@ -66,9 +68,7 @@ export const AlterTableModal: React.FC<AlterTableModalProps> = ({
   const buildGeneratedSql = (): string => {
     const isMysql = ['mysql', 'mariadb'].includes(engine);
     const isMssql = engine === 'mssql';
-    const quote = isMysql ? '`' : isMssql ? '[' : '"';
-    const quoteEnd = isMysql ? '`' : isMssql ? ']' : '"';
-    const tblIdentifier = `${quote}${tableName}${quoteEnd}`;
+    const tblIdentifier = escapeSqlIdentifier(tableName, engine);
 
     if (activeTab === 'add_col') {
       const colName = newColName.trim() || 'new_column';
@@ -79,29 +79,29 @@ export const AlterTableModal: React.FC<AlterTableModalProps> = ({
       }
       const nullClause = newColNullable ? ' NULL' : ' NOT NULL';
       const defClause = newColDefault.trim() ? ` DEFAULT ${newColDefault.trim()}` : '';
-      return `ALTER TABLE ${tblIdentifier} ADD ${quote}${colName}${quoteEnd} ${newColType}${autoClause}${nullClause}${defClause};`;
+      return `ALTER TABLE ${tblIdentifier} ADD ${escapeSqlIdentifier(colName, engine)} ${newColType}${autoClause}${nullClause}${defClause};`;
     }
 
     if (activeTab === 'drop_col') {
-      return `ALTER TABLE ${tblIdentifier} DROP COLUMN ${quote}${targetDropCol || 'column_name'}${quoteEnd};`;
+      return `ALTER TABLE ${tblIdentifier} DROP COLUMN ${escapeSqlIdentifier(targetDropCol || 'column_name', engine)};`;
     }
 
     if (activeTab === 'rename') {
       const newTbl = newTableName.trim() || 'renamed_table';
       if (isMysql) {
-        return `RENAME TABLE ${tblIdentifier} TO ${quote}${newTbl}${quoteEnd};`;
+        return `RENAME TABLE ${tblIdentifier} TO ${escapeSqlIdentifier(newTbl, engine)};`;
       }
       if (isMssql) {
-        return `EXEC sp_rename '${tableName}', '${newTbl}';`;
+        return `EXEC sp_rename ${escapeSqlLiteral(tableName, 'mssql')}, ${escapeSqlLiteral(newTbl, 'mssql')};`;
       }
-      return `ALTER TABLE ${tblIdentifier} RENAME TO ${quote}${newTbl}${quoteEnd};`;
+      return `ALTER TABLE ${tblIdentifier} RENAME TO ${escapeSqlIdentifier(newTbl, engine)};`;
     }
 
     if (activeTab === 'index') {
       const idx = indexName.trim() || `idx_${tableName}`;
-      const cols = indexedCols.map(c => `${quote}${c}${quoteEnd}`).join(', ');
+      const cols = indexedCols.map(c => escapeSqlIdentifier(c, engine)).join(', ');
       const unique = isUniqueIndex ? 'UNIQUE ' : '';
-      return `CREATE ${unique}INDEX ${quote}${idx}${quoteEnd} ON ${tblIdentifier} (${cols || 'id'});`;
+      return `CREATE ${unique}INDEX ${escapeSqlIdentifier(idx, engine)} ON ${tblIdentifier} (${cols || escapeSqlIdentifier('id', engine)});`;
     }
 
     return '';
@@ -238,7 +238,7 @@ export const AlterTableModal: React.FC<AlterTableModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-md flex items-center justify-center p-4">
+    <PortalModal isOpen={isOpen} onClose={onClose}>
       <div className="bg-[#1e1e2e]/95 border border-white/10 rounded-2xl shadow-2xl w-full max-w-xl overflow-hidden flex flex-col max-h-[85vh] animate-in fade-in zoom-in duration-150">
         
         {/* Header */}
@@ -503,6 +503,6 @@ export const AlterTableModal: React.FC<AlterTableModalProps> = ({
         </div>
 
       </div>
-    </div>
+    </PortalModal>
   );
 };

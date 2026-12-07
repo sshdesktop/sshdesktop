@@ -2,7 +2,14 @@ import React, { useState } from 'react';
 import {
   X, Plus, Shield, AlertCircle, AlertTriangle, Check, Layers, Radio, Tag
 } from 'lucide-react';
-import { FirewallRuleItem, firewallAddRuleAdvanced, AddRuleRequest } from '../../../lib/tauri-bridge';
+import { 
+  FirewallRuleItem, 
+  firewallAddRuleAdvanced, 
+  firewallDeleteRuleAdvanced, 
+  AddRuleRequest 
+} from '../../../lib/tauri-bridge';
+import { validateFirewallPortOrService, validateIpOrCidr } from '../firewall-utils';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface AddRuleModalProps {
   connId: string;
@@ -57,8 +64,14 @@ export default function AddRuleModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!port.trim()) {
-      setError('Please enter a valid port or service name.');
+    const portVal = validateFirewallPortOrService(port.trim());
+    if (!portVal.valid) {
+      setError(portVal.error || 'Please enter a valid port or service name.');
+      return;
+    }
+    const ipVal = validateIpOrCidr(fromIp.trim());
+    if (!ipVal.valid) {
+      setError(ipVal.error || 'Invalid IP or CIDR.');
       return;
     }
 
@@ -76,6 +89,18 @@ export default function AddRuleModal({
         comment: comment.trim() || undefined,
       };
 
+      if (isEditing && initialRule) {
+        // Delete old rule first to prevent duplicate conflicting entries
+        await firewallDeleteRuleAdvanced(
+          connId,
+          initialRule.number,
+          initialRule.to_port,
+          initialRule.protocol,
+          backend,
+          initialRule.zone
+        );
+      }
+
       const res = await firewallAddRuleAdvanced(connId, payload);
       onSuccess(res || `Firewall rule ${action} ${port} saved successfully!`);
       onClose();
@@ -87,7 +112,7 @@ export default function AddRuleModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-150">
+    <PortalModal isOpen={true} onClose={onClose}>
       <div className="bg-[#181825]/95 border border-white/20 rounded-3xl max-w-lg w-full shadow-2xl p-6 space-y-5 max-h-[90vh] overflow-y-auto">
         {/* Header */}
         <div className="flex items-center justify-between pb-3 border-b border-white/10">
@@ -284,6 +309,6 @@ export default function AddRuleModal({
           </div>
         </form>
       </div>
-    </div>
+    </PortalModal>
   );
 }

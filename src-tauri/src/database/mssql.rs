@@ -6,7 +6,7 @@ use super::types::{
     ActiveDatabaseSession, BatchStatementResult, ColumnMeta, DatabaseConnectionConfig,
     DatabaseObject, DriverInstance, QueryResult, ServerCapabilities,
 };
-use super::serialization::split_sql_statements;
+use super::serialization::split_sql_statements_for_engine;
 
 pub async fn connect_mssql(
     effective_host: &str,
@@ -22,45 +22,30 @@ pub async fn connect_mssql(
     ));
     tiberius_cfg.database(&config.database);
 
-    // Set encryption according to config.use_ssl
+    // Set encryption according to config.use_ssl without silent cleartext downgrade
     if config.use_ssl {
         tiberius_cfg.encryption(tiberius::EncryptionLevel::Required);
-        tiberius_cfg.trust_cert();
+        if !config.ssl_verify {
+            tiberius_cfg.trust_cert();
+        }
     } else {
         tiberius_cfg.encryption(tiberius::EncryptionLevel::NotSupported);
     }
 
-    let tcp_addr = format!("{}:{}", effective_host, effective_port);
+    let host_part = if effective_host.contains(':') && !effective_host.starts_with('[') {
+        format!("[{}]", effective_host)
+    } else {
+        effective_host.to_string()
+    };
+    let tcp_addr = format!("{}:{}", host_part, effective_port);
     let tcp = TcpStream::connect(&tcp_addr)
         .await
         .map_err(|e| format!("SQL Server TCP connect error: {}", e))?;
     tcp.set_nodelay(true).map_err(|e| e.to_string())?;
 
-    let client_res = TiberiusClient::connect(tiberius_cfg.clone(), tcp.compat_write()).await;
-    let mut client = match client_res {
-        Ok(c) => c,
-        Err(e) => {
-            // Prelogin handshake fallback: toggle encryption mode in case of server-side mismatch
-            let mut alt_cfg = tiberius_cfg.clone();
-            if config.use_ssl {
-                alt_cfg.encryption(tiberius::EncryptionLevel::NotSupported);
-            } else {
-                alt_cfg.encryption(tiberius::EncryptionLevel::Required);
-                alt_cfg.trust_cert();
-            }
-            let alt_tcp = TcpStream::connect(&tcp_addr)
-                .await
-                .map_err(|te| format!("SQL Server TCP connect error: {}", te))?;
-            alt_tcp.set_nodelay(true).map_err(|te| te.to_string())?;
-            match TiberiusClient::connect(alt_cfg.clone(), alt_tcp.compat_write()).await {
-                Ok(c) => {
-                    tiberius_cfg = alt_cfg;
-                    c
-                }
-                Err(_) => return Err(format!("TDS handshake error: {}", e)),
-            }
-        }
-    };
+    let mut client = TiberiusClient::connect(tiberius_cfg.clone(), tcp.compat_write())
+        .await
+        .map_err(|e| format!("TDS handshake error: {}", e))?;
 
     let row = client
         .query("SELECT @@VERSION", &[])
@@ -73,6 +58,38 @@ pub async fn connect_mssql(
     let version_str = row
         .and_then(|r| r.get::<&str, _>(0).map(|s| s.to_string()))
         .unwrap_or_else(|| "Microsoft SQL Server".to_string());
+
+    // In read-only mode, verify whether SQL Server itself enforces read-only (READ_ONLY database
+    // or login without sysadmin/db_owner/db_datawriter/db_ddladmin roles) instead of relying solely
+    // on application-level SQL prefix filtering.
+    if config.read_only {
+        if let Ok(Some(perm_row)) = client
+            .query(
+                "SELECT CAST(DATABASEPROPERTYEX(DB_NAME(), 'Updateability') AS NVARCHAR(32)), \
+                 CAST(COALESCE(IS_SRVROLEMEMBER('sysadmin'), 0) AS INT), \
+                 CAST(COALESCE(IS_ROLEMEMBER('db_owner'), 0) AS INT), \
+                 CAST(COALESCE(IS_ROLEMEMBER('db_datawriter'), 0) AS INT), \
+                 CAST(COALESCE(IS_ROLEMEMBER('db_ddladmin'), 0) AS INT)",
+                &[],
+            )
+            .await
+            .map_err(|e| e.to_string())?
+            .into_row()
+            .await
+        {
+            let updateability = perm_row.get::<&str, _>(0).unwrap_or("READ_WRITE");
+            let write_roles = perm_row.get::<i32, _>(1).unwrap_or(0)
+                + perm_row.get::<i32, _>(2).unwrap_or(0)
+                + perm_row.get::<i32, _>(3).unwrap_or(0)
+                + perm_row.get::<i32, _>(4).unwrap_or(0);
+            if !updateability.eq_ignore_ascii_case("READ_ONLY") && write_roles > 0 {
+                return Err(format!(
+                    "MSSQL read-only mode requires a read-only database or a SQL principal without write roles (user '{}' has write/admin roles on a '{}' database). Connect with a db_datareader/DENY-write login.",
+                    config.username, updateability
+                ));
+            }
+        }
+    }
 
     let capabilities = ServerCapabilities {
         engine: "mssql".to_string(),
@@ -118,20 +135,76 @@ pub async fn execute_query_mssql(
         .await
         .map_err(|e| format!("MSSQL connect error: {}", e))?;
 
-    let statements = split_sql_statements(query);
+    let statements = split_sql_statements_for_engine(query, "mssql");
     let mut final_cols = Vec::new();
     let mut final_rows = Vec::new();
     let mut total_affected = 0u64;
     let mut batch_results = Vec::new();
+    let mut remaining_rows = limit;
+    let mut warnings = Vec::new();
 
     for stmt in &statements {
         let stmt_start = Instant::now();
-        let stream = client
-            .simple_query(stmt)
-            .await
-            .map_err(|e| format!("MSSQL query error: {}", e))?;
-
-        let rows = stream.into_first_result().await.unwrap_or_default();
+        let normalized = stmt.trim_start().to_ascii_uppercase();
+        let is_bounded_select = (normalized.starts_with("SELECT") || normalized.starts_with("WITH")) && !normalized.contains(" INTO ");
+        let is_mutation = !is_bounded_select
+            && !normalized.starts_with("EXEC")
+            && !normalized.starts_with("SHOW")
+            && !normalized.starts_with("DESCRIBE")
+            && !normalized.starts_with("EXPLAIN")
+            && !normalized.starts_with("VALUES");
+        if session.config.read_only && (is_mutation || !is_bounded_select) {
+            return Err("MSSQL read-only session permits only single-statement SELECT/WITH read queries without INTO or procedure execution.".into());
+        }
+        if is_mutation {
+            let result = client.execute(stmt, &[]).await
+                .map_err(|e| format!("MSSQL execution error: {}", e))?;
+            let affected = result.total();
+            total_affected = total_affected.saturating_add(affected);
+            if statements.len() > 1 {
+                warnings.push(format!("Statement affected {} rows.", affected));
+            }
+            batch_results.push(BatchStatementResult {
+                statement: stmt.to_string(),
+                columns: Vec::new(),
+                rows: Vec::new(),
+                affected_rows: affected,
+                last_insert_id: None,
+                execution_time_ms: stmt_start.elapsed().as_secs_f64() * 1000.0,
+                error: None,
+            });
+            continue;
+        }
+        if is_bounded_select {
+            let row_cap = remaining_rows.saturating_add(1);
+            client.simple_query(&format!("SET ROWCOUNT {}", row_cap))
+                .await.map_err(|e| format!("MSSQL row limit setup failed: {}", e))?
+                .into_first_result().await.map_err(|e| format!("MSSQL row limit setup failed: {}", e))?;
+        }
+        let query_res = async {
+            let stream = client
+                .simple_query(stmt)
+                .await
+                .map_err(|e| format!("MSSQL query error: {}", e))?;
+            stream
+                .into_first_result()
+                .await
+                .map_err(|e| format!("MSSQL result retrieval error: {}", e))
+        }
+        .await;
+        if is_bounded_select {
+            client.simple_query("SET ROWCOUNT 0").await
+                .map_err(|e| format!("MSSQL row limit reset failed: {}", e))?
+                .into_first_result().await.map_err(|e| format!("MSSQL row limit reset failed: {}", e))?;
+        }
+        let mut rows = query_res?;
+        if is_bounded_select {
+            if rows.len() > remaining_rows {
+                rows.truncate(remaining_rows);
+                warnings.push(format!("Statement result truncated to {} rows.", remaining_rows));
+            }
+            remaining_rows = remaining_rows.saturating_sub(rows.len());
+        }
         let mut cols_meta = Vec::new();
         let mut json_rows = Vec::new();
 
@@ -155,10 +228,28 @@ pub async fn execute_query_mssql(
                         extra: None,
                     });
                 }
-                let val = row
-                    .get::<&str, _>(col_idx)
-                    .map(|s| serde_json::Value::String(s.to_string()))
-                    .unwrap_or(serde_json::Value::Null);
+                let val = if let Ok(Some(v)) = row.try_get::<i64, _>(col_idx) {
+                    serde_json::json!(v)
+                } else if let Ok(Some(v)) = row.try_get::<i32, _>(col_idx) {
+                    serde_json::json!(v)
+                } else if let Ok(Some(v)) = row.try_get::<i16, _>(col_idx) {
+                    serde_json::json!(v)
+                } else if let Ok(Some(v)) = row.try_get::<u8, _>(col_idx) {
+                    serde_json::json!(v)
+                } else if let Ok(Some(v)) = row.try_get::<bool, _>(col_idx) {
+                    serde_json::json!(v)
+                } else if let Ok(Some(v)) = row.try_get::<f64, _>(col_idx) {
+                    serde_json::json!(v)
+                } else if let Ok(Some(v)) = row.try_get::<f32, _>(col_idx) {
+                    serde_json::json!(v)
+                } else if let Ok(Some(v)) = row.try_get::<&str, _>(col_idx) {
+                    serde_json::Value::String(v.to_string())
+                } else if let Ok(Some(v)) = row.try_get::<&[u8], _>(col_idx) {
+                    use base64::Engine;
+                    serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(v))
+                } else {
+                    serde_json::Value::Null
+                };
                 obj.insert(col_name, val);
             }
             json_rows.push(serde_json::Value::Object(obj));
@@ -189,7 +280,7 @@ pub async fn execute_query_mssql(
         execution_time_ms: start.elapsed().as_secs_f64() * 1000.0,
         command_type: "T-SQL".to_string(),
         server_version: Some(session.capabilities.server_version.clone()),
-        warnings: Vec::new(),
+        warnings,
         all_results: Some(batch_results),
     })
 }

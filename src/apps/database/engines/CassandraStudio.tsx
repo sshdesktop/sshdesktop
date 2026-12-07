@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { appAlert } from '../../../lib/app-dialog';
 import {
   Table,
   Play,
@@ -382,7 +383,7 @@ export const CassandraStudio: React.FC<CassandraStudioProps> = ({ profile, onDis
     if (!selectedTable) return;
     const pkCol = structureCols.find(c => c.isPrimaryKey) || structureCols[0];
     if (!pkCol) {
-      alert('Cannot delete row: no partition key defined.');
+      appAlert('Cannot delete row: no partition key defined.');
       return;
     }
     const val = row[pkCol.name];
@@ -391,7 +392,7 @@ export const CassandraStudio: React.FC<CassandraStudioProps> = ({ profile, onDis
       await dbExecuteQuery(profile.id, `DELETE FROM "${currentKeyspace}"."${selectedTable}" WHERE "${pkCol.name}" = ${whereVal};`);
       loadTableDataGrid(selectedTable);
     } catch (e: any) {
-      alert(`Delete Error: ${e?.message || e}`);
+      appAlert(`Delete Error: ${e?.message || e}`);
     }
   };
 
@@ -400,7 +401,7 @@ export const CassandraStudio: React.FC<CassandraStudioProps> = ({ profile, onDis
       await dbExecuteQuery(profile.id, `TRUNCATE "${currentKeyspace}"."${tbl}";`);
       loadTableDataGrid(tbl);
     } catch (e: any) {
-      alert(`Truncate Error: ${e?.message || e}`);
+      appAlert(`Truncate Error: ${e?.message || e}`);
     }
   };
 
@@ -410,7 +411,7 @@ export const CassandraStudio: React.FC<CassandraStudioProps> = ({ profile, onDis
       loadCassandraSchema();
       if (selectedTable === tbl) setSelectedTable(null);
     } catch (e: any) {
-      alert(`Drop Error: ${e?.message || e}`);
+      appAlert(`Drop Error: ${e?.message || e}`);
     }
   };
 
@@ -470,7 +471,7 @@ export const CassandraStudio: React.FC<CassandraStudioProps> = ({ profile, onDis
       setActiveTabId(newId);
       setActiveTab('editor');
     } catch (err: any) {
-      alert(`Failed to load definition for ${type} ${name}: ${err?.message || err}`);
+      appAlert(`Failed to load definition for ${type} ${name}: ${err?.message || err}`);
     }
   };
 

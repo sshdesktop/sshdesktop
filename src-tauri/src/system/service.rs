@@ -1,3 +1,14 @@
+fn valid_service_name(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && value.len() <= 256
+        && value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '@' | ':' | '-'))
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 use serde::{Deserialize, Serialize};
 use crate::AppState;
 use crate::ssh::exec::{run_cmd, run_cmd_priv};
@@ -20,16 +31,24 @@ pub async fn service_list(
     let (combined_out, code) = run_cmd(
         &state,
         &conn_id,
-        "systemctl daemon-reload 2>/dev/null; systemctl list-units --type=service --all --no-pager --plain 2>/dev/null; echo '---FILES---'; systemctl list-unit-files --type=service --all --no-pager --plain 2>/dev/null",
+        "systemctl list-units --type=service --all --no-pager --plain 2>&1 && printf '%s\\n' '---FILES---' && systemctl list-unit-files --type=service --all --no-pager --plain 2>&1",
     ).await;
 
-    if code == -1 && combined_out.is_empty() {
+    if code == -1 {
         return Err("No active SSH connection.".into());
     }
 
     // Check if systemctl is actually available
-    if combined_out.contains("command not found") || combined_out.contains("not found") {
+    if combined_out.contains("command not found") || combined_out.contains("systemctl: not found") {
         return Err("systemd not found on remote server. This feature requires a systemd-based Linux.".into());
+    }
+    if combined_out.contains("Failed to connect to bus")
+        || combined_out.contains("System has not been booted with systemd")
+    {
+        return Err(format!("Remote host is not running a usable systemd manager: {}", combined_out.trim()));
+    }
+    if code != 0 {
+        return Err(format!("Failed to list systemd services: {}", combined_out.trim()));
     }
 
     let mut parts_split = combined_out.split("---FILES---");
@@ -40,7 +59,8 @@ pub async fn service_list(
     for line in files_out.lines().skip(1) {
         let p: Vec<&str> = line.split_whitespace().collect();
         if p.len() >= 2 && p[0].ends_with(".service") {
-            let is_enabled = matches!(p[1], "enabled" | "enabled-runtime" | "static");
+            if !valid_service_name(p[0]) { continue; }
+            let is_enabled = matches!(p[1], "enabled" | "enabled-runtime");
             files_map.insert(p[0].to_string(), (is_enabled, p[1].to_string()));
         }
     }
@@ -63,9 +83,9 @@ pub async fn service_list(
         if p.first().copied() == Some("●") || p.first().copied() == Some("*") {
             p.remove(0);
         }
-        if p.len() >= 4 && p[0].ends_with(".service") {
-            let name        = p[0].to_string();
-            seen.insert(name.clone());
+        if p.len() >= 4 && p[0].ends_with(".service") && valid_service_name(p[0]) {
+            let name = p[0].to_string();
+            if !seen.insert(name.clone()) { continue; }
             let load_state  = p[1].to_string();
             let active_state = p[2].to_string();
             let sub_state   = p[3].to_string();
@@ -85,7 +105,7 @@ pub async fn service_list(
 
     // Include all installed service unit files from disk that are not yet loaded in systemd memory (e.g. newly installed packages)
     for (name, (is_enabled, state_str)) in &files_map {
-        if !seen.contains(name) && !name.contains("@.") && state_str != "alias" {
+        if !seen.contains(name) && valid_service_name(name) && !name.contains("@.") && state_str != "alias" {
             seen.insert(name.clone());
             let clean_desc = name.trim_end_matches(".service").to_string();
             list.push(ServiceInfo {
@@ -99,8 +119,14 @@ pub async fn service_list(
         }
     }
 
-    list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    list.sort_by(|a, b| {
+        a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
 
+    if list.len() > 20_000 {
+        return Err("Remote service listing exceeds the 20,000-unit safety limit.".into());
+    }
     if list.is_empty() {
         return Err("No services found. Ensure systemd is running on the remote server.".into());
     }
@@ -118,25 +144,45 @@ pub async fn service_action(
     // Validate action
     let safe_action = match action.as_str() {
         "start" | "stop" | "restart" | "reload" | "enable" | "disable"
-        | "mask" | "unmask" => action.as_str(),
-        _ => return Err(format!("Invalid service action: {}", action)),
+        | "mask" | "unmask" | "daemon-reload" | "kill" | "terminate" => action.as_str(),
+        _ => return Err("Invalid service action.".into()),
     };
 
-    // Validate service name (no shell metacharacters)
-    if name.chars().any(|c| matches!(c, '&' | ';' | '|' | '`' | '$' | '(' | ')' | '<' | '>')) {
+    if safe_action == "daemon-reload" {
+        let (stdout, code) = run_cmd_priv(
+            &state,
+            &conn_id,
+            "systemctl daemon-reload 2>&1",
+        ).await;
+        if code == -1 {
+            return Err("No active SSH connection.".into());
+        }
+        if code != 0 {
+            return Err(format!("systemctl daemon-reload failed: {}", stdout.trim()));
+        }
+        return Ok("systemctl daemon-reload completed".into());
+    }
+
+    if !valid_service_name(&name) {
         return Err("Invalid service name.".into());
     }
+    let service_arg = shell_quote(&name);
+    let cmd_str = match safe_action {
+        "kill" => format!("systemctl kill -s SIGKILL {} 2>&1", service_arg),
+        "terminate" => format!("systemctl kill -s SIGTERM {} 2>&1", service_arg),
+        _ => format!("systemctl {} {} 2>&1", safe_action, service_arg),
+    };
 
     let (stdout, code) = run_cmd_priv(
         &state,
         &conn_id,
-        &format!("systemctl {} {} 2>&1", safe_action, name),
+        &cmd_str,
     ).await;
 
     if code == -1 {
         return Err("No active SSH connection.".into());
     }
-    if code != 0 && !stdout.is_empty() {
+    if code != 0 {
         return Err(format!("systemctl {} {} failed: {}", safe_action, name, stdout.trim()));
     }
 
@@ -150,26 +196,28 @@ pub async fn service_status(
     conn_id: String,
     name: String,
 ) -> Result<String, String> {
-    if name.chars().any(|c| matches!(c, '&' | ';' | '|' | '`' | '$' | '(' | ')' | '<' | '>')) {
+    if !valid_service_name(&name) {
         return Err("Invalid service name.".into());
     }
+    let service_arg = shell_quote(&name);
 
     let (stdout, code) = run_cmd(
         &state,
         &conn_id,
-        &format!("systemctl status {} --no-pager 2>&1", name),
+        &format!("systemctl status {} --no-pager 2>&1", service_arg),
     ).await;
 
     if code == -1 {
         return Err("No active SSH connection.".into());
     }
 
-    // systemctl status returns exit 3 for inactive services — still valid output
-    if !stdout.is_empty() {
+    // systemctl status uses 3 for inactive/dead units; other non-zero
+    // statuses indicate an actual lookup or execution failure.
+    if code == 0 || code == 3 {
         return Ok(stdout);
     }
 
-    Err(format!("Could not get status for service '{}'", name))
+    Err(format!("Could not get status for service '{}': {}", name, stdout.trim()))
 }
 
 #[tauri::command]
@@ -179,23 +227,64 @@ pub async fn service_logs(
     name: String,
     lines: u32,
 ) -> Result<String, String> {
-    if name.chars().any(|c| matches!(c, '&' | ';' | '|' | '`' | '$' | '(' | ')' | '<' | '>')) {
+    if !valid_service_name(&name) {
         return Err("Invalid service name.".into());
     }
+    let safe_lines = lines.clamp(1, 1000);
+    let service_arg = shell_quote(&name);
 
     let (stdout, code) = run_cmd(
         &state,
         &conn_id,
-        &format!("journalctl -u {} -n {} --no-pager 2>&1", name, lines.min(1000)),
+        &format!("journalctl -u {} -n {} --no-pager 2>&1", service_arg, safe_lines),
     ).await;
 
     if code == -1 {
         return Err("No active SSH connection.".into());
     }
 
+    if code != 0 {
+        return Err(format!("Failed to read journal logs for service '{}': {}", name, stdout.trim()));
+    }
     if !stdout.is_empty() {
+        const MAX_LOG_BYTES: usize = 4 * 1024 * 1024;
+        if stdout.len() > MAX_LOG_BYTES {
+            return Err("Service log output exceeds the 4 MiB display limit; request fewer lines.".into());
+        }
         return Ok(stdout);
     }
 
     Err(format!("No journal logs found for service '{}'", name))
+}
+
+
+#[cfg(test)]
+mod service_validation_tests {
+    use super::*;
+
+    #[test]
+    fn service_names_reject_options_paths_and_controls() {
+        for bad in ["", "-evil.service", "../sshd.service", "sshd.service;id", "sshd.service\\n"] {
+            assert!(!valid_service_name(bad), "accepted unsafe service name: {:?}", bad);
+        }
+        assert!(valid_service_name("ssh.service"));
+        assert!(valid_service_name("user@100.service"));
+        assert!(valid_service_name("dbus-org.freedesktop.service"));
+    }
+
+    #[test]
+    fn service_names_enforce_byte_limit() {
+        assert!(!valid_service_name(&"a".repeat(257)));
+        assert!(valid_service_name(&"a".repeat(256)));
+    }
+
+    #[test]
+    fn shell_quote_escapes_single_quotes() {
+        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn shell_quote_keeps_input_as_one_argument() {
+        assert_eq!(shell_quote("ssh.service; id"), "'ssh.service; id'");
+    }
 }

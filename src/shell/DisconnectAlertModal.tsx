@@ -25,7 +25,8 @@ export default function DisconnectAlertModal() {
     returnToServersList, 
     activeConnectionId, 
     connectedServers,
-    connections 
+    connections,
+    isShuttingDown
   } = useConnectionStore();
 
   const [countdown, setCountdown] = useState<number>(8);
@@ -49,9 +50,21 @@ export default function DisconnectAlertModal() {
   const otherConnected = connections.filter(c => c.id !== targetServerId && connectedServers.has(c.id));
   const otherSaved = connections.filter(c => c.id !== targetServerId && !connectedServers.has(c.id));
 
+  const handleAutoReconnect = useCallback(async () => {
+    if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+      return;
+    }
+    try {
+      await reconnect(targetServerId || undefined);
+    } catch {
+      // Reconnect failed, reset countdown to 10s for next auto-retry if under limit
+      setCountdown(10);
+    }
+  }, [reconnect, targetServerId, reconnectAttempts]);
+
   // Auto-reconnect countdown timer (Stops strictly after MAX_RECONNECT_ATTEMPTS = 3)
   useEffect(() => {
-    if (!isDisconnected) {
+    if (!isDisconnected || isShuttingDown) {
       setCountdown(8);
       setIsAutoPaused(false);
       setProbeStatus('idle');
@@ -66,32 +79,21 @@ export default function DisconnectAlertModal() {
     }
 
     timerRef.current = setInterval(() => {
-      setCountdown(prev => {
-        if (prev <= 1) {
-          clearInterval(timerRef.current!);
-          handleAutoReconnect();
-          return 8;
-        }
-        return prev - 1;
-      });
+      setCountdown(prev => (prev <= 1 ? 0 : prev - 1));
     }, 1000);
 
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
     };
-  }, [isDisconnected, isReconnecting, isAutoPaused, reconnectAttempts]);
+  }, [isDisconnected, isShuttingDown, isReconnecting, isAutoPaused, reconnectAttempts]);
 
-  const handleAutoReconnect = useCallback(async () => {
-    if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-      return;
+  useEffect(() => {
+    if (isDisconnected && !isShuttingDown && !isReconnecting && !isAutoPaused && reconnectAttempts < MAX_RECONNECT_ATTEMPTS && countdown === 0) {
+      if (timerRef.current) clearInterval(timerRef.current);
+      setCountdown(8);
+      handleAutoReconnect();
     }
-    try {
-      await reconnect(targetServerId || undefined);
-    } catch {
-      // Reconnect failed, reset countdown to 10s for next auto-retry if under limit
-      setCountdown(10);
-    }
-  }, [reconnect, targetServerId, reconnectAttempts]);
+  }, [countdown, isDisconnected, isShuttingDown, isReconnecting, isAutoPaused, reconnectAttempts, handleAutoReconnect]);
 
   const handleManualReconnect = useCallback(async () => {
     // If limit was reached, reset attempts so user gets another clean cycle of attempts on explicit manual retry
@@ -113,10 +115,16 @@ export default function DisconnectAlertModal() {
     try {
       const ok = await sshTestConnection({
         host: activeServer.host,
-        port: activeServer.port,
+        port: Number(activeServer.port) || 22,
         username: activeServer.username,
         name: activeServer.name,
+        password: activeServer.password,
+        private_key_path: (activeServer as any).privateKeyPath || (activeServer as any).private_key_path,
+        auth_method: activeServer.authMethod || (activeServer as any).auth_method,
+        keepalive_interval_sec: activeServer.keepalive_interval_sec,
+        proxy_jump: activeServer.proxy_jump,
         tags: activeServer.tags || [],
+        tcp_only: true,
       });
       setProbeStatus(ok ? 'reachable' : 'unreachable');
     } catch {
@@ -157,7 +165,7 @@ export default function DisconnectAlertModal() {
     returnToServersList();
   };
 
-  if (!isDisconnected) return null;
+  if (!isDisconnected || isShuttingDown) return null;
 
   return (
     <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/80 backdrop-blur-xl animate-in fade-in duration-200 select-none">

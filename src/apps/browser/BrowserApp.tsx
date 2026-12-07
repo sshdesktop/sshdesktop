@@ -4,7 +4,8 @@ import {
   ShieldCheck, Star, Plus, X, Search, Activity, Terminal, 
   Layers, Code2, Server, ExternalLink, ZoomIn, ZoomOut,
   AlertCircle, Check, Sparkles, ChevronDown, Radio, Bookmark as BookmarkIcon,
-  Laptop, Compass, Copy, ArrowUpRight, Zap, RefreshCw, FileText
+  Laptop, Monitor, Compass, Copy, ArrowUpRight, Zap, RefreshCw, FileText,
+  Clock, Download, Upload, Trash2, FolderPlus, MoreHorizontal
 } from 'lucide-react';
 import { BrowserTab, BrowserRoutingMode, BrowserBookmark, DevToolsPanel } from './types';
 import { useBrowserStore } from './browserStore';
@@ -19,16 +20,15 @@ import {
   focusBrowserWindow,
   sshStartSocks5,
   sshGetSocks5,
+  browserProxyFetch,
   isTauri
 } from '../../lib/tauri-bridge';
 import DiscoveredServicesBar from './components/DiscoveredServicesBar';
 import BrowserDevTools from './components/BrowserDevTools';
 import BrowserStartPage from './components/BrowserStartPage';
 import { 
-  normalizeTargetUrl 
+  normalizeTargetUrl
 } from './utils/sshHttpGateway';
-
-// Pure SOCKS5 Dynamic Proxy Mode (No curl dependencies)
 
 function formatBytes(bytes?: number): string {
   if (!bytes || bytes <= 0) return '0 B';
@@ -37,9 +37,6 @@ function formatBytes(bytes?: number): string {
   const i = Math.floor(Math.log(bytes) / Math.log(k));
   return `${parseFloat((bytes / Math.pow(k, i)).toFixed(1))} ${sizes[i]}`;
 }
-
-// YouTube/Google embed transformers removed: Browser uses direct SOCKS5 SSH proxy without iframe
-
 
 export default function BrowserApp() {
   const { connections, activeConnectionId } = useConnectionStore();
@@ -54,7 +51,8 @@ export default function BrowserApp() {
 
   const { 
     bookmarks, setBookmarks, addBookmark, removeBookmark, 
-    history, addHistoryItem,
+    exportBookmarksJson, importBookmarksJson,
+    history, addHistoryItem, deleteHistoryItem, clearHistory, exportHistoryJson,
     showBookmarksBar, setShowBookmarksBar,
     zoomLevel, setZoomLevel,
   } = useBrowserStore();
@@ -71,8 +69,8 @@ export default function BrowserApp() {
       isLoading: false,
       headers: {},
       networkMode: initialMode,
-      userBrowserMode: 'embedded',
       routingMode: initialMode === 'server' ? 'ssh-gateway' : 'direct',
+      viewMode: 'interactive',
       history: [],
       historyIndex: -1,
       isTunneled: false,
@@ -85,8 +83,53 @@ export default function BrowserApp() {
   const [tunnelStatusText, setTunnelStatusText] = useState<string | null>(null);
   const [copiedSocks, setCopiedSocks] = useState(false);
   const [copiedCurl, setCopiedCurl] = useState(false);
+  const [copiedUrl, setCopiedUrl] = useState(false);
+
+  // History & Bookmarks Modals
+  const [showHistoryModal, setShowHistoryModal] = useState(false);
+  const [historySearch, setHistorySearch] = useState('');
+  const [showBookmarksModal, setShowBookmarksModal] = useState(false);
+  const [bookmarksSearch, setBookmarksSearch] = useState('');
+  const [importStatus, setImportStatus] = useState<string | null>(null);
+
+  // Tab Context Menu
+  const [tabContextMenu, setTabContextMenu] = useState<{
+    tabId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  const urlInputRef = useRef<HTMLInputElement>(null);
+  const bookmarkFileInputRef = useRef<HTMLInputElement>(null);
 
   const activeTab = tabs.find(t => t.id === activeTabId) || tabs[0];
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  const prevConnIdRef = useRef<string | null | undefined>(activeConnectionId);
+
+  // Automatically enable SSH routing when an SSH connection becomes active
+  useEffect(() => {
+    const prev = prevConnIdRef.current;
+    prevConnIdRef.current = activeConnectionId;
+    if (!prev && activeConnectionId) {
+      setTabs(prevTabs => prevTabs.map(t => (
+        t.networkMode === 'user'
+          ? { ...t, networkMode: 'server', routingMode: 'ssh-gateway' }
+          : t
+      )));
+    }
+  }, [activeConnectionId]);
+
+  // Clean up native browser webviews on unmount
+  useEffect(() => {
+    return () => {
+      if (isTauri()) {
+        for (const tab of tabsRef.current) {
+          closeBrowserWindow(tab.id).catch(() => {});
+        }
+      }
+    };
+  }, []);
 
   // Sync url input with active tab displayUrl
   useEffect(() => {
@@ -147,8 +190,7 @@ export default function BrowserApp() {
   /**
    * Primary navigation function.
    * When networkMode is 'server' (SSH: ON):
-   * Routes ANY public URL or private IP through the connected SSH server via fetchViaSshGateway.
-   * The SSH server executes the request directly on its network interface and returns the response.
+   * Routes traffic through the connected SSH server via SOCKS5 proxy or HTTP gateway.
    */
   const navigateUrl = useCallback(async (
     targetInput: string, 
@@ -183,7 +225,7 @@ export default function BrowserApp() {
           latencyMs: undefined,
           bytesReceived: undefined,
           executedCommand: undefined,
-          userBrowserMode: 'embedded',
+          viewMode: 'interactive',
         };
       }));
       if (currentTabId === activeTabId) {
@@ -212,7 +254,6 @@ export default function BrowserApp() {
         historyIndex: newHistory.length - 1,
         networkMode: effectiveNetworkMode,
         routingMode: effectiveNetworkMode === 'server' ? 'ssh-gateway' : 'direct',
-        userBrowserMode: 'embedded',
       };
     }));
 
@@ -222,7 +263,6 @@ export default function BrowserApp() {
 
     // -------------------------------------------------------------
     // Branch 1: Server Network Mode (SSH: ON)
-    // Sends request through the remote SSH server to reach public URLs and IPs
     // -------------------------------------------------------------
     if (effectiveNetworkMode === 'server') {
       if (!activeConnectionId) {
@@ -240,50 +280,85 @@ export default function BrowserApp() {
         return;
       }
 
-      setTunnelStatusText(`Starting SOCKS5 proxy & routing ${resolvedUrl} via SSH server...`);
+      setTunnelStatusText(`Starting SSH tunnel & routing ${resolvedUrl} via SSH server...`);
 
-      // 1. Start or resolve active SSH Dynamic SOCKS5 Proxy
+      // 1. Start or resolve active SSH Dynamic SOCKS5 Proxy (required for Desktop WebView2, optional for Web Mode HTTP gateway)
       let socksPort = 1080;
       try {
         socksPort = await sshStartSocks5(activeConnectionId, 1080);
       } catch (e: any) {
         const errorMsg = e?.message || String(e);
         console.warn('[BrowserApp] SOCKS5 proxy start notice:', errorMsg);
+        if (isTauri()) {
+          setTabs(prev => prev.map(t => {
+            if (t.id !== currentTabId) return t;
+            return {
+              ...t,
+              isLoading: false,
+              statusCode: 502,
+              statusText: 'Proxy Failed',
+              error: `Failed to initialize SSH SOCKS5 proxy: ${errorMsg}. Please ensure your SSH connection is active.`,
+              isTunneled: false,
+            };
+          }));
+          return;
+        }
+      }
+
+      if (isTauri()) {
+        // Desktop Mode: Open in Native Window via SOCKS5
+        openBrowserWindow(
+          resolvedUrl,
+          resolvedUrl,
+          `socks5://127.0.0.1:${socksPort}`,
+          currentTabId
+        ).catch(() => openExternalUrl(resolvedUrl, activeConnectionId, true));
+
         setTabs(prev => prev.map(t => {
           if (t.id !== currentTabId) return t;
           return {
             ...t,
+            url: resolvedUrl,
+            displayUrl: resolvedUrl,
+            title: resolvedUrl,
             isLoading: false,
-            statusCode: 502,
-            statusText: 'Proxy Failed',
-            error: `Failed to initialize SSH SOCKS5 proxy: ${errorMsg}. Please ensure your SSH connection is active.`,
-            isTunneled: false,
+            statusCode: 200,
+            statusText: 'Opened in Native Window',
+            socks5Port: socksPort,
+            isTunneled: true,
+            routingMode: 'ssh-gateway',
+            viewMode: 'interactive',
+            error: null,
+            htmlContent: undefined,
+            jsonContent: undefined,
+            textContent: undefined,
           };
         }));
-        return;
-      }
+      } else {
+        // Web Mode: Open in New Browser Tab
+        openExternalUrl(resolvedUrl, activeConnectionId, true);
 
-      // Pure SSH Dynamic SOCKS5 Proxy: routes all network traffic directly through SSH tunnel
-      setTabs(prev => prev.map(t => {
-        if (t.id !== currentTabId) return t;
-        return {
-          ...t,
-          url: resolvedUrl,
-          displayUrl: resolvedUrl,
-          title: resolvedUrl,
-          isLoading: false,
-          statusCode: 200,
-          statusText: 'SOCKS5 Active',
-          socks5Port: socksPort,
-          isTunneled: true,
-          routingMode: 'ssh-gateway',
-          viewMode: t.viewMode || 'interactive',
-          error: null,
-          htmlContent: undefined,
-          jsonContent: undefined,
-          textContent: undefined,
-        };
-      }));
+        setTabs(prev => prev.map(t => {
+          if (t.id !== currentTabId) return t;
+          return {
+            ...t,
+            url: resolvedUrl,
+            displayUrl: resolvedUrl,
+            title: resolvedUrl,
+            isLoading: false,
+            statusCode: 200,
+            statusText: 'Opened in New Browser Tab',
+            socks5Port: socksPort,
+            isTunneled: true,
+            routingMode: 'ssh-gateway',
+            viewMode: 'interactive',
+            error: null,
+            htmlContent: undefined,
+            jsonContent: undefined,
+            textContent: undefined,
+          };
+        }));
+      }
 
       setTunnelStatusText(`SSH SOCKS5 Proxy active on 127.0.0.1:${socksPort} (Encrypted Tunnel)`);
 
@@ -293,42 +368,62 @@ export default function BrowserApp() {
         statusCode: 200,
         serverHost: serverHost,
       });
-
-      // In Tauri Desktop Mode: launch/focus native browser window with SOCKS5 proxy
-      if (isTauri()) {
-        openBrowserWindow(
-          resolvedUrl,
-          resolvedUrl,
-          `socks5://127.0.0.1:${socksPort}`,
-          currentTabId
-        ).catch(err => {
-          console.warn('[BrowserApp] Native browser window error:', err);
-          openExternalUrl(resolvedUrl, activeConnectionId, true);
-        });
-      }
     } else {
       // -------------------------------------------------------------
       // Branch 2: User Network Mode (SSH: OFF) - Direct Local PC
       // -------------------------------------------------------------
-      setTabs(prev => prev.map(t => {
-        if (t.id !== currentTabId) return t;
-        return {
-          ...t,
-          url: resolvedUrl,
-          displayUrl: resolvedUrl,
-          title: resolvedUrl,
-          isLoading: false,
-          statusCode: 200,
-          statusText: 'PC Direct',
-          error: null,
-          routingMode: 'direct',
-          viewMode: t.viewMode || 'interactive',
-          isTunneled: false,
-          htmlContent: undefined,
-          jsonContent: undefined,
-          textContent: undefined,
-        };
-      }));
+      if (isTauri()) {
+        // Desktop Mode: Open in Native Window (Direct)
+        openBrowserWindow(
+          resolvedUrl,
+          resolvedUrl,
+          undefined,
+          currentTabId
+        ).catch(() => openExternalUrl(resolvedUrl, activeConnectionId, false));
+
+        setTabs(prev => prev.map(t => {
+          if (t.id !== currentTabId) return t;
+          return {
+            ...t,
+            url: resolvedUrl,
+            displayUrl: resolvedUrl,
+            title: resolvedUrl,
+            isLoading: false,
+            statusCode: 200,
+            statusText: 'Opened in Native Window',
+            error: null,
+            routingMode: 'direct',
+            viewMode: 'interactive',
+            isTunneled: false,
+            htmlContent: undefined,
+            jsonContent: undefined,
+            textContent: undefined,
+          };
+        }));
+      } else {
+        // Web Mode: Open in New Browser Tab (Direct)
+        openExternalUrl(resolvedUrl, activeConnectionId, false);
+
+        setTabs(prev => prev.map(t => {
+          if (t.id !== currentTabId) return t;
+          return {
+            ...t,
+            url: resolvedUrl,
+            displayUrl: resolvedUrl,
+            title: resolvedUrl,
+            isLoading: false,
+            statusCode: 200,
+            statusText: 'Opened in New Browser Tab',
+            error: null,
+            routingMode: 'direct',
+            viewMode: 'interactive',
+            isTunneled: false,
+            htmlContent: undefined,
+            jsonContent: undefined,
+            textContent: undefined,
+          };
+        }));
+      }
 
       addHistoryItem({
         url: resolvedUrl,
@@ -336,23 +431,21 @@ export default function BrowserApp() {
         statusCode: 200,
         serverHost: 'PC Network',
       });
-
-      // In Tauri Desktop Mode: launch/focus native browser window directly
-      if (isTauri()) {
-        openBrowserWindow(
-          resolvedUrl,
-          resolvedUrl,
-          undefined,
-          currentTabId
-        ).catch(err => {
-          console.warn('[BrowserApp] Native browser window error:', err);
-          openExternalUrl(resolvedUrl, activeConnectionId, false);
-        });
-      }
     }
   }, [activeTabId, tabs, activeTab, activeConnectionId, serverHost, addHistoryItem]);
 
-// Iframe message listener removed: Browser uses direct SOCKS5 SSH proxy without iframe
+  // Listen for iframe navigation events triggered from sandboxed link clicks or form submissions
+  useEffect(() => {
+    const handleIframeNavMessage = (e: MessageEvent) => {
+      if (e.data?.type === 'sshdesktop-browser-navigate' && e.data?.url) {
+        navigateUrl(e.data.url, activeTabId);
+      } else if (e.data?.type === 'sshdesktop-browser-submit' && e.data?.url) {
+        navigateUrl(e.data.url, activeTabId, undefined, e.data.method, e.data.body);
+      }
+    };
+    window.addEventListener('message', handleIframeNavMessage);
+    return () => window.removeEventListener('message', handleIframeNavMessage);
+  }, [activeTabId, navigateUrl]);
 
   // Toggle SSH Network mode (Server Network vs User Network) on specific tab
   const handleToggleNetworkMode = async (tabId: string) => {
@@ -375,7 +468,7 @@ export default function BrowserApp() {
   };
 
   // Add new tab with clean Start Page
-  const handleAddNewTab = () => {
+  const handleAddNewTab = useCallback(() => {
     const newId = `tab-${Date.now()}`;
     const defaultMode: 'server' | 'user' = activeTab ? activeTab.networkMode : (activeConnectionId ? 'server' : 'user');
     const newTab: BrowserTab = {
@@ -387,8 +480,8 @@ export default function BrowserApp() {
       isLoading: false,
       headers: {},
       networkMode: defaultMode,
-      userBrowserMode: 'embedded',
       routingMode: defaultMode === 'server' ? 'ssh-gateway' : 'direct',
+      viewMode: 'interactive',
       history: [],
       historyIndex: -1,
       isTunneled: false,
@@ -398,10 +491,10 @@ export default function BrowserApp() {
     setTabs(prev => [...prev, newTab]);
     setActiveTabId(newId);
     setUrlInput('');
-  };
+  }, [activeTab, activeConnectionId]);
 
-  const handleCloseTab = (id: string, e: React.MouseEvent) => {
-    e.stopPropagation();
+  const handleCloseTab = useCallback((id: string, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
     if (tabs.length === 1) return;
     if (isTauri()) {
       closeBrowserWindow(id).catch(() => {});
@@ -412,6 +505,31 @@ export default function BrowserApp() {
       const nextTab = remaining[remaining.length - 1];
       setActiveTabId(nextTab.id);
     }
+  }, [tabs, activeTabId]);
+
+  const handleDuplicateTab = (id: string) => {
+    const target = tabs.find(t => t.id === id);
+    if (!target) return;
+    const newId = `tab-${Date.now()}`;
+    const dup: BrowserTab = {
+      ...target,
+      id: newId,
+      title: target.title ? `${target.title} (Copy)` : 'New Tab',
+    };
+    setTabs(prev => [...prev, dup]);
+    setActiveTabId(newId);
+    setTabContextMenu(null);
+  };
+
+  const handleCloseOtherTabs = (id: string) => {
+    if (isTauri()) {
+      for (const t of tabs) {
+        if (t.id !== id) closeBrowserWindow(t.id).catch(() => {});
+      }
+    }
+    setTabs(prev => prev.filter(t => t.id === id));
+    setActiveTabId(id);
+    setTabContextMenu(null);
   };
 
   const handleGoBack = () => {
@@ -435,7 +553,7 @@ export default function BrowserApp() {
     b => (activeTab.displayUrl && b.url === activeTab.displayUrl) || (activeTab.url && b.url === activeTab.url)
   );
 
-  const handleToggleBookmark = () => {
+  const handleToggleBookmark = useCallback(() => {
     if (!activeTab.displayUrl && !activeTab.url) return;
     let nextList: BrowserBookmark[];
     if (isCurrentBookmarked) {
@@ -458,10 +576,10 @@ export default function BrowserApp() {
       addBookmark(newBm);
     }
     persistBookmarksToServer(nextList);
-  };
+  }, [activeTab, bookmarks, isCurrentBookmarked, removeBookmark, addBookmark, persistBookmarksToServer]);
 
-  const handleRemoveBookmark = (id: string, e: React.MouseEvent) => {
-    e.stopPropagation();
+  const handleRemoveBookmark = (id: string, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
     const nextList = bookmarks.filter(b => b.id !== id);
     removeBookmark(id);
     persistBookmarksToServer(nextList);
@@ -475,45 +593,133 @@ export default function BrowserApp() {
   };
 
   // Toggle Inspect panel on active tab
-  const handleToggleDevTools = () => {
+  const handleToggleDevTools = useCallback(() => {
     setTabs(prev => prev.map(t => 
       t.id === activeTabId ? { ...t, devToolsOpen: !t.devToolsOpen } : t
     ));
-  };
+  }, [activeTabId]);
 
-  // Listen for global Ctrl+R or F5 dispatched to active browser app
+  // Comprehensive keyboard shortcut listener
   useEffect(() => {
-    const handleReloadEvent = () => {
-      if (activeTab && (activeTab.displayUrl || activeTab.url)) {
-        navigateUrl(activeTab.displayUrl || activeTab.url);
+    const handleKeyDown = (e: KeyboardEvent) => {
+      // Ctrl+T / Cmd+T: New Tab
+      if ((e.ctrlKey || e.metaKey) && (e.key === 't' || e.key === 'T')) {
+        e.preventDefault();
+        handleAddNewTab();
+        return;
+      }
+
+      // Ctrl+W / Cmd+W: Close Tab
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'w' || e.key === 'W')) {
+        e.preventDefault();
+        if (activeTabId) {
+          handleCloseTab(activeTabId);
+        }
+        return;
+      }
+
+      // Ctrl+L / Cmd+L: Focus Omnibox
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'l' || e.key === 'L')) {
+        e.preventDefault();
+        urlInputRef.current?.focus();
+        urlInputRef.current?.select();
+        return;
+      }
+
+      // Ctrl+D / Cmd+D: Bookmark Active Tab
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'd' || e.key === 'D')) {
+        e.preventDefault();
+        handleToggleBookmark();
+        return;
+      }
+
+      // Ctrl+R / Cmd+R or F5: Reload Active Tab
+      if (((e.ctrlKey || e.metaKey) && (e.key === 'r' || e.key === 'R')) || e.key === 'F5') {
+        e.preventDefault();
+        if (activeTab && (activeTab.displayUrl || activeTab.url)) {
+          navigateUrl(activeTab.displayUrl || activeTab.url);
+        }
+        return;
+      }
+
+      // F12 or Ctrl+Shift+I: Toggle DevTools
+      if (e.key === 'F12' || ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'i' || e.key === 'I'))) {
+        e.preventDefault();
+        handleToggleDevTools();
+        return;
+      }
+
+      // Ctrl+H / Cmd+H: Open History Modal
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'h' || e.key === 'H')) {
+        e.preventDefault();
+        setShowHistoryModal(prev => !prev);
+        return;
+      }
+
+      // Escape: Dismiss modals or menus
+      if (e.key === 'Escape') {
+        setShowHistoryModal(false);
+        setShowBookmarksModal(false);
+        setTabContextMenu(null);
+        return;
+      }
+
+      // Ctrl+1 to Ctrl+8: Quick Tab Jump
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key >= '1' && e.key <= '8') {
+        const idx = parseInt(e.key, 10) - 1;
+        if (tabs[idx]) {
+          e.preventDefault();
+          setActiveTabId(tabs[idx].id);
+        }
+        return;
+      }
+
+      // Ctrl+9: Jump to Last Tab
+      if ((e.ctrlKey || e.metaKey) && e.key === '9') {
+        e.preventDefault();
+        if (tabs.length > 0) {
+          setActiveTabId(tabs[tabs.length - 1].id);
+        }
+        return;
       }
     };
-    window.addEventListener('sshdesktop:browser-reload', handleReloadEvent);
-    return () => window.removeEventListener('sshdesktop:browser-reload', handleReloadEvent);
-  }, [activeTab, navigateUrl]);
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [tabs, activeTabId, activeTab, handleAddNewTab, handleCloseTab, handleToggleBookmark, handleToggleDevTools, navigateUrl]);
+
+  const filteredHistory = historySearch.trim()
+    ? history.filter(h => 
+        h.url.toLowerCase().includes(historySearch.toLowerCase()) || 
+        h.title.toLowerCase().includes(historySearch.toLowerCase())
+      )
+    : history;
+
+  const filteredBookmarks = bookmarksSearch.trim()
+    ? bookmarks.filter(b => 
+        b.url.toLowerCase().includes(bookmarksSearch.toLowerCase()) || 
+        b.title.toLowerCase().includes(bookmarksSearch.toLowerCase())
+      )
+    : bookmarks;
 
   return (
     <div 
       className="flex flex-col h-full w-full bg-[#1e1e2e] text-[#cdd6f4] select-none overflow-hidden font-sans browser-app"
-      onKeyDown={(e) => {
-        if ((e.ctrlKey || e.metaKey) && (e.key === 'r' || e.key === 'R') || e.key === 'F5') {
-          e.preventDefault();
-          e.stopPropagation();
-          if (activeTab && (activeTab.displayUrl || activeTab.url)) {
-            navigateUrl(activeTab.displayUrl || activeTab.url);
-          }
-        }
-      }}
+      onClick={() => setTabContextMenu(null)}
     >
       {/* Top Tabs Bar */}
       <div className="flex items-center justify-between px-2 pt-1.5 bg-[#181825] border-b border-white/[0.08] shrink-0">
         <div className="flex items-center space-x-1 overflow-x-auto no-scrollbar">
-          {tabs.map(tab => {
+          {tabs.map((tab, idx) => {
             const isActive = tab.id === activeTabId;
             return (
               <div
                 key={tab.id}
                 onClick={() => setActiveTabId(tab.id)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setTabContextMenu({ tabId: tab.id, x: e.clientX, y: e.clientY });
+                }}
                 className={`flex items-center space-x-2 px-3 py-1.5 rounded-t-xl text-xs transition-all cursor-pointer group max-w-[220px] border-t border-x ${
                   isActive
                     ? 'bg-[#1e1e2e] text-white border-white/10 font-medium shadow-sm'
@@ -532,7 +738,7 @@ export default function BrowserApp() {
                     className={`w-3.5 h-3.5 rounded-full flex items-center justify-center shrink-0 transition-transform active:scale-90 ${
                       tab.networkMode === 'server' ? 'text-emerald-400' : 'text-blue-400'
                     }`}
-                    title={tab.networkMode === 'server' ? 'SSH Server Network' : 'PC Direct Network'}
+                    title={tab.networkMode === 'server' ? 'SSH Server Network (Click to toggle)' : 'PC Direct Network (Click to toggle)'}
                   >
                     {tab.networkMode === 'server' ? (
                       <Server className="w-3 h-3" />
@@ -546,9 +752,10 @@ export default function BrowserApp() {
 
                 {tabs.length > 1 && (
                   <button
+                    type="button"
                     onClick={(e) => handleCloseTab(tab.id, e)}
-                    className="opacity-0 group-hover:opacity-100 hover:text-rose-400 p-0.5 rounded transition-opacity"
-                    title="Close tab"
+                    className="opacity-0 group-hover:opacity-100 hover:text-rose-400 p-0.5 rounded transition-opacity cursor-pointer"
+                    title="Close tab (Ctrl+W)"
                   >
                     <X className="w-3 h-3" />
                   </button>
@@ -558,11 +765,33 @@ export default function BrowserApp() {
           })}
 
           <button
+            type="button"
             onClick={handleAddNewTab}
-            className="p-1.5 rounded-lg text-gray-400 hover:text-white hover:bg-white/10 transition-colors"
-            title="New Tab"
+            className="p-1.5 rounded-lg text-gray-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+            title="New Tab (Ctrl+T)"
           >
             <Plus className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        {/* Top Right Quick Utilities */}
+        <div className="flex items-center space-x-1.5 text-xs pb-1">
+          <button
+            type="button"
+            onClick={() => setShowBookmarksModal(true)}
+            className="p-1.5 rounded-lg text-gray-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+            title="Bookmarks Manager"
+          >
+            <BookmarkIcon className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowHistoryModal(true)}
+            className="p-1.5 rounded-lg text-gray-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+            title="Browsing History (Ctrl+H)"
+          >
+            <Clock className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
@@ -571,22 +800,25 @@ export default function BrowserApp() {
       <div className="flex items-center space-x-2 px-3 py-2 bg-[#181825] border-b border-white/[0.08] shrink-0">
         <div className="flex items-center space-x-1 text-gray-400">
           <button
+            type="button"
             onClick={handleGoBack}
             disabled={activeTab.historyIndex <= 0}
             className="p-1.5 rounded-lg hover:bg-white/10 hover:text-white disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-gray-400 cursor-pointer transition-colors"
-            title="Back"
+            title="Back (Alt+Left)"
           >
             <ArrowLeft className="w-4 h-4" />
           </button>
           <button
+            type="button"
             onClick={handleGoForward}
             disabled={activeTab.historyIndex >= activeTab.history.length - 1}
             className="p-1.5 rounded-lg hover:bg-white/10 hover:text-white disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-gray-400 cursor-pointer transition-colors"
-            title="Forward"
+            title="Forward (Alt+Right)"
           >
             <ArrowRight className="w-4 h-4" />
           </button>
           <button
+            type="button"
             onClick={() => {
               if (activeTab.displayUrl || activeTab.url) {
                 navigateUrl(activeTab.displayUrl || activeTab.url);
@@ -598,6 +830,7 @@ export default function BrowserApp() {
             <RotateCw className={`w-4 h-4 ${activeTab.isLoading ? 'animate-spin text-blue-400' : ''}`} />
           </button>
           <button
+            type="button"
             onClick={() => navigateUrl('')}
             className="p-1.5 rounded-lg hover:bg-white/10 hover:text-white cursor-pointer transition-colors"
             title="Home (Start Page)"
@@ -617,7 +850,7 @@ export default function BrowserApp() {
           }`}
           title={
             activeTab.networkMode === 'server'
-              ? 'SSH: ON (Server Network): All requests sent to remote SSH server to reach public URLs and private IPs. Click to switch to PC Network.'
+              ? 'SSH: ON (Server Network): All requests sent to remote SSH server. Click to switch to PC Network.'
               : 'SSH: OFF (PC Network): Direct local PC browsing. Click to route via SSH server.'
           }
         >
@@ -663,6 +896,7 @@ export default function BrowserApp() {
 
           {/* URL Input Bar */}
           <input
+            ref={urlInputRef}
             type="text"
             value={urlInput}
             onChange={(e) => setUrlInput(e.target.value)}
@@ -671,7 +905,7 @@ export default function BrowserApp() {
                 navigateUrl(urlInput);
               }
             }}
-            placeholder="Type any public URL or IP (e.g. google.com, 192.168.1.1, 10.0.0.1, localhost:8080)..."
+            placeholder="Type any public URL or IP (e.g. localhost:8080, 192.168.1.1, google.com)..."
             className="flex-1 bg-transparent border-none text-xs text-white font-mono focus:outline-none placeholder-gray-500 select-all"
           />
 
@@ -720,6 +954,7 @@ export default function BrowserApp() {
           {/* Bookmark Star Button */}
           {Boolean(activeTab.displayUrl || activeTab.url) && (
             <button
+              type="button"
               onClick={handleToggleBookmark}
               className={`p-1 rounded-lg ml-1 transition-colors cursor-pointer ${
                 isCurrentBookmarked ? 'text-amber-400' : 'text-gray-400 hover:text-white'
@@ -727,7 +962,7 @@ export default function BrowserApp() {
               title={
                 isCurrentBookmarked
                   ? `Remove Bookmark (synced with ${userHome}/.sshdesktop)`
-                  : `Bookmark to ${userHome}/.sshdesktop`
+                  : `Bookmark to ${userHome}/.sshdesktop (Ctrl+D)`
               }
             >
               <Star className={`w-3.5 h-3.5 ${isCurrentBookmarked ? 'fill-amber-400' : ''}`} />
@@ -737,6 +972,7 @@ export default function BrowserApp() {
           {/* Open in Desktop PC Browser */}
           {Boolean(activeTab.displayUrl || activeTab.url) && (
             <button
+              type="button"
               onClick={() => {
                 if (isTauri()) {
                   const proxyArg = activeTab.networkMode === 'server' ? `socks5://127.0.0.1:${activeTab.socks5Port || 1080}` : undefined;
@@ -754,15 +990,37 @@ export default function BrowserApp() {
           )}
         </div>
 
+        {/* Launch Native Window / New Tab Action */}
+        {Boolean(activeTab.displayUrl || activeTab.url) && (
+          <button
+            type="button"
+            onClick={() => {
+              if (isTauri()) {
+                const proxyArg = activeTab.networkMode === 'server' ? `socks5://127.0.0.1:${activeTab.socks5Port || 1080}` : undefined;
+                openBrowserWindow(activeTab.displayUrl || activeTab.url, activeTab.title || activeTab.displayUrl || activeTab.url, proxyArg, activeTab.id)
+                  .catch(() => openExternalUrl(activeTab.displayUrl || activeTab.url, activeConnectionId, activeTab.networkMode === 'server'));
+              } else {
+                openExternalUrl(activeTab.displayUrl || activeTab.url, activeConnectionId, activeTab.networkMode === 'server');
+              }
+            }}
+            className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 border border-blue-500/30 transition-colors cursor-pointer"
+            title={isTauri() ? "Open or focus native desktop window" : "Open in new browser tab"}
+          >
+            {isTauri() ? <Laptop className="w-3.5 h-3.5" /> : <ExternalLink className="w-3.5 h-3.5" />}
+            <span>{isTauri() ? 'Native Window' : 'New Tab'}</span>
+          </button>
+        )}
+
         {/* Inspect / DevTools Toggle */}
         <button
+          type="button"
           onClick={handleToggleDevTools}
           className={`flex items-center space-x-1 px-2.5 py-1.5 rounded-xl text-xs transition-colors cursor-pointer border ${
             activeTab.devToolsOpen 
               ? 'bg-blue-600/30 text-blue-300 border-blue-500/40 shadow-sm' 
               : 'bg-white/5 hover:bg-white/10 text-gray-400 hover:text-white border-white/10'
           }`}
-          title="Inspect Network, Headers & SSH Response (DevTools)"
+          title="Inspect Network, Headers & SSH Response (F12 / DevTools)"
         >
           <Code2 className="w-3.5 h-3.5" />
           <span>Inspect</span>
@@ -787,6 +1045,7 @@ export default function BrowserApp() {
               <span className={`w-1.5 h-1.5 rounded-full ${bm.tag === 'dev' ? 'bg-emerald-400' : 'bg-blue-400'}`} />
               <span className="truncate max-w-[140px]">{bm.title}</span>
               <button
+                type="button"
                 onClick={(e) => handleRemoveBookmark(bm.id, e)}
                 className="opacity-0 group-hover:opacity-100 hover:text-rose-400 p-0.5 rounded transition-opacity"
                 title="Remove bookmark from server"
@@ -806,8 +1065,11 @@ export default function BrowserApp() {
         />
       )}
 
-      {/* Main Page Viewport - Active Tab Content */}
-      <div className="flex-1 w-full h-full relative overflow-hidden bg-[#1e1e2e]">
+      {/* Main Page Viewport - Active Tab Content with Zoom Level Applied */}
+      <div 
+        style={{ zoom: `${zoomLevel}%` }}
+        className="flex-1 w-full h-full relative overflow-hidden bg-[#1e1e2e]"
+      >
         {/* Loading overlay bar */}
         {activeTab.isLoading && (
           <div className="absolute top-0 left-0 right-0 h-0.5 bg-blue-500 animate-pulse z-20" />
@@ -849,6 +1111,7 @@ export default function BrowserApp() {
                   </p>
                   <div className="flex items-center space-x-3">
                     <button
+                      type="button"
                       onClick={() => navigateUrl(tab.displayUrl || tab.url, tab.id)}
                       className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-md transition-all cursor-pointer flex items-center space-x-1.5"
                     >
@@ -856,6 +1119,7 @@ export default function BrowserApp() {
                       <span>Retry Request</span>
                     </button>
                     <button
+                      type="button"
                       onClick={() => openExternalUrl(tab.displayUrl || tab.url, activeConnectionId, tab.networkMode === 'server')}
                       className="px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white text-xs font-semibold border border-white/10 transition-colors cursor-pointer flex items-center space-x-1.5"
                     >
@@ -864,6 +1128,7 @@ export default function BrowserApp() {
                     </button>
                     {tab.networkMode === 'server' && (
                       <button
+                        type="button"
                         onClick={() => handleToggleNetworkMode(tab.id)}
                         className="px-4 py-2 rounded-xl bg-emerald-600/30 hover:bg-emerald-600/50 text-emerald-300 text-xs font-semibold border border-emerald-500/30 transition-colors cursor-pointer"
                       >
@@ -871,6 +1136,7 @@ export default function BrowserApp() {
                       </button>
                     )}
                     <button
+                      type="button"
                       onClick={() => navigateUrl('', tab.id)}
                       className="px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 text-xs font-semibold border border-white/10 transition-colors cursor-pointer"
                     >
@@ -878,195 +1144,271 @@ export default function BrowserApp() {
                     </button>
                   </div>
                 </div>
-              ) : tab.networkMode === 'server' ? (
-                /* Server Network (SSH: ON): SOCKS5 Dynamic Proxy & Service Gateway (NO LIVE WEBVIEW / NO IFRAME) */
-                <div className="w-full h-full flex flex-col overflow-hidden bg-[#181825]">
-                  {/* Top SOCKS5 Tunnel Controller Bar */}
-                  <div className="p-4 bg-[#1e1e2e] border-b border-white/[0.08] flex flex-col sm:flex-row sm:items-center justify-between gap-3 shrink-0 shadow-lg">
-                    <div className="flex items-center space-x-3">
-                      <div className="w-10 h-10 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center shrink-0">
-                        <Radio className="w-5 h-5 text-emerald-400 animate-pulse" />
+              ) : (
+                /* Enterprise Web Station & Gateway Panel (Website opened externally, NO iframe in tab) */
+                <div className="w-full h-full flex flex-col overflow-y-auto bg-[#181825] select-text">
+                  {/* Top Gateway Command & Notification Header */}
+                  <div className="p-4 sm:p-5 bg-[#1e1e2e] border-b border-white/[0.08] flex flex-col lg:flex-row lg:items-center justify-between gap-4 shrink-0 shadow-lg">
+                    <div className="flex items-center space-x-3.5">
+                      <div className={`w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 shadow-inner ${
+                        isTauri() 
+                          ? 'bg-blue-500/15 border border-blue-500/30 text-blue-400' 
+                          : 'bg-emerald-500/15 border border-emerald-500/30 text-emerald-400'
+                      }`}>
+                        {isTauri() ? <Monitor className="w-6 h-6 animate-pulse" /> : <Globe className="w-6 h-6 animate-pulse" />}
                       </div>
                       <div className="min-w-0">
-                        <div className="flex items-center space-x-2">
-                          <span className="text-sm font-bold text-white truncate max-w-[280px] sm:max-w-md">{tab.title || tab.displayUrl || tab.url}</span>
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 shrink-0">
-                            SOCKS5 Active
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm sm:text-base font-bold text-white truncate max-w-md sm:max-w-xl">
+                            {tab.title || tab.displayUrl || tab.url}
+                          </span>
+                          <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border flex items-center space-x-1 shrink-0 ${
+                            isTauri()
+                              ? 'bg-blue-500/20 text-blue-300 border-blue-500/30'
+                              : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
+                          }`}>
+                            {isTauri() ? <Monitor className="w-3 h-3" /> : <Globe className="w-3 h-3" />}
+                            <span>{isTauri() ? 'Native Window Active' : 'Opened in New Tab'}</span>
                           </span>
                         </div>
-                        <div className="text-xs text-gray-400 font-mono flex items-center space-x-2 mt-0.5">
-                          <span className="text-emerald-400 font-semibold">127.0.0.1:{tab.socks5Port || 1080}</span>
+                        <div className="text-xs text-gray-400 font-mono flex flex-wrap items-center gap-2 mt-1">
+                          <span className="text-blue-300 truncate max-w-sm">{tab.displayUrl || tab.url}</span>
                           <span>•</span>
-                          <span className="truncate">Encrypted via {serverHost}</span>
+                          {tab.networkMode === 'server' ? (
+                            <span className="text-emerald-400 flex items-center space-x-1">
+                              <ShieldCheck className="w-3.5 h-3.5" />
+                              <span>SOCKS5 127.0.0.1:{tab.socks5Port || 1080} via {serverHost}</span>
+                            </span>
+                          ) : (
+                            <span className="text-cyan-400 flex items-center space-x-1">
+                              <Zap className="w-3.5 h-3.5" />
+                              <span>Direct Local PC Network</span>
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>
 
-                    {/* SOCKS5 Action Buttons */}
-                    <div className="flex items-center space-x-2 shrink-0">
-                      {isTauri() && (
+                    {/* Action Buttons */}
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {isTauri() ? (
                         <button
+                          type="button"
                           onClick={() => {
+                            const proxyArg = tab.networkMode === 'server' ? `socks5://127.0.0.1:${tab.socks5Port || 1080}` : undefined;
                             openBrowserWindow(
                               tab.displayUrl || tab.url,
                               tab.title || tab.displayUrl || tab.url,
-                              `socks5://127.0.0.1:${tab.socks5Port || 1080}`,
+                              proxyArg,
                               tab.id
-                            ).catch(() => openExternalUrl(tab.displayUrl || tab.url, activeConnectionId, true));
+                            ).catch(() => openExternalUrl(tab.displayUrl || tab.url, activeConnectionId, tab.networkMode === 'server'));
                           }}
-                          className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white text-xs font-semibold shadow-md shadow-blue-900/30 transition-all cursor-pointer flex items-center space-x-1.5"
-                          title="Open or focus native browser window"
+                          className="px-4 py-2 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white text-xs font-semibold shadow-md shadow-blue-900/30 transition-all cursor-pointer flex items-center space-x-2"
+                          title="Open or focus native OS browser window"
                         >
-                          <ExternalLink className="w-3.5 h-3.5" />
+                          <Monitor className="w-4 h-4" />
                           <span>Launch Native Window</span>
                         </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => openExternalUrl(tab.displayUrl || tab.url, activeConnectionId, tab.networkMode === 'server')}
+                          className="px-4 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white text-xs font-semibold shadow-md shadow-emerald-900/30 transition-all cursor-pointer flex items-center space-x-2"
+                          title="Open in new browser tab"
+                        >
+                          <ExternalLink className="w-4 h-4" />
+                          <span>Open in New Browser Tab</span>
+                        </button>
                       )}
+
                       <button
-                        onClick={() => openExternalUrl(tab.displayUrl || tab.url, activeConnectionId, true)}
-                        className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white text-xs font-semibold shadow-md shadow-emerald-900/30 transition-all cursor-pointer flex items-center space-x-1.5"
-                        title="Open in your default external browser"
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard.writeText(tab.displayUrl || tab.url);
+                          setCopiedUrl(true);
+                          setTimeout(() => setCopiedUrl(false), 2000);
+                        }}
+                        className="px-3.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white border border-white/10 text-xs font-medium transition-colors cursor-pointer flex items-center space-x-1.5"
+                        title="Copy target URL to clipboard"
                       >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        <span>Open in System Browser</span>
+                        {copiedUrl ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>{copiedUrl ? 'Copied' : 'Copy URL'}</span>
                       </button>
 
                       <button
-                        onClick={() => {
-                          navigator.clipboard.writeText(`socks5://127.0.0.1:${tab.socks5Port || 1080}`);
-                          setCopiedSocks(true);
-                          setTimeout(() => setCopiedSocks(false), 2000);
-                        }}
-                        className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white border border-white/10 text-xs font-mono transition-colors cursor-pointer flex items-center space-x-1.5"
-                        title="Copy SOCKS5 proxy connection string"
+                        type="button"
+                        onClick={() => handleToggleNetworkMode(tab.id)}
+                        className={`px-3.5 py-2 rounded-xl text-xs font-medium border transition-colors cursor-pointer flex items-center space-x-1.5 ${
+                          tab.networkMode === 'server'
+                            ? 'bg-purple-600/20 text-purple-300 border-purple-500/30 hover:bg-purple-600/30'
+                            : 'bg-white/5 text-gray-300 border-white/10 hover:bg-white/10'
+                        }`}
+                        title="Switch between SSH Server Proxy and Local PC Direct Network"
                       >
-                        {copiedSocks ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                        <span>{copiedSocks ? 'Copied' : `socks5://127.0.0.1:${tab.socks5Port || 1080}`}</span>
+                        <Radio className="w-3.5 h-3.5" />
+                        <span>{tab.networkMode === 'server' ? 'SSH: ON' : 'SSH: OFF'}</span>
                       </button>
 
                       <button
-                        onClick={() => {
-                          const curlCmd = `curl --socks5-hostname 127.0.0.1:${tab.socks5Port || 1080} "${tab.displayUrl || tab.url}"`;
-                          navigator.clipboard.writeText(curlCmd);
-                          setCopiedCurl(true);
-                          setTimeout(() => setCopiedCurl(false), 2000);
-                        }}
-                        className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white border border-white/10 text-xs font-mono transition-colors cursor-pointer flex items-center space-x-1.5"
-                        title="Copy cURL command with SOCKS5 proxy"
+                        type="button"
+                        onClick={() => navigateUrl('', tab.id)}
+                        className="px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-400 hover:text-white border border-white/10 text-xs font-medium transition-colors cursor-pointer"
+                        title="Return to Browser Start Page"
                       >
-                        {copiedCurl ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Terminal className="w-3.5 h-3.5" />}
-                        <span>{copiedCurl ? 'Copied cURL' : 'Copy cURL'}</span>
+                        <Home className="w-3.5 h-3.5" />
                       </button>
                     </div>
                   </div>
 
-                  {/* Main Content: SOCKS5 Service Gateway & Inspector */}
-                  <div className="flex-1 overflow-auto p-4 space-y-4">
-                    {/* Telemetry Metrics Bar */}
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                      <div className="p-3 rounded-2xl bg-[#1e1e2e] border border-white/10">
-                        <div className="text-[10px] text-gray-400 uppercase tracking-wider font-semibold">Tunnel Status</div>
-                        <div className="text-sm font-bold font-mono text-emerald-400 mt-1 flex items-center space-x-1.5">
-                          <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                          <span>{tab.statusText || 'SOCKS5 Active'}</span>
-                        </div>
-                      </div>
-
-                      <div className="p-3 rounded-2xl bg-[#1e1e2e] border border-white/10">
-                        <div className="text-[10px] text-gray-400 uppercase tracking-wider font-semibold">Roundtrip Latency</div>
-                        <div className="text-sm font-bold font-mono text-blue-400 mt-1 flex items-center space-x-1.5">
-                          <Zap className="w-3.5 h-3.5" />
-                          <span>{tab.latencyMs !== undefined ? `${tab.latencyMs}ms` : '< 10ms'}</span>
-                        </div>
-                      </div>
-
-                      <div className="p-3 rounded-2xl bg-[#1e1e2e] border border-white/10">
-                        <div className="text-[10px] text-gray-400 uppercase tracking-wider font-semibold">SOCKS5 Port</div>
-                        <div className="text-sm font-bold font-mono text-purple-400 mt-1 flex items-center space-x-1.5">
-                          <Server className="w-3.5 h-3.5" />
-                          <span>:{tab.socks5Port || 1080}</span>
-                        </div>
-                      </div>
-
-                      <div className="p-3 rounded-2xl bg-[#1e1e2e] border border-white/10">
-                        <div className="text-[10px] text-gray-400 uppercase tracking-wider font-semibold">Data Transferred</div>
-                        <div className="text-sm font-bold font-mono text-cyan-400 mt-1">
-                          {formatBytes(tab.bytesReceived || 0)}
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* SOCKS5 Setup & Browser Command Info Card */}
-                    <div className="p-5 rounded-2xl bg-gradient-to-r from-blue-900/20 via-indigo-900/20 to-purple-900/20 border border-blue-500/20 text-xs text-gray-300 space-y-3">
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center space-x-2 text-blue-400 font-semibold text-sm">
-                          <ShieldCheck className="w-5 h-5 text-emerald-400" />
-                          <span>SSH Dynamic SOCKS5 Proxy Active</span>
-                        </div>
-                        <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                          127.0.0.1:{tab.socks5Port || 1080}
+                  {/* Main Web Station Body */}
+                  <div className="flex-1 p-5 sm:p-6 space-y-5 max-w-6xl w-full mx-auto">
+                    {/* Status & Mode Information Banner */}
+                    <div className="p-4 sm:p-5 rounded-2xl bg-gradient-to-r from-blue-900/20 via-indigo-900/15 to-purple-900/20 border border-blue-500/20 space-y-2">
+                      <div className="flex items-center space-x-2 text-blue-300 font-semibold text-sm">
+                        <Sparkles className="w-4 h-4 text-amber-400" />
+                        <span>
+                          {isTauri() ? 'Native Desktop Window Active' : 'External Browser Tab Active'}
                         </span>
                       </div>
                       <p className="text-xs text-gray-300 leading-relaxed">
-                        All TCP and HTTP/HTTPS network traffic for this target is routed 100% encrypted through your remote SSH server (<strong>{serverHost}</strong>). You can open this target directly in your default system browser, or point any browser/CLI tool to the local SOCKS5 proxy endpoint.
+                        {isTauri()
+                          ? 'This target has been launched in an isolated Native OS Web Window. Modern websites block embedded iframes via CSP and X-Frame-Options headers; native window isolation guarantees 100% website functionality, cookie isolation, and hardware acceleration.'
+                          : 'This target has been opened in a new external browser tab. Direct tab navigation provides standard browsing performance and eliminates iframe sandboxing constraints.'}
                       </p>
-                      
-                      <div className="flex flex-wrap items-center gap-3 pt-2">
-                        {isTauri() && (
-                          <button
-                            onClick={() => {
-                              openBrowserWindow(
-                                tab.displayUrl || tab.url,
-                                tab.title || tab.displayUrl || tab.url,
-                                `socks5://127.0.0.1:${tab.socks5Port || 1080}`,
-                                tab.id
-                              ).catch(() => openExternalUrl(tab.displayUrl || tab.url, activeConnectionId, true));
-                            }}
-                            className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-md transition-all cursor-pointer flex items-center space-x-2"
-                          >
-                            <ExternalLink className="w-4 h-4" />
-                            <span>Launch Native Window</span>
-                          </button>
-                        )}
-                        <button
-                          onClick={() => openExternalUrl(tab.displayUrl || tab.url, activeConnectionId, true)}
-                          className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-md transition-all cursor-pointer flex items-center space-x-2"
-                        >
-                          <ExternalLink className="w-4 h-4" />
-                          <span>Open in System Browser</span>
-                        </button>
-                        
-                        <div className="flex items-center space-x-2 font-mono text-xs bg-black/40 px-3 py-2 rounded-xl border border-white/10">
-                          <span className="text-gray-400">Proxy:</span>
-                          <code className="text-emerald-300 font-bold select-all">
-                            socks5://127.0.0.1:{tab.socks5Port || 1080}
-                          </code>
+                    </div>
+
+                    {/* Telemetry Metrics Grid */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                      {/* Metric 1: Destination */}
+                      <div className="p-3.5 rounded-2xl bg-[#1e1e2e] border border-white/10">
+                        <div className="text-[10px] text-gray-400 uppercase tracking-wider font-semibold">Target Destination</div>
+                        <div className="text-xs font-bold font-mono text-blue-400 mt-1 truncate" title={tab.displayUrl || tab.url}>
+                          {tab.displayUrl || tab.url}
+                        </div>
+                        <div className="text-[10px] text-gray-500 font-mono mt-0.5">
+                          {(tab.displayUrl || tab.url).startsWith('https') ? 'HTTPS Secure' : 'HTTP Standard'}
+                        </div>
+                      </div>
+
+                      {/* Metric 2: Window Environment */}
+                      <div className="p-3.5 rounded-2xl bg-[#1e1e2e] border border-white/10">
+                        <div className="text-[10px] text-gray-400 uppercase tracking-wider font-semibold">Environment</div>
+                        <div className="text-xs font-bold text-white mt-1 flex items-center space-x-1.5">
+                          {isTauri() ? (
+                            <>
+                              <Monitor className="w-3.5 h-3.5 text-blue-400" />
+                              <span>Native OS Window</span>
+                            </>
+                          ) : (
+                            <>
+                              <Globe className="w-3.5 h-3.5 text-emerald-400" />
+                              <span>System Web Tab</span>
+                            </>
+                          )}
+                        </div>
+                        <div className="text-[10px] text-gray-500 font-mono mt-0.5">
+                          {isTauri() ? 'WebView2 / WebKit Multi-process' : 'Default PC Browser'}
+                        </div>
+                      </div>
+
+                      {/* Metric 3: Network Routing */}
+                      <div className="p-3.5 rounded-2xl bg-[#1e1e2e] border border-white/10">
+                        <div className="text-[10px] text-gray-400 uppercase tracking-wider font-semibold">Network Routing</div>
+                        <div className="text-xs font-bold font-mono text-emerald-400 mt-1 flex items-center space-x-1.5">
+                          {tab.networkMode === 'server' ? (
+                            <>
+                              <Radio className="w-3.5 h-3.5 text-emerald-400 animate-pulse" />
+                              <span>SOCKS5 :{tab.socks5Port || 1080}</span>
+                            </>
+                          ) : (
+                            <>
+                              <Zap className="w-3.5 h-3.5 text-cyan-400" />
+                              <span>Direct PC Network</span>
+                            </>
+                          )}
+                        </div>
+                        <div className="text-[10px] text-gray-500 font-mono mt-0.5 truncate">
+                          {tab.networkMode === 'server' ? `via ${serverHost}` : 'Bypass SSH Proxy'}
+                        </div>
+                      </div>
+
+                      {/* Metric 4: Status */}
+                      <div className="p-3.5 rounded-2xl bg-[#1e1e2e] border border-white/10">
+                        <div className="text-[10px] text-gray-400 uppercase tracking-wider font-semibold">Gateway Status</div>
+                        <div className="text-xs font-bold font-mono text-purple-400 mt-1 flex items-center space-x-1.5">
+                          <Check className="w-3.5 h-3.5 text-emerald-400" />
+                          <span>{tab.statusText || 'Active & Ready'}</span>
+                        </div>
+                        <div className="text-[10px] text-gray-500 font-mono mt-0.5">
+                          {tab.latencyMs !== undefined ? `${tab.latencyMs}ms latency` : 'Encrypted & Secure'}
                         </div>
                       </div>
                     </div>
 
-                    {/* Quick Command Guide */}
-                    <div className="p-4 rounded-2xl bg-[#11111b] border border-white/10 space-y-3 text-xs">
-                      <div className="flex items-center space-x-2 text-gray-300 font-semibold">
-                        <Terminal className="w-4 h-4 text-cyan-400" />
-                        <span>Quick Proxy Commands</span>
-                      </div>
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                        <div className="p-3 rounded-xl bg-[#181825] border border-white/5 space-y-1.5">
-                          <div className="text-[11px] text-gray-400 font-medium">cURL Command</div>
-                          <code className="block p-2 rounded-lg bg-black/50 text-[11px] font-mono text-emerald-300 select-all overflow-x-auto whitespace-pre">
-                            curl --socks5-hostname 127.0.0.1:{tab.socks5Port || 1080} "{tab.displayUrl || tab.url}"
-                          </code>
+                    {/* SOCKS5 CLI Commands & Proxy Helper (Server Network Mode) */}
+                    {tab.networkMode === 'server' && (
+                      <div className="p-4 rounded-2xl bg-[#11111b] border border-white/10 space-y-3 text-xs">
+                        <div className="flex items-center justify-between">
+                          <div className="flex items-center space-x-2 text-gray-200 font-semibold">
+                            <Terminal className="w-4 h-4 text-cyan-400" />
+                            <span>SSH Dynamic SOCKS5 Proxy Commands</span>
+                          </div>
+                          <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                            127.0.0.1:{tab.socks5Port || 1080}
+                          </span>
                         </div>
-                        <div className="p-3 rounded-xl bg-[#181825] border border-white/5 space-y-1.5">
-                          <div className="text-[11px] text-gray-400 font-medium">Chrome / Chromium with Proxy</div>
-                          <code className="block p-2 rounded-lg bg-black/50 text-[11px] font-mono text-blue-300 select-all overflow-x-auto whitespace-pre">
-                            chrome --proxy-server="socks5://127.0.0.1:{tab.socks5Port || 1080}" "{tab.displayUrl || tab.url}"
-                          </code>
-                        </div>
-                      </div>
-                    </div>
 
-                    {/* Response Body Inspector */}
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          {/* cURL Command Block */}
+                          <div className="p-3 rounded-xl bg-[#181825] border border-white/5 space-y-1.5">
+                            <div className="flex items-center justify-between text-[11px] text-gray-400">
+                              <span>cURL via SSH Proxy</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const cmd = `curl --socks5-hostname 127.0.0.1:${tab.socks5Port || 1080} "${tab.displayUrl || tab.url}"`;
+                                  navigator.clipboard.writeText(cmd);
+                                  setCopiedCurl(true);
+                                  setTimeout(() => setCopiedCurl(false), 2000);
+                                }}
+                                className="text-gray-400 hover:text-white transition-colors cursor-pointer flex items-center space-x-1"
+                              >
+                                {copiedCurl ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                                <span>{copiedCurl ? 'Copied' : 'Copy'}</span>
+                              </button>
+                            </div>
+                            <code className="block p-2 rounded-lg bg-black/50 text-[11px] font-mono text-emerald-300 select-all overflow-x-auto whitespace-pre">
+                              curl --socks5-hostname 127.0.0.1:{tab.socks5Port || 1080} "{tab.displayUrl || tab.url}"
+                            </code>
+                          </div>
+
+                          {/* Chrome / Chromium with Proxy */}
+                          <div className="p-3 rounded-xl bg-[#181825] border border-white/5 space-y-1.5">
+                            <div className="flex items-center justify-between text-[11px] text-gray-400">
+                              <span>Chrome / Edge CLI with Proxy</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const cmd = `chrome --proxy-server="socks5://127.0.0.1:${tab.socks5Port || 1080}" "${tab.displayUrl || tab.url}"`;
+                                  navigator.clipboard.writeText(cmd);
+                                  setCopiedSocks(true);
+                                  setTimeout(() => setCopiedSocks(false), 2000);
+                                }}
+                                className="text-gray-400 hover:text-white transition-colors cursor-pointer flex items-center space-x-1"
+                              >
+                                {copiedSocks ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                                <span>{copiedSocks ? 'Copied' : 'Copy'}</span>
+                              </button>
+                            </div>
+                            <code className="block p-2 rounded-lg bg-black/50 text-[11px] font-mono text-blue-300 select-all overflow-x-auto whitespace-pre">
+                              chrome --proxy-server="socks5://127.0.0.1:{tab.socks5Port || 1080}" "{tab.displayUrl || tab.url}"
+                            </code>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* JSON / Text Content Preview (if fetched via dev tools or inspect) */}
                     {tab.jsonContent !== undefined ? (
                       <div className="rounded-2xl bg-[#11111b] border border-white/10 p-4 font-mono text-xs text-emerald-300 overflow-auto">
                         <div className="flex items-center justify-between pb-2 mb-2 border-b border-white/10">
@@ -1075,6 +1417,7 @@ export default function BrowserApp() {
                             <span>JSON Response</span>
                           </span>
                           <button
+                            type="button"
                             onClick={() => navigator.clipboard.writeText(JSON.stringify(tab.jsonContent, null, 2))}
                             className="px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white border border-white/10 flex items-center space-x-1 cursor-pointer transition-colors"
                           >
@@ -1082,75 +1425,29 @@ export default function BrowserApp() {
                             <span>Copy JSON</span>
                           </button>
                         </div>
-                        <pre className="overflow-auto">{JSON.stringify(tab.jsonContent, null, 2)}</pre>
+                        <pre className="overflow-auto max-h-96">{JSON.stringify(tab.jsonContent, null, 2)}</pre>
                       </div>
-                    ) : tab.htmlContent || tab.textContent ? (
+                    ) : tab.textContent ? (
                       <div className="rounded-2xl bg-[#11111b] border border-white/10 p-4 font-mono text-xs text-gray-200 overflow-auto">
                         <div className="flex items-center justify-between pb-2 mb-2 border-b border-white/10">
                           <span className="text-cyan-400 font-semibold flex items-center space-x-1.5">
                             <FileText className="w-4 h-4" />
-                            <span>Response Preview ({tab.contentType || 'text/html'})</span>
+                            <span>Response Preview</span>
                           </span>
                           <button
-                            onClick={() => navigator.clipboard.writeText(tab.htmlContent || tab.textContent || '')}
+                            type="button"
+                            onClick={() => navigator.clipboard.writeText(tab.textContent || '')}
                             className="px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white border border-white/10 flex items-center space-x-1 cursor-pointer transition-colors"
                           >
                             <Copy className="w-3.5 h-3.5" />
                             <span>Copy Content</span>
                           </button>
                         </div>
-                        <pre className="overflow-auto whitespace-pre-wrap leading-relaxed">
-                          {(tab.htmlContent || tab.textContent || '').slice(0, 10000)}
-                          {(tab.htmlContent || tab.textContent || '').length > 10000 ? '\n\n... [Content truncated for preview. Use Open in System Browser to view full interactive page]' : ''}
+                        <pre className="overflow-auto whitespace-pre-wrap leading-relaxed max-h-96">
+                          {(tab.textContent || '').slice(0, 10000)}
                         </pre>
                       </div>
                     ) : null}
-                  </div>
-                </div>
-              ) : (
-                /* User Network Mode (SSH: OFF): Direct PC Browser Gateway (NO LIVE WEBVIEW) */
-                <div className="w-full h-full flex flex-col items-center justify-center p-8 bg-[#181825] text-center select-none">
-                  <div className="w-16 h-16 rounded-3xl bg-blue-600/15 border border-blue-500/30 text-blue-400 flex items-center justify-center mb-4 shadow-xl">
-                    <Globe className="w-8 h-8" />
-                  </div>
-                  <h3 className="text-lg font-bold text-white mb-1">Direct PC Network Mode</h3>
-                  <p className="text-xs text-gray-400 font-mono max-w-md mb-6 leading-relaxed">
-                    Target: <span className="text-blue-300">{tab.displayUrl || tab.url}</span>
-                    <br />
-                    Connecting directly from your local computer without SSH proxying.
-                  </p>
-                  <div className="flex items-center space-x-3">
-                    {isTauri() ? (
-                      <button
-                        onClick={() => {
-                          openBrowserWindow(
-                            tab.displayUrl || tab.url,
-                            tab.title || tab.displayUrl || tab.url,
-                            undefined,
-                            tab.id
-                          ).catch(() => openExternalUrl(tab.displayUrl || tab.url, activeConnectionId, false));
-                        }}
-                        className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-md transition-all cursor-pointer flex items-center space-x-1.5"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        <span>Launch Native Window</span>
-                      </button>
-                    ) : (
-                      <button
-                        onClick={() => openExternalUrl(tab.displayUrl || tab.url, activeConnectionId, false)}
-                        className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-md transition-all cursor-pointer flex items-center space-x-1.5"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        <span>Open in System Browser</span>
-                      </button>
-                    )}
-                    <button
-                      onClick={() => handleToggleNetworkMode(tab.id)}
-                      className="px-4 py-2 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/40 text-emerald-300 text-xs font-semibold border border-emerald-500/30 transition-colors cursor-pointer flex items-center space-x-1.5"
-                    >
-                      <Radio className="w-3.5 h-3.5" />
-                      <span>Switch to SSH SOCKS5 Proxy</span>
-                    </button>
                   </div>
                 </div>
               )}
@@ -1207,6 +1504,7 @@ export default function BrowserApp() {
 
           {Boolean(activeTab.displayUrl || activeTab.url) && (
             <button
+              type="button"
               onClick={() => openExternalUrl(activeTab.displayUrl || activeTab.url, activeConnectionId, activeTab.networkMode === 'server')}
               className="flex items-center space-x-1 text-blue-400 hover:text-blue-300 transition-colors cursor-pointer ml-1"
               title="Open current page in your PC desktop browser (Chrome/Edge)"
@@ -1228,6 +1526,7 @@ export default function BrowserApp() {
         {/* Zoom Controls */}
         <div className="flex items-center space-x-1.5">
           <button
+            type="button"
             onClick={() => setZoomLevel(zoomLevel - 10)}
             className="p-0.5 hover:text-white cursor-pointer"
             title="Zoom Out"
@@ -1236,6 +1535,7 @@ export default function BrowserApp() {
           </button>
           <span className="w-10 text-center">{zoomLevel}%</span>
           <button
+            type="button"
             onClick={() => setZoomLevel(zoomLevel + 10)}
             className="p-0.5 hover:text-white cursor-pointer"
             title="Zoom In"
@@ -1244,6 +1544,312 @@ export default function BrowserApp() {
           </button>
         </div>
       </div>
+
+      {/* Tab Context Menu */}
+      {tabContextMenu && (
+        <div 
+          style={{ top: tabContextMenu.y, left: tabContextMenu.x }}
+          className="fixed z-50 bg-[#1e1e2e] border border-white/15 rounded-xl shadow-2xl py-1 w-44 text-xs font-sans animate-in fade-in"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            onClick={() => handleDuplicateTab(tabContextMenu.tabId)}
+            className="w-full px-3 py-1.5 text-left text-gray-300 hover:text-white hover:bg-white/10 transition-colors flex items-center space-x-2"
+          >
+            <Copy className="w-3.5 h-3.5" />
+            <span>Duplicate Tab</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const target = tabs.find(t => t.id === tabContextMenu.tabId);
+              if (target && (target.displayUrl || target.url)) {
+                navigator.clipboard.writeText(target.displayUrl || target.url);
+              }
+              setTabContextMenu(null);
+            }}
+            className="w-full px-3 py-1.5 text-left text-gray-300 hover:text-white hover:bg-white/10 transition-colors flex items-center space-x-2"
+          >
+            <Copy className="w-3.5 h-3.5" />
+            <span>Copy URL</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handleCloseTab(tabContextMenu.tabId)}
+            className="w-full px-3 py-1.5 text-left text-gray-300 hover:text-rose-400 hover:bg-white/10 transition-colors flex items-center space-x-2"
+          >
+            <X className="w-3.5 h-3.5" />
+            <span>Close Tab</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handleCloseOtherTabs(tabContextMenu.tabId)}
+            className="w-full px-3 py-1.5 text-left text-gray-300 hover:text-rose-400 hover:bg-white/10 transition-colors flex items-center space-x-2 border-t border-white/5 mt-1 pt-1.5"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>Close Other Tabs</span>
+          </button>
+        </div>
+      )}
+
+      {/* Browsing History Modal */}
+      {showHistoryModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-md p-4 animate-in fade-in">
+          <div 
+            className="w-full max-w-xl bg-[#1e1e2e] border border-white/15 rounded-2xl shadow-2xl p-5 space-y-4 max-h-[80vh] flex flex-col font-sans"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-2 border-b border-white/10">
+              <div className="flex items-center space-x-2">
+                <Clock className="w-4 h-4 text-cyan-400" />
+                <span className="font-semibold text-sm text-gray-100">Browsing History</span>
+                <span className="text-xs text-gray-400 font-mono">({history.length} entries)</span>
+              </div>
+              <button 
+                type="button"
+                onClick={() => setShowHistoryModal(false)}
+                className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex items-center space-x-2">
+              <div className="flex-1 flex items-center bg-[#11111b] border border-white/10 rounded-xl px-3 py-1.5 focus-within:border-blue-500">
+                <Search className="w-3.5 h-3.5 text-gray-500 mr-2 shrink-0" />
+                <input
+                  type="text"
+                  value={historySearch}
+                  onChange={(e) => setHistorySearch(e.target.value)}
+                  placeholder="Search visited URLs or titles..."
+                  className="w-full bg-transparent text-xs text-gray-200 focus:outline-none placeholder-gray-500"
+                  autoFocus
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const json = exportHistoryJson();
+                  const blob = new Blob([json], { type: 'application/json' });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = `browser_history_${new Date().toISOString().slice(0, 10)}.json`;
+                  a.click();
+                  URL.revokeObjectURL(url);
+                }}
+                className="px-3 py-1.5 bg-white/5 hover:bg-white/10 text-gray-300 rounded-xl text-xs flex items-center space-x-1.5 border border-white/10 transition-colors"
+                title="Export history as JSON"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => clearHistory()}
+                className="px-3 py-1.5 bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 rounded-xl text-xs flex items-center space-x-1.5 border border-rose-500/30 transition-colors"
+                title="Clear all browsing history"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Clear All</span>
+              </button>
+            </div>
+
+            {/* History List */}
+            <div className="flex-1 overflow-y-auto space-y-1.5 max-h-96 pr-1">
+              {filteredHistory.length === 0 ? (
+                <div className="py-8 text-center text-xs text-gray-500">
+                  {historySearch ? 'No history matching your search.' : 'No browsing history recorded.'}
+                </div>
+              ) : (
+                filteredHistory.map((item) => (
+                  <div
+                    key={item.id}
+                    className="p-2.5 rounded-xl bg-[#14141e] hover:bg-white/5 border border-white/5 flex items-center justify-between group transition-colors"
+                  >
+                    <div 
+                      onClick={() => {
+                        navigateUrl(item.url);
+                        setShowHistoryModal(false);
+                      }}
+                      className="flex-1 min-w-0 cursor-pointer"
+                    >
+                      <div className="text-xs font-semibold text-gray-200 truncate group-hover:text-blue-400 transition-colors">
+                        {item.title || item.url}
+                      </div>
+                      <div className="text-[10px] font-mono text-gray-400 truncate flex items-center space-x-2 mt-0.5">
+                        <span className="text-cyan-400">{item.url}</span>
+                        <span>•</span>
+                        <span>{new Date(item.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                        <span>•</span>
+                        <span className="text-gray-500">{item.serverHost || 'Local'}</span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center space-x-1 pl-2">
+                      <button
+                        type="button"
+                        onClick={() => deleteHistoryItem(item.id)}
+                        className="opacity-0 group-hover:opacity-100 p-1 hover:text-rose-400 text-gray-500 transition-opacity"
+                        title="Remove from history"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Bookmarks Manager Modal */}
+      {showBookmarksModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-md p-4 animate-in fade-in">
+          <div 
+            className="w-full max-w-xl bg-[#1e1e2e] border border-white/15 rounded-2xl shadow-2xl p-5 space-y-4 max-h-[80vh] flex flex-col font-sans"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-2 border-b border-white/10">
+              <div className="flex items-center space-x-2">
+                <BookmarkIcon className="w-4 h-4 text-amber-400" />
+                <span className="font-semibold text-sm text-gray-100">Bookmarks Manager</span>
+                <span className="text-xs text-gray-400 font-mono">({bookmarks.length} saved)</span>
+              </div>
+              <button 
+                type="button"
+                onClick={() => setShowBookmarksModal(false)}
+                className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex items-center space-x-2">
+              <div className="flex-1 flex items-center bg-[#11111b] border border-white/10 rounded-xl px-3 py-1.5 focus-within:border-blue-500">
+                <Search className="w-3.5 h-3.5 text-gray-500 mr-2 shrink-0" />
+                <input
+                  type="text"
+                  value={bookmarksSearch}
+                  onChange={(e) => setBookmarksSearch(e.target.value)}
+                  placeholder="Filter bookmarks..."
+                  className="w-full bg-transparent text-xs text-gray-200 focus:outline-none placeholder-gray-500"
+                  autoFocus
+                />
+              </div>
+
+              {/* Import Bookmarks File */}
+              <input
+                ref={bookmarkFileInputRef}
+                type="file"
+                accept=".json"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (!file) return;
+                  const reader = new FileReader();
+                  reader.onload = (ev) => {
+                    try {
+                      const text = ev.target?.result as string;
+                      importBookmarksJson(text);
+                      persistBookmarksToServer(useBrowserStore.getState().bookmarks);
+                      setImportStatus('Bookmarks imported successfully!');
+                      setTimeout(() => setImportStatus(null), 3000);
+                    } catch (err: any) {
+                      setImportStatus(err?.message || 'Failed to import bookmarks');
+                      setTimeout(() => setImportStatus(null), 4000);
+                    }
+                  };
+                  reader.readAsText(file);
+                }}
+              />
+
+              <button
+                type="button"
+                onClick={() => bookmarkFileInputRef.current?.click()}
+                className="px-3 py-1.5 bg-white/5 hover:bg-white/10 text-gray-300 rounded-xl text-xs flex items-center space-x-1.5 border border-white/10 transition-colors"
+                title="Import bookmarks from JSON"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>Import</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const json = exportBookmarksJson();
+                  const blob = new Blob([json], { type: 'application/json' });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = `browser_bookmarks_${new Date().toISOString().slice(0, 10)}.json`;
+                  a.click();
+                  URL.revokeObjectURL(url);
+                }}
+                className="px-3 py-1.5 bg-white/5 hover:bg-white/10 text-gray-300 rounded-xl text-xs flex items-center space-x-1.5 border border-white/10 transition-colors"
+                title="Export bookmarks as JSON"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export</span>
+              </button>
+            </div>
+
+            {importStatus && (
+              <div className="text-xs text-blue-300 bg-blue-500/10 border border-blue-500/20 px-3 py-1.5 rounded-xl">
+                {importStatus}
+              </div>
+            )}
+
+            {/* Bookmarks List */}
+            <div className="flex-1 overflow-y-auto space-y-1.5 max-h-96 pr-1">
+              {filteredBookmarks.length === 0 ? (
+                <div className="py-8 text-center text-xs text-gray-500">
+                  {bookmarksSearch ? 'No bookmarks match your search.' : 'No saved bookmarks.'}
+                </div>
+              ) : (
+                filteredBookmarks.map((bm) => (
+                  <div
+                    key={bm.id}
+                    className="p-2.5 rounded-xl bg-[#14141e] hover:bg-white/5 border border-white/5 flex items-center justify-between group transition-colors"
+                  >
+                    <div 
+                      onClick={() => {
+                        navigateUrl(bm.url);
+                        setShowBookmarksModal(false);
+                      }}
+                      className="flex-1 min-w-0 cursor-pointer"
+                    >
+                      <div className="text-xs font-semibold text-gray-200 truncate group-hover:text-amber-300 transition-colors">
+                        {bm.title}
+                      </div>
+                      <div className="text-[10px] font-mono text-gray-400 truncate flex items-center space-x-2 mt-0.5">
+                        <span className="text-cyan-400">{bm.url}</span>
+                        <span>•</span>
+                        <span className="px-1.5 py-0.2 rounded bg-white/5 text-[9px] uppercase tracking-wider">{bm.tag}</span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center space-x-1 pl-2">
+                      <button
+                        type="button"
+                        onClick={(e) => handleRemoveBookmark(bm.id, e)}
+                        className="opacity-0 group-hover:opacity-100 p-1 hover:text-rose-400 text-gray-500 transition-opacity"
+                        title="Delete bookmark"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

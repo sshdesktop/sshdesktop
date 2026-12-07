@@ -1,6 +1,19 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
+use std::future::Future;
+
+async fn mongo_operation_timeout<T, E, F>(operation: &str, timeout_secs: u64, future: F) -> Result<T, String>
+where
+    F: Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    let timeout_secs = timeout_secs.clamp(3, 120);
+    tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), future)
+        .await
+        .map_err(|_| format!("MongoDB {} timed out after {} seconds.", operation, timeout_secs))?
+        .map_err(|e| format!("MongoDB {} failed: {}", operation, e))
+}
 use super::types::{
     ActiveDatabaseSession, BatchStatementResult, ColumnMeta, DatabaseConnectionConfig,
     DatabaseManager, DatabaseObject, DatabaseOperation, DriverInstance, OperationResult,
@@ -10,6 +23,7 @@ use super::serialization::split_sql_statements;
 
 #[inline]
 pub fn get_effective_mongo_db<'a>(db: &'a str) -> &'a str {
+
     let trimmed = db.trim();
     if trimmed.is_empty() {
         "admin"
@@ -18,12 +32,28 @@ pub fn get_effective_mongo_db<'a>(db: &'a str) -> &'a str {
     }
 }
 
+pub fn validate_mongo_name(value: &str, kind: &str) -> Result<(), String> {
+    if value.is_empty() || value != value.trim() || value.len() > 255
+        || value.chars().any(|c| c.is_control() || c == '\0')
+    {
+        return Err(format!("MongoDB {} must be 1–255 bytes, have no surrounding whitespace, and contain no control characters.", kind));
+    }
+    if kind.eq_ignore_ascii_case("database name")
+        && value.chars().any(|c| matches!(c, '/' | '\\' | '.' | '"' | '$' | '*' | '<' | '>' | ':' | '|' | '?'))
+    {
+        return Err("MongoDB database name contains a character that is not permitted by MongoDB.".into());
+    }
+    Ok(())
+}
+
 pub async fn connect_mongo(
     effective_host: &str,
     effective_port: u16,
     config: &DatabaseConnectionConfig,
 ) -> Result<(DriverInstance, ServerCapabilities), String> {
     let db_name = get_effective_mongo_db(&config.database).to_string();
+    validate_mongo_name(&db_name, "database name")?;
+    let timeout_secs = config.timeout_seconds.unwrap_or(8).clamp(3, 120);
 
     let has_auth = !config.username.trim().is_empty() && config.password.as_ref().map(|p| !p.is_empty()).unwrap_or(false);
     let auth = if has_auth {
@@ -42,7 +72,7 @@ pub async fn connect_mongo(
         }
     }
     if has_auth {
-        query_params.push(format!("authSource={}", db_name));
+        query_params.push(format!("authSource={}", urlencoding(&db_name)));
     }
 
     let query_str = if query_params.is_empty() {
@@ -51,13 +81,20 @@ pub async fn connect_mongo(
         format!("?{}", query_params.join("&"))
     };
 
-    let uri = format!("mongodb://{}{}:{}/{}{}", auth, effective_host, effective_port, db_name, query_str);
-    let mut client_options = mongodb::options::ClientOptions::parse(&uri)
-        .await
+    let host_part = if effective_host.contains(':') && !effective_host.starts_with('[') {
+        format!("[{}]", effective_host)
+    } else {
+        effective_host.to_string()
+    };
+
+    let uri = format!("mongodb://{}{}:{}/{}{}", auth, host_part, effective_port, urlencoding(&db_name), query_str);
+    let mut client_options = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs),
+        mongodb::options::ClientOptions::parse(&uri))
+        .await.map_err(|_| format!("MongoDB URI parsing timed out after {} seconds.", timeout_secs))?
         .map_err(|e| format!("MongoDB connection string error: {}", e))?;
 
-    client_options.server_selection_timeout = Some(std::time::Duration::from_secs(config.timeout_seconds.unwrap_or(8)));
-    client_options.connect_timeout = Some(std::time::Duration::from_secs(config.timeout_seconds.unwrap_or(8)));
+    client_options.server_selection_timeout = Some(std::time::Duration::from_secs(timeout_secs));
+    client_options.connect_timeout = Some(std::time::Duration::from_secs(timeout_secs));
 
     let client = mongodb::Client::with_options(client_options)
         .map_err(|e| format!("MongoDB client init error: {}", e))?;
@@ -65,22 +102,29 @@ pub async fn connect_mongo(
     // Ping to verify
     let db = client.database(&db_name);
     let ping_doc = mongodb::bson::doc! { "ping": 1 };
-    db.run_command(ping_doc, None)
-        .await
+    tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), db.run_command(ping_doc, None))
+        .await.map_err(|_| format!("MongoDB ping timed out after {} seconds.", timeout_secs))?
         .map_err(|e| format!("MongoDB ping failed: {}", e))?;
 
-    let build_info = db
-        .run_command(mongodb::bson::doc! { "buildInfo": 1 }, None)
-        .await
-        .ok();
+    let build_info = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs),
+        db.run_command(mongodb::bson::doc! { "buildInfo": 1 }, None))
+        .await.ok().and_then(Result::ok);
     let version_str = build_info
         .and_then(|d| d.get_str("version").ok().map(|s| s.to_string()))
         .unwrap_or_else(|| "MongoDB".to_string());
 
+    let hello_doc = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs),
+        db.run_command(mongodb::bson::doc! { "hello": 1 }, None))
+        .await.ok().and_then(Result::ok);
+    let supports_tx = hello_doc
+        .as_ref()
+        .map(|d| d.get_str("setName").is_ok() || d.get_str("msg").map(|m| m == "isdbgrid").unwrap_or(false))
+        .unwrap_or(false);
+
     let capabilities = ServerCapabilities {
         engine: "mongodb".to_string(),
         server_version: version_str,
-        supports_transactions: true,
+        supports_transactions: supports_tx,
         supports_schemas: false,
         supports_procedures: false,
         supports_functions: false,
@@ -100,7 +144,9 @@ pub async fn connect_mongo(
 
 pub fn bson_to_clean_json(bson: mongodb::bson::Bson) -> serde_json::Value {
     match bson {
-        mongodb::bson::Bson::Double(d) => serde_json::json!(d),
+        mongodb::bson::Bson::Double(d) => serde_json::Number::from_f64(d)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
         mongodb::bson::Bson::String(s) => serde_json::Value::String(s),
         mongodb::bson::Bson::Array(arr) => {
             serde_json::Value::Array(arr.into_iter().map(bson_to_clean_json).collect())
@@ -346,7 +392,7 @@ pub fn extract_paren_args(s: &str, method_name: &str) -> Result<String, String> 
         }
         i += 1;
     }
-    Ok(after.trim().trim_end_matches(')').trim().to_string())
+    Err(format!("Unclosed {}(...) argument list", method_name))
 }
 
 pub fn relax_to_strict_json(input: &str) -> String {
@@ -456,13 +502,16 @@ pub fn relax_to_strict_json(input: &str) -> String {
                 let quote = if i < n && (chars[i] == '"' || chars[i] == '\'') { let q = chars[i]; i += 1; q } else { ' ' };
                 let mut oid_str = String::new();
                 while i < n && chars[i] != quote && chars[i] != ')' {
+                    if chars[i] == '\\' && i + 1 < n {
+                        i += 1;
+                    }
                     oid_str.push(chars[i]);
                     i += 1;
                 }
                 if i < n && chars[i] == quote { i += 1; }
                 while i < n && chars[i] != ')' { i += 1; }
                 if i < n && chars[i] == ')' { i += 1; }
-                out.push_str(&format!("{{\"$oid\":\"{}\"}}", oid_str.trim()));
+                out.push_str(&format!("{{\"$oid\":{}}}", serde_json::to_string(oid_str.trim()).unwrap_or_else(|_| format!("\"{}\"", oid_str.trim()))));
                 continue;
             }
         }
@@ -476,13 +525,16 @@ pub fn relax_to_strict_json(input: &str) -> String {
                 let quote = if i < n && (chars[i] == '"' || chars[i] == '\'') { let q = chars[i]; i += 1; q } else { ' ' };
                 let mut date_str = String::new();
                 while i < n && chars[i] != quote && chars[i] != ')' {
+                    if chars[i] == '\\' && i + 1 < n {
+                        i += 1;
+                    }
                     date_str.push(chars[i]);
                     i += 1;
                 }
                 if i < n && chars[i] == quote { i += 1; }
                 while i < n && chars[i] != ')' { i += 1; }
                 if i < n && chars[i] == ')' { i += 1; }
-                out.push_str(&format!("{{\"$date\":\"{}\"}}", date_str.trim()));
+                out.push_str(&format!("{{\"$date\":{}}}", serde_json::to_string(date_str.trim()).unwrap_or_else(|_| format!("\"{}\"", date_str.trim()))));
                 continue;
             }
         }
@@ -508,9 +560,9 @@ pub fn relax_to_strict_json(input: &str) -> String {
                     i = j;
                     if d_str.trim().is_empty() {
                         let now = chrono::Utc::now().to_rfc3339();
-                        out.push_str(&format!("{{\"$date\":\"{}\"}}", now));
+                        out.push_str(&format!("{{\"$date\":{}}}", serde_json::to_string(&now).unwrap_or_else(|_| format!("\"{}\"", now))));
                     } else {
-                        out.push_str(&format!("{{\"$date\":\"{}\"}}", d_str.trim()));
+                        out.push_str(&format!("{{\"$date\":{}}}", serde_json::to_string(d_str.trim()).unwrap_or_else(|_| format!("\"{}\"", d_str.trim()))));
                     }
                     continue;
                 }
@@ -523,7 +575,10 @@ pub fn relax_to_strict_json(input: &str) -> String {
             if slice.to_ascii_lowercase().starts_with("numberint(")
                 || slice.to_ascii_lowercase().starts_with("numberlong(")
                 || slice.to_ascii_lowercase().starts_with("numberdecimal(") {
-                let open_paren = slice.find('(').unwrap();
+                let open_paren = match slice.find('(') {
+                    Some(p) => p,
+                    None => { out.push(c); i += 1; continue; }
+                };
                 let mut j = i + open_paren + 1;
                 while j < n && (chars[j] == ' ' || chars[j] == '\t') { j += 1; }
                 let quote = if j < n && (chars[j] == '"' || chars[j] == '\'') { let q = chars[j]; j += 1; q } else { ' ' };
@@ -789,17 +844,35 @@ pub async fn collect_mongo_cursor_results(
     limit: usize,
 ) -> Result<QueryResult, String> {
     use futures::StreamExt;
+    let limit = limit.clamp(1, 10_000);
     let mut rows = Vec::new();
     let mut key_order = Vec::new();
     let mut key_types: HashMap<String, String> = HashMap::new();
     let mut count = 0usize;
 
+    const MAX_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_RESULT_BYTES: usize = 12 * 1024 * 1024;
+    let mut result_bytes = 0usize;
     while let Some(doc_res) = cursor.next().await {
         if count >= limit {
             break;
         }
-        count += 1;
         let doc = doc_res.map_err(|e| format!("MongoDB cursor error: {}", e))?;
+        let bson_bytes = mongodb::bson::to_vec(&doc)
+            .map_err(|e| format!("Could not measure MongoDB document size: {}", e))?
+            .len();
+        if bson_bytes > MAX_DOCUMENT_BYTES {
+            return Err("MongoDB document exceeds the 8 MiB desktop display limit.".into());
+        }
+        let json_row = bson_to_clean_json(mongodb::bson::Bson::Document(doc.clone()));
+        let row_bytes = serde_json::to_vec(&json_row)
+            .map_err(|e| format!("Could not serialize MongoDB document: {}", e))?
+            .len();
+        result_bytes = result_bytes.saturating_add(row_bytes);
+        if result_bytes > MAX_RESULT_BYTES {
+            return Err("MongoDB query result exceeds the 12 MiB display limit; reduce the result limit or projection.".into());
+        }
+        count += 1;
         for (k, v) in &doc {
             if !key_types.contains_key(k) {
                 if k == "_id" {
@@ -824,7 +897,7 @@ pub async fn collect_mongo_cursor_results(
                 key_types.insert(k.clone(), t_name);
             }
         }
-        rows.push(bson_to_clean_json(mongodb::bson::Bson::Document(doc)));
+        rows.push(json_row);
     }
 
     let columns = if key_order.is_empty() {
@@ -883,7 +956,20 @@ pub fn unpack_mongo_command_result(
             let mut key_order = Vec::new();
             let mut key_types = HashMap::new();
 
+            if first_batch.len() > 10_000 {
+                return Err("MongoDB command returned more than 10,000 documents; narrow the command scope.".into());
+            }
+            let mut result_bytes = 0usize;
             for item in first_batch {
+                let item_bytes = mongodb::bson::to_vec(&mongodb::bson::doc! { "value": item.clone() })
+                    .map_err(|e| format!("Could not measure MongoDB command result: {}", e))?.len();
+                if item_bytes > 8 * 1024 * 1024 {
+                    return Err("MongoDB command result document exceeds the 8 MiB display limit.".into());
+                }
+                result_bytes = result_bytes.saturating_add(item_bytes);
+                if result_bytes > 12 * 1024 * 1024 {
+                    return Err("MongoDB command result exceeds the 12 MiB display limit.".into());
+                }
                 if let Some(item_doc) = item.as_document() {
                     for (k, v) in item_doc {
                         if !key_types.contains_key(k) {
@@ -962,8 +1048,18 @@ pub fn unpack_mongo_command_result(
 
     // Unpack databases array from listDatabases command
     if let Ok(db_arr) = doc.get_array("databases") {
+        if db_arr.len() > 10_000 {
+            return Err("MongoDB command returned more than 10,000 databases; narrow the command scope.".into());
+        }
         let mut rows = Vec::new();
+        let mut result_bytes = 0usize;
         for item in db_arr {
+            let item_bytes = mongodb::bson::to_vec(&mongodb::bson::doc! { "value": item.clone() })
+                .map_err(|e| format!("Could not measure MongoDB database result: {}", e))?.len();
+            result_bytes = result_bytes.saturating_add(item_bytes);
+            if result_bytes > 12 * 1024 * 1024 {
+                return Err("MongoDB database result exceeds the 12 MiB display limit.".into());
+            }
             if let Some(item_doc) = item.as_document() {
                 rows.push(bson_to_clean_json(mongodb::bson::Bson::Document(item_doc.clone())));
             } else {
@@ -1080,6 +1176,7 @@ pub async fn execute_mongodb_single_command(
     if trimmed_clean.to_lowercase().starts_with("use ") {
         let after_use = trimmed_clean[4..].trim().trim_end_matches(';').trim();
         let target_db = after_use.trim_matches(|c| c == '\'' || c == '"' || c == '`').trim();
+        validate_mongo_name(target_db, "database name")?;
         if target_db.is_empty() {
             return Err("Database name cannot be empty in 'use <db>'".to_string());
         }
@@ -1160,23 +1257,33 @@ pub async fn execute_mongodb_single_command(
     let upper = clean.to_uppercase();
     if upper.starts_with("SELECT ") {
         if let Some(from_pos) = upper.find(" FROM ") {
+            let projection = clean[..from_pos].trim();
+            if !projection.eq_ignore_ascii_case("SELECT *") {
+                return Err("MongoDB SQL-like syntax currently supports SELECT * only; use MongoDB find() for projections.".into());
+            }
             let after_from = clean[from_pos + 6..].trim();
             let tokens: Vec<&str> = after_from.split_whitespace().collect();
-            if !tokens.is_empty() {
-                let coll_name = tokens[0].trim_matches(|c| c == '`' || c == '\'' || c == '"' || c == ';');
-                let mut limit = limit_override as i64;
-                for (idx, tok) in tokens.iter().enumerate() {
-                    if tok.eq_ignore_ascii_case("LIMIT") && idx + 1 < tokens.len() {
-                        if let Ok(l) = tokens[idx + 1].trim_matches(';').parse::<i64>() {
-                            limit = l;
-                        }
-                    }
-                }
-                let coll = client.database(database_name).collection::<mongodb::bson::Document>(coll_name);
-                let find_opts = mongodb::options::FindOptions::builder().limit(Some(limit)).build();
-                let mut cursor = coll.find(None, find_opts).await.map_err(|e| format!("MongoDB error: {}", e))?;
-                return collect_mongo_cursor_results(&mut cursor, "MongoDB SQL Query", start, server_version, limit_override).await;
+            if tokens.is_empty() || tokens.len() > 3 {
+                return Err("Supported syntax: SELECT * FROM collection [LIMIT 1..10000].".into());
             }
+            let coll_name = tokens[0].trim_matches(|c| c == '`' || c == '\'' || c == '"' || c == ';');
+            validate_mongo_name(coll_name, "collection name")?;
+            let mut limit = limit_override.clamp(1, 10_000) as i64;
+            if tokens.len() > 1 {
+                if !tokens[1].eq_ignore_ascii_case("LIMIT") || tokens.len() != 3 {
+                    return Err("Unsupported SQL-like clause; only LIMIT is supported. Use MongoDB find() for filters and sorting.".into());
+                }
+                let parsed = tokens[2].trim_end_matches(';').parse::<i64>()
+                    .map_err(|_| "MongoDB SELECT LIMIT must be an integer.".to_string())?;
+                if parsed <= 0 {
+                    return Err("MongoDB SELECT LIMIT must be greater than zero.".into());
+                }
+                limit = parsed.clamp(1, 10_000);
+            }
+            let coll = client.database(database_name).collection::<mongodb::bson::Document>(coll_name);
+            let find_opts = mongodb::options::FindOptions::builder().limit(Some(limit)).build();
+            let mut cursor = coll.find(None, find_opts).await.map_err(|e| format!("MongoDB error: {}", e))?;
+            return collect_mongo_cursor_results(&mut cursor, "MongoDB SQL Query", start, server_version, limit as usize).await;
         }
     }
 
@@ -1202,6 +1309,7 @@ pub async fn execute_mongodb_single_command(
 
         // db.runCommand(doc)
         if after_db.starts_with("runCommand(") {
+            crate::store::audit::enforce_policy_permission("db_execute_operation")?;
             let inner = extract_paren_args(after_db, "runCommand")?;
             let doc_cmd = parse_relaxed_document(&inner)?;
             let db = client.database(database_name);
@@ -1211,6 +1319,7 @@ pub async fn execute_mongodb_single_command(
 
         // db.adminCommand(doc)
         if after_db.starts_with("adminCommand(") {
+            crate::store::audit::enforce_policy_permission("db_execute_operation")?;
             let inner = extract_paren_args(after_db, "adminCommand")?;
             let doc_cmd = parse_relaxed_document(&inner)?;
             let db = client.database("admin");
@@ -1220,12 +1329,17 @@ pub async fn execute_mongodb_single_command(
 
         // db.createCollection("name", options)
         if after_db.starts_with("createCollection(") {
+            crate::store::audit::enforce_policy_permission("db_execute_operation")?;
             let inner = extract_paren_args(after_db, "createCollection")?;
             let args = split_top_level_args(&inner);
             if args.is_empty() {
                 return Err("createCollection requires collection name, e.g. db.createCollection(\"name\")".to_string());
             }
+            if args.len() > 2 {
+                return Err("createCollection accepts only a collection name and optional options document.".into());
+            }
             let coll_name = args[0].trim().trim_matches(|c| c == '\'' || c == '"' || c == '`');
+            validate_mongo_name(coll_name, "collection name")?;
             let mut cmd = mongodb::bson::Document::new();
             cmd.insert("create", coll_name);
             if args.len() >= 2 && !args[1].trim().is_empty() {
@@ -1244,16 +1358,22 @@ pub async fn execute_mongodb_single_command(
 
         // db.createView("viewName", "viewOn", pipeline, options)
         if after_db.starts_with("createView(") {
+            crate::store::audit::enforce_policy_permission("db_execute_operation")?;
             let inner = extract_paren_args(after_db, "createView")?;
             let args = split_top_level_args(&inner);
-            if args.len() < 3 {
-                return Err("createView requires (viewName, viewOn, pipeline) arguments".to_string());
+            if args.len() < 3 || args.len() > 4 {
+                return Err("createView requires (viewName, viewOn, pipeline[, options]) arguments.".to_string());
             }
             let view_name = args[0].trim().trim_matches(|c| c == '\'' || c == '"' || c == '`');
             let view_on = args[1].trim().trim_matches(|c| c == '\'' || c == '"' || c == '`');
+            validate_mongo_name(view_name, "view name")?;
+            validate_mongo_name(view_on, "collection name")?;
             let pipeline_json = relax_to_strict_json(&args[2]);
             let pipeline_val: serde_json::Value = serde_json::from_str(&pipeline_json)
                 .map_err(|e| format!("Invalid createView pipeline: {}", e))?;
+            if pipeline_val.as_array().map(|v| v.is_empty() || v.len() > 100).unwrap_or(true) {
+                return Err("MongoDB createView pipeline must contain 1–100 stages.".into());
+            }
             let pipeline_bson = match json_to_bson_value(pipeline_val) {
                 mongodb::bson::Bson::Array(arr) => arr,
                 _ => return Err("createView pipeline must be an array of stages".to_string()),
@@ -1284,6 +1404,7 @@ pub async fn execute_mongodb_single_command(
                 return Err("validateCollection requires collection name, e.g. db.validateCollection(\"name\")".to_string());
             }
             let target_coll = args[0].trim().trim_matches(|c| c == '\'' || c == '"' || c == '`');
+            validate_mongo_name(target_coll, "collection name")?;
             let mut cmd = mongodb::bson::Document::new();
             cmd.insert("validate", target_coll);
             if args.len() >= 2 && !args[1].trim().is_empty() {
@@ -1327,9 +1448,13 @@ pub async fn execute_mongodb_single_command(
 
         // db.killOp(opid)
         if after_db.starts_with("killOp(") {
+            crate::store::audit::enforce_policy_permission("db_execute_operation")?;
             let inner = extract_paren_args(after_db, "killOp")?;
             let opid_str = inner.trim().trim_matches(|c| c == '\'' || c == '"' || c == '`');
             let opid: i64 = opid_str.parse().map_err(|_| "killOp requires numeric opid, e.g. db.killOp(12345)".to_string())?;
+            if opid <= 0 {
+                return Err("killOp requires a positive operation id.".into());
+            }
             let admin_db = client.database("admin");
             let res = admin_db.run_command(mongodb::bson::doc! { "killOp": 1, "op": opid }, None).await.map_err(|e| format!("MongoDB killOp error: {}", e))?;
             return unpack_mongo_command_result(res, "MongoDB KillOp", start, server_version);
@@ -1337,6 +1462,7 @@ pub async fn execute_mongodb_single_command(
 
         // db.fsyncLock()
         if after_db.starts_with("fsyncLock(") || after_db == "fsyncLock" {
+            crate::store::audit::enforce_policy_permission("db_execute_operation")?;
             let admin_db = client.database("admin");
             let res = admin_db.run_command(mongodb::bson::doc! { "fsync": 1, "lock": true }, None).await.map_err(|e| format!("MongoDB fsyncLock error: {}", e))?;
             return unpack_mongo_command_result(res, "MongoDB FsyncLock", start, server_version);
@@ -1344,6 +1470,7 @@ pub async fn execute_mongodb_single_command(
 
         // db.fsyncUnlock()
         if after_db.starts_with("fsyncUnlock(") || after_db == "fsyncUnlock" {
+            crate::store::audit::enforce_policy_permission("db_execute_operation")?;
             let admin_db = client.database("admin");
             let res = admin_db.run_command(mongodb::bson::doc! { "fsyncUnlock": 1 }, None).await.map_err(|e| format!("MongoDB fsyncUnlock error: {}", e))?;
             return unpack_mongo_command_result(res, "MongoDB FsyncUnlock", start, server_version);
@@ -1351,6 +1478,7 @@ pub async fn execute_mongodb_single_command(
 
         // db.repairDatabase()
         if after_db.starts_with("repairDatabase(") || after_db == "repairDatabase" {
+            crate::store::audit::enforce_policy_permission("db_execute_operation")?;
             let db = client.database(database_name);
             let res = db.run_command(mongodb::bson::doc! { "repairDatabase": 1 }, None).await.map_err(|e| format!("MongoDB repairDatabase error: {}", e))?;
             return unpack_mongo_command_result(res, "MongoDB RepairDatabase", start, server_version);
@@ -1388,6 +1516,7 @@ pub async fn execute_mongodb_single_command(
 
         // db.rotateLogs()
         if after_db.starts_with("rotateLogs(") || after_db == "rotateLogs" {
+            crate::store::audit::enforce_policy_permission("db_execute_operation")?;
             let admin_db = client.database("admin");
             let res = admin_db.run_command(mongodb::bson::doc! { "logRotate": 1 }, None).await.map_err(|e| format!("MongoDB logRotate error: {}", e))?;
             return unpack_mongo_command_result(res, "MongoDB LogRotate", start, server_version);
@@ -1402,10 +1531,23 @@ pub async fn execute_mongodb_single_command(
 
         // db.setProfilingLevel(level, slowms)
         if after_db.starts_with("setProfilingLevel(") {
+            crate::store::audit::enforce_policy_permission("db_execute_operation")?;
             let inner = extract_paren_args(after_db, "setProfilingLevel")?;
             let args = split_top_level_args(&inner);
-            let level: i32 = args.get(0).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-            let slowms: i32 = args.get(1).and_then(|v| v.trim().parse().ok()).unwrap_or(100);
+            if args.is_empty() || args.len() > 2 {
+                return Err("setProfilingLevel accepts (level[, slowms]) only.".into());
+            }
+            let level: i32 = args.get(0).ok_or_else(|| "setProfilingLevel requires a level from 0 to 2.".to_string())?
+                .trim().parse().map_err(|_| "Profiling level must be an integer from 0 to 2.".to_string())?;
+            if !(0..=2).contains(&level) {
+                return Err("Profiling level must be between 0 and 2.".into());
+            }
+            let slowms: i32 = if let Some(value) = args.get(1) {
+                value.trim().parse().map_err(|_| "slowms must be a non-negative integer.".to_string())?
+            } else { 100 };
+            if slowms < 0 || slowms > 600_000 {
+                return Err("slowms must be between 0 and 600000.".into());
+            }
             let db = client.database(database_name);
             let res = db.run_command(mongodb::bson::doc! { "profile": level, "slowms": slowms }, None).await.map_err(|e| format!("MongoDB setProfilingLevel error: {}", e))?;
             return unpack_mongo_command_result(res, "MongoDB SetProfilingLevel", start, server_version);
@@ -1413,6 +1555,7 @@ pub async fn execute_mongodb_single_command(
 
         // db.dropDatabase()
         if after_db.starts_with("dropDatabase(") || after_db == "dropDatabase" {
+            crate::store::audit::enforce_policy_permission("db_execute_operation")?;
             let db = client.database(database_name);
             db.drop(None).await.map_err(|e| format!("MongoDB dropDatabase error: {}", e))?;
             return Ok(QueryResult {
@@ -1533,10 +1676,10 @@ pub async fn execute_mongodb_single_command(
         // ── B. Collection-level Methods on `db.<coll>` ─────────────────
 
         // Determine collection name and remaining method chain:
-        let (coll_name, rest) = if after_db.starts_with("getCollection(") {
-            let inner = after_db[14..].trim();
+        let (coll_name, rest) = if let Some(inner_raw) = after_db.strip_prefix("getCollection(") {
+            let inner = inner_raw.trim();
             let quote = if inner.starts_with('"') || inner.starts_with('\'') || inner.starts_with('`') {
-                inner.chars().next().unwrap()
+                inner.chars().next().unwrap_or('"')
             } else {
                 ')'
             };
@@ -1547,11 +1690,11 @@ pub async fn execute_mongodb_single_command(
             };
             let rem_idx = after_db.find(')').map(|p| p + 1).unwrap_or(after_db.len());
             (coll.to_string(), after_db[rem_idx..].trim_start_matches('.'))
-        } else if after_db.starts_with('[') {
+        } else if let Some(inner_raw) = after_db.strip_prefix('[') {
             // db["coll"] or db['coll']
-            let inner = after_db[1..].trim();
+            let inner = inner_raw.trim();
             let quote = if inner.starts_with('"') || inner.starts_with('\'') || inner.starts_with('`') {
-                inner.chars().next().unwrap()
+                inner.chars().next().unwrap_or('"')
             } else {
                 ']'
             };
@@ -1582,11 +1725,13 @@ pub async fn execute_mongodb_single_command(
         if coll_name.is_empty() {
             return Err("MongoDB collection name could not be determined".to_string());
         }
+        validate_mongo_name(&coll_name, "collection name")?;
 
         let methods = parse_method_calls(rest);
         if methods.is_empty() {
             let coll = client.database(database_name).collection::<mongodb::bson::Document>(&coll_name);
-            let find_opts = mongodb::options::FindOptions::builder().limit(Some(limit_override as i64)).build();
+            let find_opts = mongodb::options::FindOptions::builder()
+                .limit(Some(limit_override.clamp(1, 10_000) as i64)).build();
             let mut cursor = coll.find(None, find_opts).await.map_err(|e| format!("MongoDB error: {}", e))?;
             return collect_mongo_cursor_results(&mut cursor, "MongoDB Find", start, server_version, limit_override).await;
         }
@@ -1599,7 +1744,7 @@ pub async fn execute_mongodb_single_command(
             "find" => {
                 let filter_doc = parse_relaxed_document(primary_args)?;
                 let mut find_opts = mongodb::options::FindOptions::default();
-                let mut limit = limit_override as i64;
+                let mut limit = limit_override.clamp(1, 10_000) as i64;
                 let mut skip = None;
                 let mut sort = None;
                 let mut projection = None;
@@ -1607,14 +1752,20 @@ pub async fn execute_mongodb_single_command(
                 for (m_name, m_args) in &methods[1..] {
                     match m_name.as_str() {
                         "limit" => {
-                            if let Ok(l) = m_args.trim().parse::<i64>() {
-                                limit = l;
+                            let parsed = m_args.trim().parse::<i64>()
+                                .map_err(|_| "MongoDB limit() requires an integer.".to_string())?;
+                            if parsed <= 0 {
+                                return Err("MongoDB limit() must be greater than zero.".into());
                             }
+                            limit = parsed.clamp(1, 10_000);
                         }
                         "skip" => {
-                            if let Ok(s) = m_args.trim().parse::<u64>() {
-                                skip = Some(s);
+                            let parsed = m_args.trim().parse::<u64>()
+                                .map_err(|_| "MongoDB skip() requires a non-negative integer.".to_string())?;
+                            if parsed > 1_000_000_000 {
+                                return Err("MongoDB skip value exceeds the supported limit.".into());
                             }
+                            skip = Some(parsed);
                         }
                         "sort" => {
                             if let Ok(s_doc) = parse_relaxed_document(m_args) {
@@ -1630,7 +1781,11 @@ pub async fn execute_mongodb_single_command(
                     }
                 }
 
-                find_opts.limit = Some(limit);
+                validate_mongo_name(&coll_name, "collection name")?;
+                find_opts.limit = Some(limit.clamp(1, 10_000));
+                if skip.unwrap_or(0) > 1_000_000_000 {
+                    return Err("MongoDB skip value exceeds the supported limit.".into());
+                }
                 find_opts.skip = skip;
                 find_opts.sort = sort;
                 find_opts.projection = projection;
@@ -1674,17 +1829,25 @@ pub async fn execute_mongodb_single_command(
                     let strict = relax_to_strict_json(primary_args);
                     let val: serde_json::Value = serde_json::from_str(&strict)
                         .map_err(|e| format!("Invalid MongoDB aggregate pipeline: {}", e))?;
-                    if let serde_json::Value::Array(items) = val {
-                        let mut docs = Vec::new();
-                        for item in items {
-                            docs.push(json_to_bson_document(item)?);
-                        }
-                        docs
-                    } else {
-                        Vec::new()
+                    let items = val.as_array().ok_or_else(|| "MongoDB aggregate pipeline must be an array.".to_string())?;
+                    if items.is_empty() || items.len() > 100 {
+                        return Err("MongoDB aggregate pipeline must contain 1–100 stages.".into());
                     }
+                    let mut docs = Vec::with_capacity(items.len());
+                    for item in items {
+                        let stage = json_to_bson_document(item.clone())?;
+                        if stage.len() != 1 {
+                            return Err("Each MongoDB aggregate stage must contain exactly one operator.".into());
+                        }
+                        docs.push(stage);
+                    }
+                    docs
                 } else {
-                    vec![parse_relaxed_document(primary_args)?]
+                    let stage = parse_relaxed_document(primary_args)?;
+                    if stage.len() != 1 {
+                        return Err("Each MongoDB aggregate stage must contain exactly one operator.".into());
+                    }
+                    vec![stage]
                 };
 
                 let mut cursor = coll.aggregate(pipeline, None).await.map_err(|e| format!("MongoDB aggregate error: {}", e))?;
@@ -1748,6 +1911,9 @@ pub async fn execute_mongodb_single_command(
                     return Err("distinct requires field name argument, e.g. distinct(\"field\")".to_string());
                 }
                 let field = args[0].trim().trim_matches(|c| c == '\'' || c == '"' || c == '`');
+                if field.is_empty() || field.len() > 1024 || field.chars().any(|c| c.is_control()) {
+                    return Err("MongoDB distinct field must be 1–1024 bytes and contain no control characters.".into());
+                }
                 let filter_doc = if args.len() > 1 && !args[1].trim().is_empty() {
                     Some(parse_relaxed_document(&args[1])?)
                 } else {
@@ -1780,6 +1946,7 @@ pub async fn execute_mongodb_single_command(
             }
 
             "insertOne" => {
+                crate::store::audit::enforce_policy_permission("db_execute_operation")?;
                 let doc = parse_relaxed_document(primary_args)?;
                 let res = coll.insert_one(doc, None).await.map_err(|e| format!("MongoDB insertOne error: {}", e))?;
                 let clean_id = bson_to_clean_json(res.inserted_id);
@@ -1807,11 +1974,15 @@ pub async fn execute_mongodb_single_command(
             }
 
             "insertMany" => {
+                crate::store::audit::enforce_policy_permission("db_execute_operation")?;
                 let strict = relax_to_strict_json(primary_args);
                 let val: serde_json::Value = serde_json::from_str(&strict)
                     .map_err(|e| format!("Invalid MongoDB insertMany array: {}", e))?;
                 let docs = if let serde_json::Value::Array(items) = val {
-                    let mut docs = Vec::new();
+                    if items.is_empty() || items.len() > 1_000 {
+                        return Err("MongoDB insertMany requires between 1 and 1000 documents.".into());
+                    }
+                    let mut docs = Vec::with_capacity(items.len());
                     for item in items {
                         docs.push(json_to_bson_document(item)?);
                     }
@@ -1862,11 +2033,15 @@ pub async fn execute_mongodb_single_command(
             }
 
             "updateOne" => {
+                crate::store::audit::enforce_policy_permission("db_execute_operation")?;
                 let args = split_top_level_args(primary_args);
                 if args.len() < 2 {
                     return Err("updateOne requires (filter, update) arguments".to_string());
                 }
                 let filter_doc = parse_relaxed_document(&args[0])?;
+                if filter_doc.is_empty() {
+                    return Err("MongoDB updateOne requires a non-empty filter.".into());
+                }
                 let update_doc = parse_relaxed_document(&args[1])?;
                 let res = coll.update_one(filter_doc, update_doc, None).await.map_err(|e| format!("MongoDB updateOne error: {}", e))?;
                 return Ok(QueryResult {
@@ -1906,11 +2081,15 @@ pub async fn execute_mongodb_single_command(
             }
 
             "updateMany" => {
+                crate::store::audit::enforce_policy_permission("db_execute_operation")?;
                 let args = split_top_level_args(primary_args);
                 if args.len() < 2 {
                     return Err("updateMany requires (filter, update) arguments".to_string());
                 }
                 let filter_doc = parse_relaxed_document(&args[0])?;
+                if filter_doc.is_empty() {
+                    return Err("MongoDB updateMany requires a non-empty filter to prevent accidental full-collection updates.".into());
+                }
                 let update_doc = parse_relaxed_document(&args[1])?;
                 let res = coll.update_many(filter_doc, update_doc, None).await.map_err(|e| format!("MongoDB updateMany error: {}", e))?;
                 return Ok(QueryResult {
@@ -1950,12 +2129,19 @@ pub async fn execute_mongodb_single_command(
             }
 
             "replaceOne" => {
+                crate::store::audit::enforce_policy_permission("db_execute_operation")?;
                 let args = split_top_level_args(primary_args);
                 if args.len() < 2 {
                     return Err("replaceOne requires (filter, replacement) arguments".to_string());
                 }
                 let filter_doc = parse_relaxed_document(&args[0])?;
+                if filter_doc.is_empty() {
+                    return Err("MongoDB replaceOne requires a non-empty filter.".into());
+                }
                 let replacement_doc = parse_relaxed_document(&args[1])?;
+                if replacement_doc.is_empty() {
+                    return Err("MongoDB replaceOne requires a non-empty replacement document.".into());
+                }
                 let res = coll.replace_one(filter_doc, replacement_doc, None).await.map_err(|e| format!("MongoDB replaceOne error: {}", e))?;
                 return Ok(QueryResult {
                     columns: vec![
@@ -1994,7 +2180,11 @@ pub async fn execute_mongodb_single_command(
             }
 
             "deleteOne" => {
+                crate::store::audit::enforce_policy_permission("db_execute_operation")?;
                 let filter_doc = parse_relaxed_document(primary_args)?;
+                if filter_doc.is_empty() {
+                    return Err("MongoDB deleteOne requires a non-empty filter.".into());
+                }
                 let res = coll.delete_one(filter_doc, None).await.map_err(|e| format!("MongoDB deleteOne error: {}", e))?;
                 return Ok(QueryResult {
                     columns: vec![ColumnMeta {
@@ -2020,7 +2210,11 @@ pub async fn execute_mongodb_single_command(
             }
 
             "deleteMany" => {
+                crate::store::audit::enforce_policy_permission("db_execute_operation")?;
                 let filter_doc = parse_relaxed_document(primary_args)?;
+                if filter_doc.is_empty() {
+                    return Err("MongoDB deleteMany requires a non-empty filter to prevent accidental full-collection deletion.".into());
+                }
                 let res = coll.delete_many(filter_doc, None).await.map_err(|e| format!("MongoDB deleteMany error: {}", e))?;
                 return Ok(QueryResult {
                     columns: vec![ColumnMeta {
@@ -2046,6 +2240,7 @@ pub async fn execute_mongodb_single_command(
             }
 
             "drop" => {
+                crate::store::audit::enforce_policy_permission("db_execute_operation")?;
                 coll.drop(None).await.map_err(|e| format!("MongoDB drop error: {}", e))?;
                 return Ok(QueryResult {
                     columns: vec![ColumnMeta {
@@ -2071,7 +2266,11 @@ pub async fn execute_mongodb_single_command(
             }
 
             "createIndex" | "createIndexes" => {
+                crate::store::audit::enforce_policy_permission("db_execute_operation")?;
                 let doc = parse_relaxed_document(primary_args)?;
+                if doc.is_empty() || doc.len() > 64 {
+                    return Err("MongoDB createIndex requires 1–64 index key fields.".into());
+                }
                 let db = client.database(database_name);
                 let res = db.run_command(mongodb::bson::doc! {
                     "createIndexes": &coll_name,
@@ -2086,7 +2285,11 @@ pub async fn execute_mongodb_single_command(
             }
 
             "dropIndex" | "dropIndexes" => {
+                crate::store::audit::enforce_policy_permission("db_execute_operation")?;
                 let idx_name = primary_args.trim().trim_matches(|c| c == '\'' || c == '"' || c == '`');
+                if idx_name.is_empty() || idx_name.len() > 255 || idx_name.chars().any(|c| c.is_control()) {
+                    return Err("MongoDB dropIndex requires a valid index name or '*', up to 255 bytes.".into());
+                }
                 let db = client.database(database_name);
                 let res = db.run_command(mongodb::bson::doc! {
                     "dropIndexes": &coll_name,
@@ -2135,6 +2338,7 @@ pub async fn execute_mongodb_single_command(
             }
 
             "bulkWrite" => {
+                crate::store::audit::enforce_policy_permission("db_execute_operation")?;
                 let args = split_top_level_args(primary_args);
                 if args.is_empty() {
                     return Err("bulkWrite requires an array of operations".to_string());
@@ -2146,6 +2350,15 @@ pub async fn execute_mongodb_single_command(
                     serde_json::Value::Array(arr) => arr,
                     _ => return Err("bulkWrite operations must be an array".to_string()),
                 };
+                if ops.is_empty() || ops.len() > 1_000 {
+                    return Err("MongoDB bulkWrite requires between 1 and 1000 operations.".into());
+                }
+                for (idx, op) in ops.iter().enumerate() {
+                    let map = op.as_object().ok_or_else(|| format!("Bulk operation {} must be an object.", idx))?;
+                    if map.len() != 1 {
+                        return Err(format!("Bulk operation {} must contain exactly one operation.", idx));
+                    }
+                }
 
                 let mut inserted_count = 0u64;
                 let mut matched_count = 0u64;
@@ -2171,6 +2384,10 @@ pub async fn execute_mongodb_single_command(
                                 }
                                 "updateOne" => {
                                     let filter = op_body.get("filter").cloned().unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
+                                    if filter.as_object().map(|m| m.is_empty()).unwrap_or(true) {
+                                        errors.push(format!("Op {}: updateOne requires a non-empty filter.", idx));
+                                        continue;
+                                    }
                                     let update = op_body.get("update").cloned().unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
                                     let upsert = op_body.get("upsert").and_then(|v| v.as_bool()).unwrap_or(false);
                                     let opts = mongodb::options::UpdateOptions::builder().upsert(Some(upsert)).build();
@@ -2190,6 +2407,10 @@ pub async fn execute_mongodb_single_command(
                                 }
                                 "updateMany" => {
                                     let filter = op_body.get("filter").cloned().unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
+                                    if filter.as_object().map(|m| m.is_empty()).unwrap_or(true) {
+                                        errors.push(format!("Op {}: updateMany requires a non-empty filter.", idx));
+                                        continue;
+                                    }
                                     let update = op_body.get("update").cloned().unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
                                     let upsert = op_body.get("upsert").and_then(|v| v.as_bool()).unwrap_or(false);
                                     let opts = mongodb::options::UpdateOptions::builder().upsert(Some(upsert)).build();
@@ -2209,6 +2430,10 @@ pub async fn execute_mongodb_single_command(
                                 }
                                 "deleteOne" => {
                                     let filter = op_body.get("filter").cloned().unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
+                                    if filter.as_object().map(|m| m.is_empty()).unwrap_or(true) {
+                                        errors.push(format!("Op {}: deleteOne requires a non-empty filter.", idx));
+                                        continue;
+                                    }
                                     match json_to_bson_document(filter) {
                                         Ok(f) => match coll.delete_one(f, None).await {
                                             Ok(res) => deleted_count += res.deleted_count,
@@ -2219,6 +2444,10 @@ pub async fn execute_mongodb_single_command(
                                 }
                                 "deleteMany" => {
                                     let filter = op_body.get("filter").cloned().unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
+                                    if filter.as_object().map(|m| m.is_empty()).unwrap_or(true) {
+                                        errors.push(format!("Op {}: deleteMany requires a non-empty filter.", idx));
+                                        continue;
+                                    }
                                     match json_to_bson_document(filter) {
                                         Ok(f) => match coll.delete_many(f, None).await {
                                             Ok(res) => deleted_count += res.deleted_count,
@@ -2229,7 +2458,15 @@ pub async fn execute_mongodb_single_command(
                                 }
                                 "replaceOne" => {
                                     let filter = op_body.get("filter").cloned().unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
+                                    if filter.as_object().map(|m| m.is_empty()).unwrap_or(true) {
+                                        errors.push(format!("Op {}: replaceOne requires a non-empty filter.", idx));
+                                        continue;
+                                    }
                                     let replacement = op_body.get("replacement").cloned().unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
+                                    if replacement.as_object().map(|m| m.is_empty()).unwrap_or(true) {
+                                        errors.push(format!("Op {}: replaceOne requires a non-empty replacement.", idx));
+                                        continue;
+                                    }
                                     let upsert = op_body.get("upsert").and_then(|v| v.as_bool()).unwrap_or(false);
                                     let opts = mongodb::options::ReplaceOptions::builder().upsert(Some(upsert)).build();
                                     match (json_to_bson_document(filter), json_to_bson_document(replacement)) {
@@ -2281,13 +2518,20 @@ pub async fn execute_mongodb_single_command(
             }
 
             "renameCollection" | "rename" => {
+                crate::store::audit::enforce_policy_permission("db_execute_operation")?;
                 let args = split_top_level_args(primary_args);
-                if args.is_empty() {
-                    return Err("renameCollection requires new collection name".to_string());
+                if args.is_empty() || args.len() > 2 {
+                    return Err("renameCollection requires a target name and optional dropTarget boolean.".to_string());
                 }
                 let target_name = args[0].trim().trim_matches(|c| c == '\'' || c == '"' || c == '`');
+                validate_mongo_name(target_name, "collection name")?;
+                validate_mongo_name(database_name, "database name")?;
                 let drop_target = if args.len() > 1 {
-                    args[1].trim() == "true"
+                    match args[1].trim() {
+                        "true" => true,
+                        "false" => false,
+                        _ => return Err("renameCollection dropTarget must be true or false.".into()),
+                    }
                 } else {
                     false
                 };
@@ -2303,6 +2547,7 @@ pub async fn execute_mongodb_single_command(
             }
 
             "reIndex" => {
+                crate::store::audit::enforce_policy_permission("db_execute_operation")?;
                 let db = client.database(database_name);
                 let res = db.run_command(mongodb::bson::doc! {
                     "reIndex": &coll_name
@@ -2311,6 +2556,7 @@ pub async fn execute_mongodb_single_command(
             }
 
             "compact" => {
+                crate::store::audit::enforce_policy_permission("db_execute_operation")?;
                 let db = client.database(database_name);
                 let res = db.run_command(mongodb::bson::doc! {
                     "compact": &coll_name
@@ -2322,11 +2568,9 @@ pub async fn execute_mongodb_single_command(
                 let db = client.database(database_name);
                 let res = db.run_command(mongodb::bson::doc! {
                     "collStats": &coll_name
-                }, None).await;
-                let is_capped = match res {
-                    Ok(doc) => doc.get_bool("capped").unwrap_or(false),
-                    Err(_) => false,
-                };
+                }, None).await.map_err(|e| format!("MongoDB isCapped lookup failed: {}", e))?;
+                let is_capped = res.get_bool("capped")
+                    .map_err(|e| format!("MongoDB isCapped response was invalid: {}", e))?;
                 return Ok(QueryResult {
                     columns: vec![ColumnMeta { name: "isCapped".to_string(), data_type: "Boolean".to_string(), nullable: false, is_primary_key: false, is_foreign_key: false, referenced_table: None, referenced_column: None, default_value: None, extra: None }],
                     rows: vec![serde_json::json!({ "isCapped": is_capped })],
@@ -2372,12 +2616,19 @@ pub async fn execute_mongodb_single_command(
             }
 
             "findOneAndUpdate" => {
+                crate::store::audit::enforce_policy_permission("db_execute_operation")?;
                 let args = split_top_level_args(primary_args);
                 if args.len() < 2 {
                     return Err("findOneAndUpdate requires (filter, update) arguments".to_string());
                 }
                 let filter = parse_relaxed_document(&args[0])?;
+                if filter.is_empty() {
+                    return Err("MongoDB findOneAndUpdate requires a non-empty filter.".into());
+                }
                 let update = parse_relaxed_document(&args[1])?;
+                if update.is_empty() {
+                    return Err("MongoDB findOneAndUpdate requires a non-empty update document.".into());
+                }
                 let doc = coll.find_one_and_update(filter, update, None).await.map_err(|e| format!("MongoDB findOneAndUpdate error: {}", e))?;
                 if let Some(d) = doc {
                     return unpack_mongo_command_result(d, "MongoDB findOneAndUpdate", start, server_version);
@@ -2387,7 +2638,11 @@ pub async fn execute_mongodb_single_command(
             }
 
             "findOneAndDelete" => {
+                crate::store::audit::enforce_policy_permission("db_execute_operation")?;
                 let filter = parse_relaxed_document(primary_args)?;
+                if filter.is_empty() {
+                    return Err("MongoDB findOneAndDelete requires a non-empty filter.".into());
+                }
                 let doc = coll.find_one_and_delete(filter, None).await.map_err(|e| format!("MongoDB findOneAndDelete error: {}", e))?;
                 if let Some(d) = doc {
                     return unpack_mongo_command_result(d, "MongoDB findOneAndDelete", start, server_version);
@@ -2397,12 +2652,19 @@ pub async fn execute_mongodb_single_command(
             }
 
             "findOneAndReplace" => {
+                crate::store::audit::enforce_policy_permission("db_execute_operation")?;
                 let args = split_top_level_args(primary_args);
                 if args.len() < 2 {
                     return Err("findOneAndReplace requires (filter, replacement) arguments".to_string());
                 }
                 let filter = parse_relaxed_document(&args[0])?;
+                if filter.is_empty() {
+                    return Err("MongoDB findOneAndReplace requires a non-empty filter.".into());
+                }
                 let replacement = parse_relaxed_document(&args[1])?;
+                if replacement.is_empty() {
+                    return Err("MongoDB findOneAndReplace requires a non-empty replacement.".into());
+                }
                 let doc = coll.find_one_and_replace(filter, replacement, None).await.map_err(|e| format!("MongoDB findOneAndReplace error: {}", e))?;
                 if let Some(d) = doc {
                     return unpack_mongo_command_result(d, "MongoDB findOneAndReplace", start, server_version);
@@ -2429,14 +2691,27 @@ pub async fn execute_mongodb_single_command(
                     } else if next_m == "aggregate" {
                         let pipeline = if next_args.trim().starts_with('[') {
                             let strict = relax_to_strict_json(next_args);
-                            let val: serde_json::Value = serde_json::from_str(&strict).unwrap_or(serde_json::Value::Array(Vec::new()));
-                            if let serde_json::Value::Array(items) = val {
-                                items.into_iter().filter_map(|it| json_to_bson_document(it).ok()).map(mongodb::bson::Bson::Document).collect()
-                            } else {
-                                Vec::new()
+                            let val: serde_json::Value = serde_json::from_str(&strict)
+                                .map_err(|e| format!("Invalid MongoDB explain aggregate pipeline: {}", e))?;
+                            let items = val.as_array().ok_or_else(|| "MongoDB explain pipeline must be an array.".to_string())?;
+                            if items.is_empty() || items.len() > 100 {
+                                return Err("MongoDB explain pipeline must contain 1–100 stages.".into());
                             }
+                            let mut stages = Vec::with_capacity(items.len());
+                            for item in items {
+                                let stage = json_to_bson_document(item.clone())?;
+                                if stage.len() != 1 {
+                                    return Err("Each MongoDB explain stage must contain exactly one operator.".into());
+                                }
+                                stages.push(mongodb::bson::Bson::Document(stage));
+                            }
+                            stages
                         } else {
-                            vec![mongodb::bson::Bson::Document(parse_relaxed_document(next_args)?)]
+                            let stage = parse_relaxed_document(next_args)?;
+                            if stage.len() != 1 {
+                                return Err("Each MongoDB explain stage must contain exactly one operator.".into());
+                            }
+                            vec![mongodb::bson::Bson::Document(stage)]
                         };
                         let explain_cmd = mongodb::bson::doc! {
                             "explain": mongodb::bson::doc! {
@@ -2469,10 +2744,11 @@ pub async fn execute_mongodb_single_command(
 
     // 7. Try parsing as relaxed JSON document command as final fallback
     if let Ok(doc_cmd) = parse_relaxed_document(&clean) {
+        crate::store::audit::enforce_policy_permission("db_execute_operation")?;
         let db = client.database(database_name);
-        if let Ok(res) = db.run_command(doc_cmd, None).await {
-            return unpack_mongo_command_result(res, "MongoDB Command", start, server_version);
-        }
+        let res = db.run_command(doc_cmd, None).await
+            .map_err(|e| format!("MongoDB command failed: {}", e))?;
+        return unpack_mongo_command_result(res, "MongoDB Command", start, server_version);
     }
 
     Err(format!(
@@ -2489,15 +2765,22 @@ pub async fn execute_mongodb_query(
     server_version: Option<String>,
 ) -> Result<QueryResult, String> {
     let start = Instant::now();
+    if raw_query.len() > 5 * 1024 * 1024 {
+        return Err("MongoDB query exceeds the 5 MiB input limit.".into());
+    }
     let statements = split_mongo_statements(raw_query);
     if statements.is_empty() {
         return Err("MongoDB query is empty".to_string());
     }
-
+    if statements.len() > 100 {
+        return Err("MongoDB batch exceeds the 100-statement limit.".into());
+    }
+    validate_mongo_name(database_name, "database name")?;
+    let effective_limit = limit_override.clamp(1, 10_000);
     let mut current_db = database_name.to_string();
 
     if statements.len() == 1 {
-        let mut single_res = execute_mongodb_single_command(client, &current_db, &statements[0], limit_override, server_version).await?;
+        let mut single_res = execute_mongodb_single_command(client, &current_db, &statements[0], effective_limit, server_version).await?;
         let batch_item = BatchStatementResult {
             statement: statements[0].clone(),
             columns: single_res.columns.clone(),
@@ -2514,12 +2797,18 @@ pub async fn execute_mongodb_query(
     let mut batch_results = Vec::new();
     let mut last_res = None;
     let mut total_affected = 0u64;
+    let mut remaining_rows = effective_limit;
 
     for stmt in &statements {
         let stmt_start = Instant::now();
-        match execute_mongodb_single_command(client, &current_db, stmt, limit_override, server_version.clone()).await {
-            Ok(res) => {
-                total_affected += res.affected_rows;
+        let statement_limit = remaining_rows.max(1);
+        match execute_mongodb_single_command(client, &current_db, stmt, statement_limit, server_version.clone()).await {
+            Ok(mut res) => {
+                if res.rows.len() > remaining_rows {
+                    res.rows.truncate(remaining_rows);
+                }
+                remaining_rows = remaining_rows.saturating_sub(res.rows.len());
+                total_affected = total_affected.saturating_add(res.affected_rows);
                 if res.command_type == "MongoDB Use" {
                     if let Some(first_row) = res.rows.first() {
                         if let Some(new_db) = first_row.get("database").and_then(|v| v.as_str()) {
@@ -2583,7 +2872,11 @@ pub async fn list_collections_mongo(
 ) -> Result<Vec<DatabaseObject>, String> {
     let db_name = get_effective_mongo_db(&session.config.database);
     let db = client.database(db_name);
-    let collections = db.list_collection_names(None).await.map_err(|e| e.to_string())?;
+    let timeout_secs = session.config.timeout_seconds.unwrap_or(30).clamp(3, 120);
+    let collections = mongo_operation_timeout("collection listing", timeout_secs, db.list_collection_names(None)).await?;
+    if collections.len() > 10_000 {
+        return Err("MongoDB database contains more than 10,000 collections; narrow the database scope.".into());
+    }
     Ok(collections
         .into_iter()
         .map(|c| DatabaseObject {
@@ -2603,18 +2896,25 @@ pub async fn get_collection_columns_mongo(
     table_name: &str,
 ) -> Result<Vec<ColumnMeta>, String> {
     let db_name = get_effective_mongo_db(&session.config.database);
+    validate_mongo_name(table_name, "collection name")?;
     let db = client.database(db_name);
     let coll = db.collection::<mongodb::bson::Document>(table_name);
     use futures::StreamExt;
     let find_opts = mongodb::options::FindOptions::builder().limit(Some(5)).build();
-    let mut cursor = coll.find(None, find_opts).await.map_err(|e| e.to_string())?;
+    let timeout_secs = session.config.timeout_seconds.unwrap_or(30).clamp(3, 120);
+    let mut cursor = mongo_operation_timeout("schema sampling query", timeout_secs, coll.find(None, find_opts)).await?;
 
     let mut key_order = Vec::new();
     let mut key_types: HashMap<String, String> = HashMap::new();
 
-    while let Some(doc_res) = cursor.next().await {
-        if let Ok(doc) = doc_res {
-            for (k, v) in doc {
+    while let Some(doc_res) = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), cursor.next()).await
+        .map_err(|_| format!("MongoDB schema sampling timed out after {} seconds.", timeout_secs))? {
+        let doc = doc_res.map_err(|e| format!("MongoDB schema sampling failed: {}", e))?;
+        let sample_bytes = mongodb::bson::to_vec(&doc).map_err(|e| format!("Could not measure MongoDB schema sample: {}", e))?.len();
+        if sample_bytes > 8 * 1024 * 1024 {
+            return Err("MongoDB schema sample document exceeds the 8 MiB inspection limit.".into());
+        }
+        for (k, v) in doc {
                 if !key_types.contains_key(&k) {
                     if k == "_id" {
                         key_order.insert(0, k.clone());
@@ -2636,9 +2936,11 @@ pub async fn get_collection_columns_mongo(
                         other => format!("{:?}", other),
                     };
                     key_types.insert(k, t_name);
+                    if key_order.len() > 512 {
+                        return Err("MongoDB schema sample contains more than 512 distinct fields; narrow the sample before inspecting columns.".into());
+                    }
                 }
             }
-        }
     }
 
     if key_order.is_empty() {
@@ -2682,6 +2984,7 @@ pub async fn execute_operation_mongo(
     let db = client.database(get_effective_mongo_db(&session.config.database));
     match operation {
         DatabaseOperation::CreateTable { table, .. } => {
+            validate_mongo_name(table, "collection name")?;
             db.create_collection(table, None).await.map_err(|e| e.to_string())?;
             Ok(OperationResult {
                 success: true,
@@ -2693,6 +2996,7 @@ pub async fn execute_operation_mongo(
             })
         }
         DatabaseOperation::DropObject { name, .. } => {
+            validate_mongo_name(name, "collection name")?;
             db.collection::<mongodb::bson::Document>(name).drop(None).await.map_err(|e| e.to_string())?;
             Ok(OperationResult {
                 success: true,
@@ -2704,6 +3008,7 @@ pub async fn execute_operation_mongo(
             })
         }
         DatabaseOperation::TruncateTable { table, .. } => {
+            validate_mongo_name(table, "collection name")?;
             let coll = db.collection::<mongodb::bson::Document>(table);
             let res = coll.delete_many(mongodb::bson::doc! {}, None).await.map_err(|e| e.to_string())?;
             Ok(OperationResult {
@@ -2716,6 +3021,14 @@ pub async fn execute_operation_mongo(
             })
         }
         DatabaseOperation::CreateIndex { table, index_name, columns, is_unique, .. } => {
+            validate_mongo_name(table, "collection name")?;
+            validate_mongo_name(index_name, "index name")?;
+            if columns.is_empty() || columns.len() > 64 {
+                return Err("MongoDB indexes require 1–64 fields.".into());
+            }
+            for column in columns {
+                validate_mongo_name(column, "index field name")?;
+            }
             let coll = db.collection::<mongodb::bson::Document>(table);
             let mut keys_doc = mongodb::bson::Document::new();
             for col in columns {
@@ -2741,6 +3054,8 @@ pub async fn execute_operation_mongo(
             })
         }
         DatabaseOperation::DropIndex { table, index_name, .. } => {
+            validate_mongo_name(table, "collection name")?;
+            validate_mongo_name(index_name, "index name")?;
             let coll = db.collection::<mongodb::bson::Document>(table);
             coll.drop_index(index_name.clone(), None).await.map_err(|e| e.to_string())?;
             Ok(OperationResult {
@@ -2761,10 +3076,13 @@ pub async fn get_object_definition_mongo(
     session: &ActiveDatabaseSession,
     name: &str,
 ) -> Result<String, String> {
+    validate_mongo_name(name, "collection name")?;
     let db = client.database(get_effective_mongo_db(&session.config.database));
     let coll = db.collection::<mongodb::bson::Document>(name);
-    let count = coll.count_documents(mongodb::bson::doc! {}, None).await.unwrap_or(0);
-    Ok(format!("// MongoDB Collection: {}\n// Document Count: {}\ndb.getCollection('{}').find({{}});", name, count, name))
+    let timeout_secs = session.config.timeout_seconds.unwrap_or(30).clamp(3, 120);
+    let count = mongo_operation_timeout("collection document count", timeout_secs, coll.count_documents(mongodb::bson::doc! {}, None)).await?;
+    let collection_literal = serde_json::to_string(name).map_err(|e| format!("Could not encode collection name: {}", e))?;
+    Ok(format!("// MongoDB Collection: {}\n// Document Count: {}\ndb.getCollection({}).find({{}});", name, count, collection_literal))
 }
 
 // ─── MongoDB Specific Tauri Commands ─────────────────────────────────
@@ -2775,20 +3093,23 @@ pub async fn mongodb_list_collections(
     connection_id: String,
     database: Option<String>,
 ) -> Result<Vec<String>, String> {
-    let mut lock = db_mgr.sessions.lock().await;
-    let session = lock
-        .get_mut(&connection_id)
-        .ok_or_else(|| "Database connection not active".to_string())?;
+    let session = {
+        let lock = db_mgr.sessions.lock().await;
+        lock.get(&connection_id)
+            .cloned()
+            .ok_or_else(|| "Database connection not active".to_string())?
+    };
 
     if let DriverInstance::Mongo(client) = &session.driver {
-        if let Some(ref db_target) = database {
-            if !db_target.trim().is_empty() {
-                session.config.database = db_target.trim().to_string();
-            }
-        }
         let db_target = database.as_deref().unwrap_or(&session.config.database);
+        validate_mongo_name(get_effective_mongo_db(db_target), "database name")?;
         let db = client.database(get_effective_mongo_db(db_target));
-        db.list_collection_names(None).await.map_err(|e| e.to_string())
+        let timeout_secs = session.config.timeout_seconds.unwrap_or(30).clamp(3, 120);
+        let names = mongo_operation_timeout("collection listing", timeout_secs, db.list_collection_names(None)).await?;
+        if names.len() > 10_000 {
+            return Err("MongoDB database contains more than 10,000 collections; narrow the database scope.".into());
+        }
+        Ok(names)
     } else {
         Err("Active connection is not MongoDB".to_string())
     }
@@ -2803,13 +3124,21 @@ pub async fn mongodb_find_documents(
     skip: Option<u64>,
     limit: Option<i64>,
 ) -> Result<QueryResult, String> {
-    let lock = db_mgr.sessions.lock().await;
-    let session = lock
-        .get(&connection_id)
-        .ok_or_else(|| "Database connection not active".to_string())?;
+    let session = {
+        let lock = db_mgr.sessions.lock().await;
+        lock.get(&connection_id)
+            .cloned()
+            .ok_or_else(|| "Database connection not active".to_string())?
+    };
 
     if let DriverInstance::Mongo(client) = &session.driver {
-        let db = client.database(get_effective_mongo_db(&session.config.database));
+        let effective_db = get_effective_mongo_db(&session.config.database);
+        validate_mongo_name(effective_db, "database name")?;
+        validate_mongo_name(&collection, "collection name")?;
+        if filter_json.as_ref().map(|v| v.len() > 1024 * 1024).unwrap_or(false) {
+            return Err("MongoDB filter exceeds the 1 MiB input limit.".into());
+        }
+        let db = client.database(effective_db);
         let coll = db.collection::<mongodb::bson::Document>(&collection);
 
         let filter_doc = if let Some(ref fj) = filter_json {
@@ -2822,13 +3151,20 @@ pub async fn mongodb_find_documents(
             mongodb::bson::doc! {}
         };
 
+        if skip.unwrap_or(0) > 1_000_000_000 {
+            return Err("MongoDB skip value exceeds the supported limit.".into());
+        }
+        let safe_limit = limit.unwrap_or(100).clamp(1, 10000);
         let mut find_options = mongodb::options::FindOptions::default();
         find_options.skip = skip;
-        find_options.limit = Some(limit.unwrap_or(100));
+        find_options.limit = Some(safe_limit);
 
         let start = Instant::now();
-        let mut cursor = coll.find(filter_doc, find_options).await.map_err(|e| e.to_string())?;
-        collect_mongo_cursor_results(&mut cursor, "MongoDB Find", start, Some(session.capabilities.server_version.clone()), limit.unwrap_or(100) as usize).await
+        let timeout_secs = session.config.timeout_seconds.unwrap_or(30).clamp(3, 120);
+        mongo_operation_timeout("document search", timeout_secs, async {
+            let mut cursor = coll.find(filter_doc, find_options).await.map_err(|e| e.to_string())?;
+            collect_mongo_cursor_results(&mut cursor, "MongoDB Find", start, Some(session.capabilities.server_version.clone()), safe_limit as usize).await
+        }).await
     } else {
         Err("Active connection is not MongoDB".to_string())
     }
@@ -2841,20 +3177,97 @@ pub async fn mongodb_insert_document(
     collection: String,
     doc_json: String,
 ) -> Result<String, String> {
-    let lock = db_mgr.sessions.lock().await;
-    let session = lock
-        .get(&connection_id)
-        .ok_or_else(|| "Database connection not active".to_string())?;
+    let session = {
+        let lock = db_mgr.sessions.lock().await;
+        lock.get(&connection_id)
+            .cloned()
+            .ok_or_else(|| "Database connection not active".to_string())?
+    };
+
+    if session.config.read_only {
+        return Err("Database session is in read-only mode".to_string());
+    }
 
     if let DriverInstance::Mongo(client) = &session.driver {
-        let db = client.database(get_effective_mongo_db(&session.config.database));
+        let effective_db = get_effective_mongo_db(&session.config.database);
+        validate_mongo_name(effective_db, "database name")?;
+        validate_mongo_name(&collection, "collection name")?;
+        let db = client.database(effective_db);
         let coll = db.collection::<mongodb::bson::Document>(&collection);
-
+        if doc_json.len() > 15 * 1024 * 1024 {
+            return Err("MongoDB document input exceeds the 15 MiB desktop limit.".into());
+        }
         let doc: mongodb::bson::Document = serde_json::from_str(&doc_json).map_err(|e| e.to_string())?;
-        let res = coll.insert_one(doc, None).await.map_err(|e| e.to_string())?;
+        if doc.is_empty() {
+            return Err("MongoDB insert requires a non-empty document.".into());
+        }
+        let bson_size = mongodb::bson::to_vec(&doc)
+            .map_err(|e| format!("Could not validate MongoDB document size: {}", e))?.len();
+        if bson_size > 15 * 1024 * 1024 {
+            return Err("MongoDB BSON document exceeds the 15 MiB desktop limit.".into());
+        }
+        crate::store::audit::enforce_policy_permission("db_execute_operation")?;
+        let timeout_secs = session.config.timeout_seconds.unwrap_or(30).clamp(3, 120);
+        let res = mongo_operation_timeout("document insert", timeout_secs, coll.insert_one(doc, None)).await?;
 
         Ok(format!("{:?}", res.inserted_id))
     } else {
         Err("Active connection is not MongoDB".to_string())
+    }
+}
+
+#[cfg(test)]
+mod mongo_input_validation_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_empty_oversized_and_control_character_names() {
+        assert!(validate_mongo_name("", "collection name").is_err());
+        assert!(validate_mongo_name(&"x".repeat(256), "collection name").is_err());
+        assert!(validate_mongo_name("users\nadmin", "collection name").is_err());
+        assert!(validate_mongo_name("users\0admin", "collection name").is_err());
+        assert!(validate_mongo_name(" users", "collection name").is_err());
+        assert!(validate_mongo_name("users ", "collection name").is_err());
+        assert!(validate_mongo_name("users\t", "collection name").is_err());
+    }
+
+    #[test]
+    fn database_names_reject_mongo_reserved_characters() {
+        for bad in ["app.db", "app/db", r"app\db", "app$db", "app?db", "app|db"] {
+            assert!(validate_mongo_name(bad, "database name").is_err(), "accepted {:?}", bad);
+        }
+    }
+
+    #[test]
+    fn collection_names_reject_surrounding_whitespace() {
+        assert!(validate_mongo_name(" users ", "collection name").is_err());
+        assert!(validate_mongo_name("users.items", "collection name").is_ok());
+    }
+
+    #[test]
+    fn non_finite_bson_doubles_serialize_as_null() {
+        assert_eq!(bson_to_clean_json(mongodb::bson::Bson::Double(f64::NAN)), serde_json::Value::Null);
+        assert_eq!(bson_to_clean_json(mongodb::bson::Bson::Double(f64::INFINITY)), serde_json::Value::Null);
+    }
+
+    #[test]
+    fn relaxed_extended_json_values_are_escaped() {
+        let oid = relax_to_strict_json(r#"ObjectId("a\"b")"#);
+        let parsed: serde_json::Value = serde_json::from_str(&oid).expect("escaped ObjectId JSON");
+        assert_eq!(parsed["$oid"], "a\"b");
+        let date = relax_to_strict_json(r#"ISODate("2026-01-01\"T00:00:00Z")"#);
+        let parsed: serde_json::Value = serde_json::from_str(&date).expect("escaped ISODate JSON");
+        assert_eq!(parsed["$date"], "2026-01-01\"T00:00:00Z");
+    }
+
+    #[test]
+    fn rejects_unclosed_method_argument_lists() {
+        assert!(extract_paren_args("find({", "find").is_err());
+    }
+
+    #[test]
+    fn accepts_normal_database_and_collection_names() {
+        assert!(validate_mongo_name("application_db", "database name").is_ok());
+        assert!(validate_mongo_name("user_profiles", "collection name").is_ok());
     }
 }

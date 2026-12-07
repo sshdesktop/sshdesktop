@@ -1,7 +1,8 @@
 import React from 'react';
 import { 
   Folder, FileText, FileCode, Download, Upload, Terminal, Eye, Copy, 
-  Scissors, Info, Archive, PackageOpen, Trash2, ClipboardPaste, RefreshCw, Plus, HardDrive 
+  Scissors, Info, Archive, PackageOpen, Trash2, ClipboardPaste, RefreshCw, Plus, HardDrive,
+  Key, Users
 } from 'lucide-react';
 import { RemoteFile, ContextMenuState } from '../types';
 import { PortalContextMenu } from '../../../components/PortalContextMenu';
@@ -25,7 +26,10 @@ interface FinderContextMenuProps {
   onPaste: () => void;
   onRename: () => void;
   onGetInfo: () => void;
+  onChmod?: (file: RemoteFile) => void;
+  onChown?: (file: RemoteFile) => void;
   onCalculateFolderSize?: (folderName: string) => void;
+  onBrowseArchive?: (file: RemoteFile) => void;
   onExtract: (file: RemoteFile) => void;
   onCompress: (type: 'zip' | 'tar.gz') => void;
   onDelete: () => void;
@@ -55,7 +59,10 @@ export const FinderContextMenu: React.FC<FinderContextMenuProps> = ({
   onPaste,
   onRename,
   onGetInfo,
+  onChmod,
+  onChown,
   onCalculateFolderSize,
+  onBrowseArchive,
   onExtract,
   onCompress,
   onDelete,
@@ -79,7 +86,7 @@ export const FinderContextMenu: React.FC<FinderContextMenuProps> = ({
           {contextMenu.file.type === 'file' ? (
             <>
               <div 
-                onClick={() => { onOpenTarget(contextMenu.file!.name); onClose(); }}
+                onClick={() => { onOpenTarget(contextMenu.file!.fullPath || contextMenu.file!.name); onClose(); }}
                 className="px-3.5 py-1.5 hover:bg-blue-600 hover:text-white flex items-center space-x-2 cursor-pointer font-medium"
               >
                 <FileCode className="w-3.5 h-3.5" />
@@ -117,7 +124,7 @@ export const FinderContextMenu: React.FC<FinderContextMenuProps> = ({
             <>
               <div 
                 onClick={() => { 
-                  const targetPath = currentPath === '/' ? `/${contextMenu.file!.name}` : `${currentPath}/${contextMenu.file!.name}`;
+                  const targetPath = contextMenu.file!.fullPath || (currentPath === '/' ? `/${contextMenu.file!.name}` : `${currentPath}/${contextMenu.file!.name}`);
                   onNavigateTo(targetPath); 
                   onClose(); 
                 }}
@@ -125,6 +132,13 @@ export const FinderContextMenu: React.FC<FinderContextMenuProps> = ({
               >
                 <Folder className="w-3.5 h-3.5" />
                 <span>Open Folder</span>
+              </div>
+              <div 
+                onClick={() => { onDownloadFile(contextMenu.file); onClose(); }}
+                className="px-3.5 py-1.5 hover:bg-emerald-600 hover:text-white flex items-center space-x-2 cursor-pointer font-medium text-emerald-400"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Download as Archive (.tar.gz)</span>
               </div>
               {onCalculateFolderSize && (
                 <div 
@@ -200,20 +214,55 @@ export const FinderContextMenu: React.FC<FinderContextMenuProps> = ({
             <span className="text-[10px] text-gray-400 font-mono">⌘I</span>
           </div>
 
-          {/* Extract archive option */}
+          {onChmod && (
+            <div 
+              onClick={() => { onChmod(contextMenu.file!); onClose(); }}
+              className="px-3.5 py-1.5 hover:bg-amber-600 hover:text-white flex items-center space-x-2 cursor-pointer font-medium text-amber-300"
+            >
+              <Key className="w-3.5 h-3.5" />
+              <span>Permissions (chmod)...</span>
+            </div>
+          )}
+
+          {onChown && (
+            <div 
+              onClick={() => { onChown(contextMenu.file!); onClose(); }}
+              className="px-3.5 py-1.5 hover:bg-purple-600 hover:text-white flex items-center space-x-2 cursor-pointer font-medium text-purple-300"
+            >
+              <Users className="w-3.5 h-3.5" />
+              <span>Ownership (chown)...</span>
+            </div>
+          )}
+
+          {/* Archive options */}
           {(contextMenu.file.name.endsWith('.tar.gz') || 
             contextMenu.file.name.endsWith('.tgz') || 
             contextMenu.file.name.endsWith('.tar.bz2') || 
+            contextMenu.file.name.endsWith('.tbz2') || 
+            contextMenu.file.name.endsWith('.tar.xz') || 
+            contextMenu.file.name.endsWith('.txz') || 
             contextMenu.file.name.endsWith('.tar') || 
             contextMenu.file.name.endsWith('.zip') || 
+            contextMenu.file.name.endsWith('.7z') || 
             contextMenu.file.name.endsWith('.gz')) && (
-            <div 
-              onClick={() => { onExtract(contextMenu.file!); onClose(); }}
-              className="px-3.5 py-1.5 hover:bg-emerald-600 hover:text-white flex items-center space-x-2 cursor-pointer font-medium text-emerald-300"
-            >
-              <PackageOpen className="w-3.5 h-3.5" />
-              <span>Extract Archive Here</span>
-            </div>
+            <>
+              {onBrowseArchive && (
+                <div 
+                  onClick={() => { onBrowseArchive(contextMenu.file!); onClose(); }}
+                  className="px-3.5 py-1.5 hover:bg-blue-600 hover:text-white flex items-center space-x-2 cursor-pointer font-medium text-blue-300"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>Browse Archive Contents</span>
+                </div>
+              )}
+              <div 
+                onClick={() => { onExtract(contextMenu.file!); onClose(); }}
+                className="px-3.5 py-1.5 hover:bg-emerald-600 hover:text-white flex items-center space-x-2 cursor-pointer font-medium text-emerald-300"
+              >
+                <PackageOpen className="w-3.5 h-3.5" />
+                <span>Extract Archive Here</span>
+              </div>
+            </>
           )}
 
           {/* Compress options */}

@@ -2,8 +2,11 @@ import React, { useState, useEffect } from 'react';
 import { Folder, Archive, FileText, HardDrive, FileCode, Download, Terminal, X, Copy, RefreshCw } from 'lucide-react';
 import { RemoteFile, getFileKind } from '../types';
 import { sftpChmod, sftpFolderSize, sftpListDir } from '../../../lib/tauri-bridge';
+import { PortalModal } from '../../../components/PortalModal';
+import { appAlert } from '../../../lib/app-dialog';
 
 interface GetInfoModalProps {
+  isOpen?: boolean;
   getInfoTarget: RemoteFile | null;
   currentPath: string;
   activeConnId: string;
@@ -16,6 +19,7 @@ interface GetInfoModalProps {
 }
 
 export const GetInfoModal: React.FC<GetInfoModalProps> = ({
+  isOpen = true,
   getInfoTarget,
   currentPath,
   activeConnId,
@@ -30,7 +34,19 @@ export const GetInfoModal: React.FC<GetInfoModalProps> = ({
   const [itemCount, setItemCount] = useState<number | null>(null);
   const [isCalculating, setIsCalculating] = useState(false);
 
-  const targetPath = !getInfoTarget ? '' : currentPath === '/' ? `/${getInfoTarget.name}` : `${currentPath}/${getInfoTarget.name}`;
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onClose]);
+
+  const targetPath = !getInfoTarget 
+    ? '' 
+    : getInfoTarget.fullPath || (currentPath === '/' ? `/${getInfoTarget.name}` : `${currentPath}/${getInfoTarget.name}`);
 
   useEffect(() => {
     if (getInfoTarget?.type === 'dir') {
@@ -60,16 +76,12 @@ export const GetInfoModal: React.FC<GetInfoModalProps> = ({
     }
   }, [getInfoTarget, targetPath, activeConnId]);
 
-  if (!getInfoTarget) return null;
+  if (!isOpen || !getInfoTarget) return null;
 
   return (
-    <div 
-      className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-in fade-in duration-150"
-      onClick={onClose}
-    >
+    <PortalModal isOpen={Boolean(getInfoTarget)} onClose={onClose}>
       <div 
         className="bg-[#1e1e2e]/98 border border-white/20 rounded-3xl w-full max-w-md shadow-2xl overflow-hidden flex flex-col text-xs font-sans max-h-[88vh]"
-        onClick={e => e.stopPropagation()}
       >
         {/* macOS Window Chrome Header */}
         <div className="flex items-center justify-between px-4 py-2.5 bg-[#14141e]/90 border-b border-white/10 shrink-0">
@@ -240,7 +252,7 @@ export const GetInfoModal: React.FC<GetInfoModalProps> = ({
                         onReload();
                         showToast(`Permissions updated to ${p.mode}`);
                       } catch (err: any) {
-                        alert(`Failed to set mode: ${err?.message || err}`);
+                        appAlert(`Failed to set mode: ${err?.message || err}`, { title: 'Permission Error', variant: 'error' });
                       }
                     }}
                     className="px-2 py-1 rounded-lg bg-white/5 hover:bg-blue-600 hover:text-white text-[10px] font-mono text-gray-300 text-center transition-colors border border-white/5"
@@ -261,7 +273,7 @@ export const GetInfoModal: React.FC<GetInfoModalProps> = ({
               <>
                 <button
                   onClick={() => {
-                    onEdit(getInfoTarget.name);
+                    onEdit(getInfoTarget.fullPath || getInfoTarget.name);
                     onClose();
                   }}
                   className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-medium shadow-md transition-colors flex items-center space-x-1"
@@ -298,6 +310,6 @@ export const GetInfoModal: React.FC<GetInfoModalProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </PortalModal>
   );
 };

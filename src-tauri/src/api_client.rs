@@ -1,3 +1,17 @@
+fn valid_http_header_name(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+    })
+}
+
+fn valid_http_header_value(value: &str) -> bool {
+    value.bytes().all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 use std::collections::HashMap;
 use std::time::Instant;
 use serde::{Deserialize, Serialize};
@@ -60,7 +74,7 @@ pub struct ApiResponse {
 const B64_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn to_base64(bytes: &[u8]) -> String {
-    let mut result = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    let mut result = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0];
         let b1 = chunk.get(1).copied().unwrap_or(0);
@@ -86,12 +100,33 @@ pub async fn api_send_request(
     state: tauri::State<'_, AppState>,
     req: ApiRequest,
 ) -> Result<ApiResponse, String> {
-    if req.url.trim().is_empty() {
-        return Err("Target URL cannot be empty".to_string());
+    if req.url.trim().is_empty() || req.url.len() > 8192 {
+        return Err("Target URL must be between 1 and 8192 characters.".to_string());
+    }
+    if req.headers.len() > 100 || req.query_params.len() > 200
+        || req.form_data.as_ref().map(|items| items.len() > 1000).unwrap_or(false) {
+        return Err("A request may contain at most 100 headers and 200 query parameters.".into());
+    }
+    if req.headers.iter().filter(|h| h.enabled).any(|h| h.key.len() > 256 || h.value.len() > 8192)
+        || req.query_params.iter().filter(|q| q.enabled).any(|q| q.key.len() > 2048 || q.value.len() > 8192)
+    {
+        return Err("A request header or query parameter exceeds the supported size limit.".into());
+    }
+    for header in req.headers.iter().filter(|h| h.enabled && !h.key.trim().is_empty()) {
+        if !valid_http_header_name(header.key.trim()) || !valid_http_header_value(&header.value) {
+            return Err("Invalid HTTP header name or value.".into());
+        }
+    }
+    if req.raw_body.as_ref().map(|b| b.len() > 10 * 1024 * 1024).unwrap_or(false)
+        || req.form_data.as_ref().map(|items| items.iter().filter(|i| i.enabled).fold(0usize, |total, i| total.saturating_add(i.key.len()).saturating_add(i.value.len())) > 10 * 1024 * 1024).unwrap_or(false)
+    {
+        return Err("HTTP request body cannot exceed 10 MiB.".into());
     }
 
     let raw_url = req.url.trim();
-    let formatted_url = if !raw_url.starts_with("http://") && !raw_url.starts_with("https://") {
+    let has_http_scheme = raw_url.get(..7).map(|s| s.eq_ignore_ascii_case("http://")).unwrap_or(false)
+        || raw_url.get(..8).map(|s| s.eq_ignore_ascii_case("https://")).unwrap_or(false);
+    let formatted_url = if !has_http_scheme {
         format!("http://{}", raw_url)
     } else {
         raw_url.to_string()
@@ -101,21 +136,28 @@ pub async fn api_send_request(
         .map_err(|e| format!("Invalid URL '{}': {}", formatted_url, e))?;
 
     let scheme = parsed_url.scheme();
-    let original_host = parsed_url.host_str().unwrap_or("127.0.0.1").to_string();
+    if !matches!(scheme, "http" | "https") {
+        return Err("Only http:// and https:// URLs are supported".to_string());
+    }
+    if parsed_url.host_str().is_none() {
+        return Err("Target URL must include a valid host".to_string());
+    }
+    if !parsed_url.username().is_empty() || parsed_url.password().is_some() {
+        return Err("Credentials in the URL are not supported; use the Authorization header instead.".into());
+    }
+    let original_host = parsed_url.host_str().unwrap().to_string();
     let default_port = if scheme == "https" { 443 } else { 80 };
     let original_port = parsed_url.port().unwrap_or(default_port);
 
     // Route through SSH when enabled
     if req.use_ssh_tunnel {
-        let conn_id = match req.conn_id.as_deref() {
-            Some(id) if !id.trim().is_empty() => id.to_string(),
-            _ => {
-                let connections = state.connections.lock();
-                connections.keys().next().cloned().ok_or_else(|| {
-                    "No active SSH connection found. Please connect to an SSH server in SSH Desktop to route requests through SSH, or toggle SSH Tunnel OFF for direct requests.".to_string()
-                })?
-            }
-        };
+        let conn_id = req.conn_id.as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| "Select an SSH connection before enabling SSH tunneling.".to_string())?
+            .to_string();
+        if !state.connections.lock().contains_key(&conn_id) {
+            return Err(format!("SSH connection '{}' is not available. Select an active connection.", conn_id));
+        }
 
         // 1. Primary path: Execute request via remote SSH server (natively handles HTTPS, TLS/SNI, and public/internal APIs)
         match execute_remote_ssh_request(&state, &conn_id, &req, &parsed_url).await {
@@ -168,20 +210,27 @@ async fn execute_remote_ssh_request(
     }
     let target_url_str = target_url.to_string();
 
-    // 2. Build curl arguments
+    // 2. Build curl arguments. Restrict methods before interpolating into a remote shell command.
+    let method = req.method.trim().to_ascii_uppercase();
+    if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS") {
+        return Err(format!("Unsupported HTTP method '{}'", req.method));
+    }
     let timeout_secs = req.timeout_seconds.unwrap_or(30).clamp(1, 300);
-    let mut curl_args = format!("-s -S -i -X {} --max-time {}", req.method.to_uppercase(), timeout_secs);
+    let mut curl_args = format!("-s -S -i --globoff --proto =http,https --proto-redir =http,https -X {} --max-time {} --max-filesize 7340032", method, timeout_secs);
 
     if req.follow_redirects.unwrap_or(true) {
         curl_args.push_str(" -L");
     }
-    if !req.verify_ssl.unwrap_or(false) {
+    if req.verify_ssl == Some(false) {
         curl_args.push_str(" -k");
     }
 
     let mut has_content_type = false;
     for h in &req.headers {
         if h.enabled && !h.key.trim().is_empty() {
+            if h.key.chars().any(|c| c == '\r' || c == '\n') || h.value.chars().any(|c| c == '\r' || c == '\n') {
+                return Err("HTTP header names and values cannot contain line breaks.".into());
+            }
             let key = h.key.trim();
             if key.eq_ignore_ascii_case("content-type") {
                 has_content_type = true;
@@ -225,6 +274,24 @@ async fn execute_remote_ssh_request(
                 None
             }
         }
+        "form-data" => {
+            if has_content_type {
+                return Err("Do not set Content-Type manually for multipart form-data; curl generates the required boundary.".into());
+            }
+            if let Some(items) = &req.form_data {
+                for item in items.iter().filter(|item| item.enabled && !item.key.trim().is_empty()) {
+                    if item.item_type.eq_ignore_ascii_case("file") {
+                        return Err("Local file parts cannot be read by the remote SSH host. Disable SSH tunneling or use a text form field.".into());
+                    }
+                    let field = format!("{}={}", item.key, item.value);
+                    // shell_quote already supplies the complete shell token. Do not
+                    // wrap it in another pair of single quotes, which breaks escaping
+                    // for apostrophes and can expose shell metacharacters.
+                    curl_args.push_str(&format!(" --form-string {}", shell_quote(&field)));
+                }
+            }
+            None
+        }
         "text" | "raw" => {
             if let Some(raw) = &req.raw_body {
                 if !has_content_type {
@@ -235,32 +302,31 @@ async fn execute_remote_ssh_request(
                 None
             }
         }
-        _ => None,
+        "none" | "" => None,
+        other => return Err(format!("Unsupported HTTP body type '{}'", other)),
     };
 
     curl_args.push_str(&format!(" '{}'", target_url_str.replace('\'', "'\\''")));
 
-    // 3. Assemble shell pipeline with base64 for safe binary/text transfer
-    let remote_cmd = if let Some(body_bytes) = body_bytes_opt {
+    // Use bash pipefail so a failed remote curl command is not hidden by a
+    // successful base64 process at the end of the pipeline.
+    let pipeline = if let Some(body_bytes) = body_bytes_opt {
         let b64 = to_base64(&body_bytes);
-        format!("printf '%s' '{}' | base64 -d | curl {} --data-binary @- 2>&1 | base64", b64, curl_args)
+        format!("printf '%s' '{}' | base64 -d | curl {} --data-binary @- 2>&1 | head -c 7340032 | base64", b64, curl_args)
     } else {
-        format!("curl {} 2>&1 | base64", curl_args)
+        format!("curl {} 2>&1 | head -c 7340032 | base64", curl_args)
     };
+    let remote_cmd = format!("bash -o pipefail -c {}", shell_quote(&pipeline));
 
     let start_time = Instant::now();
     let (stdout, exit_code) = crate::ssh::exec::run_cmd(state, conn_id, &remote_cmd).await;
     let duration_ms = start_time.elapsed().as_millis() as u64;
 
-    // Decode base64 stdout
-    let raw_bytes = if let Some(bytes) = crate::database::tunnel::from_base64(&stdout) {
-        bytes
-    } else {
-        if exit_code != 0 && stdout.trim().is_empty() {
-            return Err("Remote SSH process failed to execute request. Ensure the remote SSH server is reachable and active.".to_string());
-        }
-        stdout.into_bytes()
-    };
+    let raw_bytes = crate::database::tunnel::from_base64(&stdout)
+        .unwrap_or_else(|| stdout.into_bytes());
+    if exit_code != 0 {
+        return Err(format!("Remote API request failed (exit code {}): {}", exit_code, String::from_utf8_lossy(&raw_bytes).trim()));
+    }
 
     parse_curl_bytes(&raw_bytes, duration_ms, &target_url_str, conn_id)
 }
@@ -336,11 +402,15 @@ fn parse_curl_bytes(
 
     let status_line = lines.next().ok_or_else(|| "Empty HTTP status line from SSH response".to_string())?;
     let mut status_parts = status_line.split_whitespace();
-    let _http_version = status_parts.next().unwrap_or("HTTP/1.1");
-    let status_code: u16 = status_parts
-        .next()
+    let http_version = status_parts.next()
+        .ok_or_else(|| "Missing HTTP protocol version in SSH response".to_string())?;
+    if !matches!(http_version, "HTTP/1.0" | "HTTP/1.1" | "HTTP/2" | "HTTP/2.0") {
+        return Err(format!("Invalid HTTP protocol version in SSH response: {}", http_version));
+    }
+    let status_code: u16 = status_parts.next()
         .and_then(|c| c.parse().ok())
-        .unwrap_or(200);
+        .filter(|code| (100..=599).contains(code))
+        .ok_or_else(|| "Invalid or missing HTTP status code in SSH response".to_string())?;
     let status_text = status_parts.collect::<Vec<_>>().join(" ");
 
     let mut headers = HashMap::new();
@@ -402,7 +472,13 @@ async fn execute_local_tunneled_request(
     let tunneled_url = url::Url::parse(&tunneled_url_str)
         .map_err(|e| format!("Failed to parse tunneled URL: {}", e))?;
 
-    let mut direct_resp = execute_direct_request(req, &tunneled_url).await?;
+    let response = execute_direct_request(req, &tunneled_url).await;
+    // This tunnel exists only for this HTTP request; always release it, including
+    // when the local request fails or times out.
+    if let Err(stop_error) = crate::ssh::tunnel::ssh_stop_tunnel(local_tunnel_port.to_string()).await {
+        log::warn!("SSH Desktop: Failed to close temporary API tunnel on local port {}: {}", local_tunnel_port, stop_error);
+    }
+    let mut direct_resp = response?;
     direct_resp.tunnel_used = true;
     direct_resp.tunneled_target = Some(format!("127.0.0.1:{} (via local :{})", original_port, local_tunnel_port));
     direct_resp.effective_url = parsed_url.to_string();
@@ -434,7 +510,7 @@ async fn execute_direct_request(
     let timeout_secs = req.timeout_seconds.unwrap_or(30).clamp(1, 300);
     let mut builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(timeout_secs))
-        .danger_accept_invalid_certs(!req.verify_ssl.unwrap_or(false));
+        .danger_accept_invalid_certs(req.verify_ssl == Some(false));
 
     if let Some(false) = req.follow_redirects {
         builder = builder.redirect(reqwest::redirect::Policy::none());
@@ -442,7 +518,7 @@ async fn execute_direct_request(
 
     let client = builder.build().map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
-    let method = match req.method.to_uppercase().as_str() {
+    let method = match req.method.trim().to_ascii_uppercase().as_str() {
         "GET" => reqwest::Method::GET,
         "POST" => reqwest::Method::POST,
         "PUT" => reqwest::Method::PUT,
@@ -501,8 +577,27 @@ async fn execute_direct_request(
         "form-data" => {
             if let Some(items) = &req.form_data {
                 let mut form = reqwest::multipart::Form::new();
+                let mut total_file_bytes = 0u64;
                 for item in items.iter().filter(|i| i.enabled && !i.key.trim().is_empty()) {
-                    form = form.text(item.key.clone(), item.value.clone());
+                    if item.item_type.eq_ignore_ascii_case("file") {
+                        let metadata = tokio::fs::metadata(&item.value).await
+                            .map_err(|e| format!("Failed to inspect multipart file '{}': {}", item.value, e))?;
+                        if !metadata.is_file() {
+                            return Err("Multipart file parts must be regular files.".into());
+                        }
+                        total_file_bytes = total_file_bytes.saturating_add(metadata.len());
+                        if total_file_bytes > 10 * 1024 * 1024 {
+                            return Err("Combined multipart file data cannot exceed 10 MiB.".into());
+                        }
+                        let bytes = tokio::fs::read(&item.value).await
+                            .map_err(|e| format!("Failed to read multipart file '{}': {}", item.value, e))?;
+                        let filename = std::path::Path::new(&item.value).file_name()
+                            .and_then(|name| name.to_str()).filter(|name| !name.is_empty())
+                            .unwrap_or("upload.bin").to_string();
+                        form = form.part(item.key.clone(), reqwest::multipart::Part::bytes(bytes).file_name(filename));
+                    } else {
+                        form = form.text(item.key.clone(), item.value.clone());
+                    }
                 }
                 req_builder = req_builder.multipart(form);
             }
@@ -515,7 +610,8 @@ async fn execute_direct_request(
                 req_builder = req_builder.body(raw.clone());
             }
         }
-        _ => {}
+        "none" | "" => {}
+        other => return Err(format!("Unsupported HTTP body type '{}'", other)),
     }
 
     let start_time = Instant::now();
@@ -535,10 +631,21 @@ async fn execute_direct_request(
         }
     }
 
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed to read response body: {}", e))?;
+    // Bound response memory use even when the server omits Content-Length.
+    const MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
+    if response.content_length().map(|n| n > MAX_RESPONSE_BYTES as u64).unwrap_or(false) {
+        return Err("Response body exceeds the 10 MiB limit".to_string());
+    }
+    let mut response = response;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await
+        .map_err(|e| format!("Failed to read response body: {}", e))? {
+        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err("Response body exceeds the 10 MiB limit".to_string());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let bytes = body;
     let size_bytes = bytes.len();
 
     let (body_text, is_binary, is_json) = match std::str::from_utf8(&bytes) {

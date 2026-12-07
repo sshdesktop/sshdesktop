@@ -10,7 +10,7 @@ import {
   Copy, Clipboard, CornerDownLeft, RotateCcw
 } from 'lucide-react';
 import { SshSessionTab } from '../types';
-import { terminalCreate, terminalWrite, terminalResize, terminalClose, sshLaunchPutty } from '../../../lib/tauri-bridge';
+import { isTauri, terminalCreate, terminalWrite, terminalResize, terminalClose, sshLaunchPutty } from '../../../lib/tauri-bridge';
 import { listen } from '@tauri-apps/api/event';
 import { useSshStore } from '../sshStore';
 import { PortalContextMenu } from '../../../components/PortalContextMenu';
@@ -111,6 +111,8 @@ export default function SshSessionTerminal({
 
   const { terminalFontSize, terminalTheme, setTerminalFontSize, addAuditLog } = useSshStore();
   const [isRecording, setIsRecording] = useState(false);
+  const isRecordingRef = useRef(false);
+  useEffect(() => { isRecordingRef.current = isRecording; }, [isRecording]);
   const [recordedLines, setRecordedLines] = useState<string[]>([]);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [latency, setLatency] = useState<number>(session.latencyMs || Math.floor(12 + Math.random() * 15));
@@ -149,7 +151,7 @@ export default function SshSessionTerminal({
       const text = await navigator.clipboard.readText();
       if (text) {
         const bytes = Array.from(new TextEncoder().encode(text));
-        await terminalWrite(session.connId, bytes);
+        await terminalWrite(session.terminalId, bytes);
       }
     } catch (err) {
       console.warn('Clipboard paste notice:', err);
@@ -165,7 +167,7 @@ export default function SshSessionTerminal({
   const handleClearScreen = () => {
     termRef.current?.clear();
     const bytes = Array.from(new TextEncoder().encode('clear\r'));
-    terminalWrite(session.connId, bytes).catch(() => {});
+    terminalWrite(session.terminalId, bytes).catch(() => {});
     setContextMenu(null);
   };
 
@@ -230,9 +232,48 @@ export default function SshSessionTerminal({
       } catch {}
     }, 50);
 
-    // Keyboard Key Event Handler: Arrow keys, Home, End, Delete
+    // Keyboard Key Event Handler: Smart Copy/Paste, Curses-safe Arrow keys, Home, End, Delete
     term.attachCustomKeyEventHandler((e: KeyboardEvent) => {
-      // Home Key
+      const isCmdOrCtrl = e.ctrlKey || e.metaKey;
+
+      // 1. Smart Copy: Ctrl+C / Cmd+C copies active selection if one exists;
+      // If nothing is highlighted, do not intercept so standard SIGINT (\x03) passes natively to remote shell!
+      if (isCmdOrCtrl && !e.shiftKey && (e.key === 'c' || e.key === 'C')) {
+        const selection = term.getSelection();
+        if (selection && selection.length > 0) {
+          if (e.type === 'keydown') {
+            navigator.clipboard.writeText(selection).then(() => {
+              setCopiedNotification(true);
+              setTimeout(() => setCopiedNotification(false), 2000);
+            }).catch(() => {});
+          }
+          return false;
+        }
+        return true;
+      }
+
+      // 2. Direct Paste: Ctrl+V / Cmd+V / Ctrl+Shift+V writes clipboard text directly to remote PTY
+      if (isCmdOrCtrl && (e.key === 'v' || e.key === 'V')) {
+        if (e.type === 'keydown') {
+          navigator.clipboard.readText().then(text => {
+            if (text) {
+              const bytes = Array.from(new TextEncoder().encode(text));
+              terminalWrite(session.terminalId, bytes).catch(() => {});
+            }
+          }).catch(() => {});
+        }
+        return false;
+      }
+
+      // 3. Select All: Ctrl+A / Cmd+A
+      if (isCmdOrCtrl && (e.key === 'a' || e.key === 'A')) {
+        if (e.type === 'keydown') {
+          term.selectAll();
+        }
+        return false;
+      }
+
+      // 4. Home Key
       if (e.key === 'Home' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad7')) {
         if (e.type === 'keydown') {
           const seq = e.ctrlKey ? '\x1b[1;5H' : e.shiftKey ? '\x1b[1;2H' : '\x1b[1~';
@@ -241,7 +282,7 @@ export default function SshSessionTerminal({
         return false;
       }
 
-      // End Key
+      // 5. End Key
       if (e.key === 'End' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad1')) {
         if (e.type === 'keydown') {
           const seq = e.ctrlKey ? '\x1b[1;5F' : e.shiftKey ? '\x1b[1;2F' : '\x1b[4~';
@@ -250,43 +291,44 @@ export default function SshSessionTerminal({
         return false;
       }
 
-      // Left Arrow Key
-      if (e.key === 'ArrowLeft' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad4')) {
-        if (e.type === 'keydown') {
-          const seq = e.altKey ? '\x1bb' : e.ctrlKey ? '\x1b[1;5D' : e.shiftKey ? '\x1b[1;2D' : '\x1b[D';
-          terminalWrite(session.terminalId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
+      // 6. Modified Arrow Keys (Alt for word jumping, Ctrl for readline cursor skip)
+      // Unmodified arrow keys pass through to xterm natively so curses applications (vim, nano, htop, less)
+      // receive DECCKM application cursor keys (\x1bOA..\x1bOD) without being corrupted!
+      if (e.altKey || e.ctrlKey || e.shiftKey) {
+        if (e.key === 'ArrowLeft' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad4')) {
+          if (e.type === 'keydown') {
+            const seq = e.altKey ? '\x1bb' : e.ctrlKey ? '\x1b[1;5D' : '\x1b[1;2D';
+            terminalWrite(session.terminalId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
+          }
+          return false;
         }
-        return false;
+
+        if (e.key === 'ArrowRight' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad6')) {
+          if (e.type === 'keydown') {
+            const seq = e.altKey ? '\x1bf' : e.ctrlKey ? '\x1b[1;5C' : '\x1b[1;2C';
+            terminalWrite(session.terminalId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
+          }
+          return false;
+        }
+
+        if (e.key === 'ArrowUp' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad8')) {
+          if (e.type === 'keydown') {
+            const seq = e.ctrlKey ? '\x1b[1;5A' : '\x1b[1;2A';
+            terminalWrite(session.terminalId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
+          }
+          return false;
+        }
+
+        if (e.key === 'ArrowDown' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad2')) {
+          if (e.type === 'keydown') {
+            const seq = e.ctrlKey ? '\x1b[1;5B' : '\x1b[1;2B';
+            terminalWrite(session.terminalId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
+          }
+          return false;
+        }
       }
 
-      // Right Arrow Key
-      if (e.key === 'ArrowRight' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad6')) {
-        if (e.type === 'keydown') {
-          const seq = e.altKey ? '\x1bf' : e.ctrlKey ? '\x1b[1;5C' : e.shiftKey ? '\x1b[1;2C' : '\x1b[C';
-          terminalWrite(session.terminalId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
-        }
-        return false;
-      }
-
-      // Up Arrow Key
-      if (e.key === 'ArrowUp' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad8')) {
-        if (e.type === 'keydown') {
-          const seq = e.ctrlKey ? '\x1b[1;5A' : e.shiftKey ? '\x1b[1;2A' : '\x1b[A';
-          terminalWrite(session.terminalId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
-        }
-        return false;
-      }
-
-      // Down Arrow Key
-      if (e.key === 'ArrowDown' || (!e.getModifierState?.('NumLock') && e.code === 'Numpad2')) {
-        if (e.type === 'keydown') {
-          const seq = e.ctrlKey ? '\x1b[1;5B' : e.shiftKey ? '\x1b[1;2B' : '\x1b[B';
-          terminalWrite(session.terminalId, Array.from(new TextEncoder().encode(seq))).catch(() => {});
-        }
-        return false;
-      }
-
-      // Delete Key
+      // 7. Delete Key
       if (e.key === 'Delete' || (!e.getModifierState?.('NumLock') && e.code === 'NumpadDecimal')) {
         if (e.type === 'keydown') {
           terminalWrite(session.terminalId, Array.from(new TextEncoder().encode('\x1b[3~'))).catch(() => {});
@@ -318,7 +360,7 @@ export default function SshSessionTerminal({
     const onDataDisposable = term.onData((data) => {
       const bytes = Array.from(new TextEncoder().encode(data));
       terminalWrite(session.terminalId, bytes).catch(() => {});
-      if (isRecording) {
+      if (isRecordingRef.current) {
         setRecordedLines(prev => [...prev, data]);
       }
     });
@@ -334,7 +376,7 @@ export default function SshSessionTerminal({
 
       if (payload.text) {
         termRef.current.write(payload.text);
-        if (isRecording) {
+        if (isRecordingRef.current) {
           setRecordedLines(prev => [...prev, payload.text]);
         }
       } else if (payload.data && Array.isArray(payload.data)) {
@@ -537,13 +579,15 @@ export default function SshSessionTerminal({
           )}
 
           {/* Native PuTTY launcher button */}
-          <button
-            onClick={handleLaunchPutty}
-            className="p-1 rounded hover:bg-white/10 text-gray-400 hover:text-blue-400 transition-colors cursor-pointer ml-1"
-            title="Launch in Native PuTTY Client"
-          >
-            <ExternalLink className="w-3.5 h-3.5" />
-          </button>
+          {isTauri() && (
+            <button
+              onClick={handleLaunchPutty}
+              className="p-1 rounded hover:bg-white/10 text-gray-400 hover:text-blue-400 transition-colors cursor-pointer ml-1"
+              title="Launch in Native PuTTY Client"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+            </button>
+          )}
 
           {/* Clear screen */}
           <button

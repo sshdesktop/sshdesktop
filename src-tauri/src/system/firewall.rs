@@ -1,3 +1,32 @@
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn valid_firewall_port_or_service(value: &str) -> bool {
+    if let Ok(port) = value.parse::<u16>() {
+        return (1..=65535).contains(&port);
+    }
+    !value.is_empty() && value.len() <= 64
+        && value.as_bytes()[0].is_ascii_alphanumeric()
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn valid_zone(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 64
+        && value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+fn valid_ip_or_cidr(value: &str) -> bool {
+    let (ip, prefix) = value.split_once('/').unwrap_or((value, ""));
+    if ip.parse::<std::net::IpAddr>().is_err() {
+        return false;
+    }
+    if prefix.is_empty() {
+        return !value.contains('/');
+    }
+    prefix.parse::<u8>().map(|p| p <= if ip.contains(':') { 128 } else { 32 }).unwrap_or(false)
+}
+
 use serde::{Deserialize, Serialize};
 use crate::AppState;
 use crate::ssh::exec::{run_cmd, run_cmd_priv};
@@ -44,16 +73,17 @@ pub struct AddRulePayload {
     pub comment: Option<String>,
 }
 
-/// Detect whether ufw or firewalld is available on the remote system.
+/// Detect whether ufw, firewalld, nftables, or iptables is available on the remote system.
 pub async fn detect_firewall(state: &AppState, conn_id: &str) -> &'static str {
     let (out, _) = run_cmd(
         state,
         conn_id,
-        "if command -v ufw >/dev/null 2>&1; then echo 'ufw'; elif command -v firewall-cmd >/dev/null 2>&1; then echo 'firewalld'; elif command -v iptables >/dev/null 2>&1; then echo 'iptables'; else echo 'none'; fi",
+        "if command -v ufw >/dev/null 2>&1; then echo 'ufw'; elif command -v firewall-cmd >/dev/null 2>&1; then echo 'firewalld'; elif command -v nft >/dev/null 2>&1; then echo 'nftables'; elif command -v iptables >/dev/null 2>&1; then echo 'iptables'; else echo 'none'; fi",
     ).await;
     let out = out.trim().to_lowercase();
     if out.contains("ufw") { return "ufw"; }
     if out.contains("firewalld") { return "firewalld"; }
+    if out.contains("nftables") { return "nftables"; }
     if out.contains("iptables") { return "iptables"; }
     "none"
 }
@@ -233,7 +263,8 @@ pub async fn firewall_rules(
                         let num_str = line[1..close].trim();
                         if let Ok(num) = num_str.parse::<u32>() {
                             let rest = line[close + 1..].trim();
-                            let parts: Vec<&str> = rest.split_whitespace().collect();
+                            let raw_parts: Vec<&str> = rest.split_whitespace().collect();
+                            let parts: Vec<&str> = raw_parts.into_iter().filter(|p| !p.eq_ignore_ascii_case("(v6)")).collect();
                             if parts.len() >= 2 {
                                 let port_proto = parts[0];
                                 let action = parts[1].to_uppercase();
@@ -361,15 +392,17 @@ pub async fn firewall_add_rule_advanced(
     conn_id: String,
     payload: AddRulePayload,
 ) -> Result<String, String> {
+    crate::store::audit::enforce_policy_permission("firewall_add_rule_advanced")?;
     let port = payload.port.trim();
-    if port.is_empty() {
-        return Err("Port or service cannot be empty.".to_string());
+    if !valid_firewall_port_or_service(port) {
+        return Err("Invalid port or service name.".into());
     }
 
     let proto = match payload.protocol.to_lowercase().as_str() {
         "tcp" => "tcp",
         "udp" => "udp",
-        _ => "any",
+        "any" => "any",
+        _ => return Err("Protocol must be tcp, udp, or any.".into()),
     };
 
     let action = match payload.action.to_lowercase().as_str() {
@@ -377,42 +410,82 @@ pub async fn firewall_add_rule_advanced(
         "deny" | "block" => "deny",
         "reject" => "reject",
         "limit" => "limit",
-        _ => "allow",
+        _ => return Err("Invalid firewall action.".into()),
     };
 
     let direction = payload.direction.as_deref().unwrap_or("in").to_lowercase();
+    if direction != "in" && direction != "out" {
+        return Err("Direction must be in or out.".into());
+    }
     let from_ip = payload.from_ip.as_deref().unwrap_or("").trim();
+    if !from_ip.is_empty() && !from_ip.eq_ignore_ascii_case("anywhere") && !from_ip.eq_ignore_ascii_case("any") && !valid_ip_or_cidr(from_ip) {
+        return Err("Source must be a valid IP address or CIDR range.".into());
+    }
+    if let Some(zone) = payload.zone.as_deref() {
+        if !zone.trim().is_empty() && !valid_zone(zone.trim()) {
+            return Err("Invalid firewalld zone.".into());
+        }
+    }
+    if let Some(comment) = payload.comment.as_deref() {
+        if comment.len() > 128 || comment.chars().any(|ch| ch.is_control()) {
+            return Err("Firewall comments must be at most 128 printable characters.".into());
+        }
+    }
     let backend_choice = payload.backend.as_deref();
     let fw = if let Some(b) = backend_choice {
-        if b == "firewalld" { "firewalld" } else { "ufw" }
+        match b {
+            "firewalld" => "firewalld",
+            "ufw" => "ufw",
+            "iptables" => "iptables",
+            _ => return Err("Unsupported firewall backend.".into()),
+        }
     } else {
         detect_firewall(&state, &conn_id).await
     };
 
     let cmd = match fw {
         "firewalld" => {
-            let zone_flag = if let Some(ref z) = payload.zone {
-                if !z.trim().is_empty() { format!("--zone={}", z.trim()) } else { String::new() }
-            } else {
-                String::new()
-            };
-
-            // Check if port is numeric / range vs service name
-            let is_numeric = port.chars().any(|c| c.is_ascii_digit());
-            if is_numeric {
-                let p_arg = if proto == "any" { format!("{}/tcp", port) } else { format!("{}/{}", port, proto) };
-                if action == "allow" {
-                    format!("firewall-cmd --permanent {} --add-port={} 2>&1 && firewall-cmd --reload 2>&1", zone_flag, p_arg)
+            if direction == "out" {
+                return Err("Outbound firewalld rich rules are not supported by this operation.".into());
+            }
+            let zone_flag = payload.zone.as_deref()
+                .filter(|z| !z.trim().is_empty())
+                .map(|z| format!("--zone={}", z.trim()))
+                .unwrap_or_default();
+            if action == "limit" {
+                return Err("The limit action is not supported by this firewalld rule builder.".into());
+            }
+            if action == "allow" {
+                if port.parse::<u16>().is_ok() {
+                    let protocols: Vec<&str> = if proto == "any" { vec!["tcp", "udp"] } else { vec![proto] };
+                    let add_rules = protocols.iter()
+                        .map(|p| format!("firewall-cmd --permanent {} --add-port={}/{} 2>&1", zone_flag, port, p))
+                        .collect::<Vec<_>>().join(" && ");
+                    format!("{} && firewall-cmd --reload 2>&1", add_rules)
                 } else {
-                    format!("firewall-cmd --permanent {} --remove-port={} 2>&1 && firewall-cmd --reload 2>&1", zone_flag, p_arg)
-                }
-            } else {
-                // Service name
-                if action == "allow" {
                     format!("firewall-cmd --permanent {} --add-service={} 2>&1 && firewall-cmd --reload 2>&1", zone_flag, port)
-                } else {
-                    format!("firewall-cmd --permanent {} --remove-service={} 2>&1 && firewall-cmd --reload 2>&1", zone_flag, port)
                 }
+            } else {
+                let family = if from_ip.contains(':') { "ipv6" } else { "ipv4" };
+                let source_clause = if from_ip.is_empty() || from_ip.eq_ignore_ascii_case("anywhere") || from_ip.eq_ignore_ascii_case("any") {
+                    String::new()
+                } else {
+                    format!(" source address=\"{}\" ", from_ip)
+                };
+                let target = if action == "reject" { "reject" } else { "drop" };
+                let rules: Vec<String> = if port.parse::<u16>().is_ok() {
+                    let protocols: Vec<&str> = if proto == "any" { vec!["tcp", "udp"] } else { vec![proto] };
+                    protocols.iter().map(|p| format!(
+                        "rule family=\"{}\"{}port port=\"{}\" protocol=\"{}\" {}",
+                        family, source_clause, port, p, target
+                    )).collect()
+                } else {
+                    vec![format!("rule family=\"{}\"{}service name=\"{}\" {}", family, source_clause, port, target)]
+                };
+                let add_rules = rules.iter()
+                    .map(|rule| format!("firewall-cmd --permanent {} --add-rich-rule={} 2>&1", zone_flag, shell_quote(rule)))
+                    .collect::<Vec<_>>().join(" && ");
+                format!("{} && firewall-cmd --reload 2>&1", add_rules)
             }
         }
         "ufw" => {
@@ -421,40 +494,71 @@ pub async fn firewall_add_rule_advanced(
                 ufw_cmd.push_str(" out");
             }
             if !from_ip.is_empty() && !from_ip.eq_ignore_ascii_case("anywhere") && !from_ip.eq_ignore_ascii_case("any") {
-                ufw_cmd.push_str(&format!(" from {} to any port {}", from_ip, port));
+                ufw_cmd.push_str(&format!(" from {} to any port {}", shell_quote(from_ip), shell_quote(port)));
                 if proto != "any" {
                     ufw_cmd.push_str(&format!(" proto {}", proto));
                 }
+            } else if proto != "any" {
+                ufw_cmd.push_str(&format!(" {}/{}", port, proto));
             } else {
-                if proto != "any" {
-                    ufw_cmd.push_str(&format!(" {}/{}", port, proto));
-                } else {
-                    ufw_cmd.push_str(&format!(" {}", port));
-                }
+                ufw_cmd.push_str(&format!(" {}", port));
             }
-            if let Some(ref c) = payload.comment {
-                if !c.trim().is_empty() {
-                    ufw_cmd.push_str(&format!(" comment '{}'", c.trim().replace('\'', "")));
+            if let Some(ref comment) = payload.comment {
+                if !comment.trim().is_empty() {
+                    ufw_cmd.push_str(&format!(" comment {}", shell_quote(comment.trim())));
                 }
             }
             format!("{} 2>&1", ufw_cmd)
         }
         _ => {
-            format!(
-                "iptables -A INPUT -p {} --dport {} -j {} 2>&1",
-                if proto == "any" { "tcp" } else { proto },
-                port,
-                if action == "allow" { "ACCEPT" } else { "DROP" }
-            )
+            let chain = if direction == "out" { "OUTPUT" } else { "INPUT" };
+            let target = match action {
+                "allow" => "ACCEPT",
+                "reject" => "REJECT",
+                "limit" => "ACCEPT",
+                _ => "DROP",
+            };
+            let source_arg = if !from_ip.is_empty() && !from_ip.eq_ignore_ascii_case("anywhere") && !from_ip.eq_ignore_ascii_case("any") {
+                format!("-s {} ", shell_quote(from_ip))
+            } else {
+                String::new()
+            };
+            let iptables_bin = if from_ip.contains(':') { "ip6tables" } else { "iptables" };
+            let protocols: Vec<&str> = if proto == "any" { vec!["tcp", "udp"] } else { vec![proto] };
+            protocols.iter().map(|protocol| {
+                if action == "limit" {
+                    format!("{} -A {} {} -p {} --dport {} -m limit --limit 5/minute --limit-burst 10 -j {} 2>&1", iptables_bin, chain, source_arg, protocol, port, target)
+                } else {
+                    format!("{} -A {} {} -p {} --dport {} -j {} 2>&1", iptables_bin, chain, source_arg, protocol, port, target)
+                }
+            }).collect::<Vec<_>>().join(" && ")
         }
     };
 
     let (stdout, code) = run_cmd_priv(&state, &conn_id, &cmd).await;
-    if code != 0 && !stdout.is_empty() && !stdout.contains("ALREADY_ENABLED") && !stdout.contains("Rule added") {
+    if code == -1 {
+        return Err("No active SSH connection.".into());
+    }
+    if code != 0 {
         return Err(format!("Failed to add rule (code {}): {}", code, stdout.trim()));
     }
 
-    Ok(format!("Rule successfully added: {} {} {}", action.to_uppercase(), port, proto))
+    // Read back active firewall state after mutation to confirm enforcement
+    let verify_cmd = match fw {
+        "firewalld" => "firewall-cmd --list-ports --list-services 2>&1",
+        "ufw" => "ufw status | head -n 15 2>&1",
+        _ => "iptables -L INPUT -n --line-numbers | head -n 15 2>&1",
+    };
+    let (verify_out, _) = run_cmd_priv(&state, &conn_id, verify_cmd).await;
+    crate::store::audit::append_audit_event(
+        "firewall_add_rule",
+        "desktop-user",
+        &conn_id,
+        "ok",
+        Some(format!("backend={} action={} port={}/{}", fw, action, port, proto)),
+    );
+
+    Ok(format!("Rule added ({} {} {}); verified state:\n{}", action.to_uppercase(), port, proto, verify_out.trim()))
 }
 
 #[tauri::command]
@@ -487,8 +591,29 @@ pub async fn firewall_delete_rule_advanced(
     backend: Option<String>,
     zone: Option<String>,
 ) -> Result<String, String> {
+    crate::store::audit::enforce_policy_permission("firewall_delete_rule_advanced")?;
+    if rule_number == 0 {
+        return Err("Invalid firewall rule number.".into());
+    }
+    if let Some(ref z) = zone {
+        if !z.trim().is_empty() && !valid_zone(z.trim()) {
+            return Err("Invalid firewalld zone.".into());
+        }
+    }
+    if let Some(ref p) = port {
+        if !valid_firewall_port_or_service(p.trim()) {
+            return Err("Invalid port or service name.".into());
+        }
+    }
+    if let Some(ref p) = protocol {
+        if !matches!(p.to_lowercase().as_str(), "tcp" | "udp" | "any") {
+            return Err("Invalid firewall protocol.".into());
+        }
+    }
     let fw = if let Some(b) = backend {
-        if b == "firewalld" { "firewalld" } else { "ufw" }
+        if b == "firewalld" { "firewalld" } else if b == "ufw" { "ufw" } else if b == "iptables" { "iptables" } else {
+            return Err("Unsupported firewall backend.".into());
+        }
     } else {
         detect_firewall(&state, &conn_id).await
     };
@@ -502,10 +627,17 @@ pub async fn firewall_delete_rule_advanced(
             };
             if let Some(ref p) = port {
                 let proto = protocol.as_deref().unwrap_or("tcp");
-                if p.chars().any(|c| c.is_ascii_digit()) {
-                    format!("firewall-cmd --permanent {} --remove-port={}/{} 2>&1; firewall-cmd --reload 2>&1", zone_flag, p, proto)
+                if p.parse::<u16>().is_ok() {
+                    if proto == "any" {
+                        format!(
+                            "c1=0; firewall-cmd --permanent {} --remove-port={}/tcp 2>&1 || c1=$?; c2=0; firewall-cmd --permanent {} --remove-port={}/udp 2>&1 || c2=$?; if [ $c1 -ne 0 ] && [ $c2 -ne 0 ]; then exit 1; fi; firewall-cmd --reload 2>&1",
+                            zone_flag, p, zone_flag, p
+                        )
+                    } else {
+                        format!("firewall-cmd --permanent {} --remove-port={}/{} 2>&1 && firewall-cmd --reload 2>&1", zone_flag, p, proto)
+                    }
                 } else {
-                    format!("firewall-cmd --permanent {} --remove-service={} 2>&1; firewall-cmd --reload 2>&1", zone_flag, p)
+                    format!("firewall-cmd --permanent {} --remove-service={} 2>&1 && firewall-cmd --reload 2>&1", zone_flag, p)
                 }
             } else {
                 return Err("Port or service name is required to delete a firewalld rule.".into());
@@ -520,11 +652,27 @@ pub async fn firewall_delete_rule_advanced(
     };
 
     let (stdout, code) = run_cmd_priv(&state, &conn_id, &cmd).await;
-    if code != 0 && !stdout.is_empty() {
+    if code == -1 {
+        return Err("No active SSH connection.".into());
+    }
+    if code != 0 {
         return Err(format!("Rule delete failed: {}", stdout.trim()));
     }
+    let verify_cmd = match fw {
+        "firewalld" => "firewall-cmd --list-ports --list-services 2>&1",
+        "ufw" => "ufw status | head -n 15 2>&1",
+        _ => "iptables -L INPUT -n --line-numbers | head -n 15 2>&1",
+    };
+    let (verify_out, _) = run_cmd_priv(&state, &conn_id, verify_cmd).await;
+    crate::store::audit::append_audit_event(
+        "firewall_delete_rule",
+        "desktop-user",
+        &conn_id,
+        "ok",
+        Some(format!("backend={} rule={}", fw, rule_number)),
+    );
 
-    Ok("Firewall rule successfully deleted.".to_string())
+    Ok(format!("Firewall rule deleted; verified state:\n{}", verify_out.trim()))
 }
 
 #[tauri::command]
@@ -542,14 +690,22 @@ pub async fn firewall_toggle(
     conn_id: String,
     enable: bool,
 ) -> Result<String, String> {
+    crate::store::audit::enforce_policy_permission("firewall_toggle")?;
     let fw = detect_firewall(&state, &conn_id).await;
     let cmd = match (fw, enable) {
-        ("ufw", true)        => "ufw --force enable 2>&1",
-        ("ufw", false)       => "ufw disable 2>&1",
-        ("firewalld", true)  => "systemctl enable --now firewalld 2>&1",
-        ("firewalld", false) => "systemctl stop firewalld 2>&1",
-        (_, true)            => "systemctl start iptables 2>&1",
-        (_, false)           => "systemctl stop iptables 2>&1",
+        ("ufw", true) => "ufw --force enable 2>&1 && ufw status | head -n 1",
+        ("ufw", false) => "ufw disable 2>&1 && ufw status | head -n 1",
+        ("firewalld", true) => "systemctl enable --now firewalld 2>&1 && firewall-cmd --state 2>&1",
+        ("firewalld", false) => "systemctl stop firewalld 2>&1 && (firewall-cmd --state 2>&1 || echo 'not running')",
+        ("nftables", true) => "systemctl enable --now nftables 2>&1 && systemctl is-active nftables 2>&1 && nft list tables 2>&1",
+        ("nftables", false) => "systemctl stop nftables 2>&1 && (systemctl is-active nftables 2>&1 || true)",
+        ("iptables", true) => {
+            "if systemctl list-unit-files iptables.service >/dev/null 2>&1; then systemctl enable --now iptables 2>&1 && systemctl is-active iptables 2>&1; elif systemctl list-unit-files netfilter-persistent.service >/dev/null 2>&1; then systemctl enable --now netfilter-persistent 2>&1 && systemctl is-active netfilter-persistent 2>&1; else echo 'Raw iptables has no unified service daemon on this host; install ufw/firewalld or manage rules directly.' >&2; exit 1; fi"
+        }
+        ("iptables", false) => {
+            "if systemctl list-unit-files iptables.service >/dev/null 2>&1; then systemctl stop iptables 2>&1 && (systemctl is-active iptables 2>&1 || true); elif systemctl list-unit-files netfilter-persistent.service >/dev/null 2>&1; then systemctl stop netfilter-persistent 2>&1 && (systemctl is-active netfilter-persistent 2>&1 || true); else echo 'Raw iptables cannot be safely disabled via service stop; manage chains explicitly.' >&2; exit 1; fi"
+        }
+        _ => return Err("No supported firewall backend (ufw, firewalld, nftables, iptables) is installed.".into()),
     };
 
     let (stdout, code) = run_cmd_priv(&state, &conn_id, cmd).await;
@@ -557,8 +713,36 @@ pub async fn firewall_toggle(
         return Err("No active SSH connection.".into());
     }
 
+    if code != 0 {
+        return Err(format!(
+            "Failed to {} {} firewall: {}",
+            if enable { "enable" } else { "disable" },
+            fw,
+            stdout.trim()
+        ));
+    }
+    // Verify active state rather than trusting command exit alone
+    let lower_out = stdout.to_lowercase();
+    let verified = match (fw, enable) {
+        ("ufw", true) => lower_out.contains("status: active"),
+        ("ufw", false) => lower_out.contains("inactive"),
+        ("firewalld", true) => lower_out.contains("running") && !lower_out.contains("not running"),
+        ("firewalld", false) => lower_out.contains("not running"),
+        ("nftables", true) | ("iptables", true) => lower_out.lines().any(|l| l.trim() == "active"),
+        ("nftables", false) | ("iptables", false) => !lower_out.lines().any(|l| l.trim() == "active"),
+        _ => false,
+    };
+    if !verified {
+        return Err(format!(
+            "Firewall {} toggle did not reach expected '{}' state; observed: {}",
+            fw,
+            if enable { "active" } else { "inactive" },
+            stdout.trim()
+        ));
+    }
     let status = if enable { "enabled" } else { "disabled" };
-    Ok(if !stdout.is_empty() { stdout } else { format!("Firewall is now {}.", status) })
+    crate::store::audit::append_audit_event("firewall_toggle", "desktop-user", &conn_id, "ok", Some(format!("backend={} enable={}", fw, enable)));
+    Ok(if !stdout.is_empty() { stdout } else { format!("{} firewall is now {}.", fw, status) })
 }
 
 #[tauri::command]
@@ -567,7 +751,11 @@ pub async fn firewall_install(
     conn_id: String,
     tool: String, // "ufw" or "firewalld"
 ) -> Result<String, String> {
+    crate::store::audit::enforce_policy_permission("firewall_install")?;
     let tool_name = tool.trim().to_lowercase();
+    if !matches!(tool_name.as_str(), "ufw" | "firewalld") {
+        return Err("Firewall installer supports only ufw or firewalld.".into());
+    }
     let install_cmd = format!(
         "if command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y {}; elif command -v dnf >/dev/null 2>&1; then dnf install -y {}; elif command -v yum >/dev/null 2>&1; then yum install -y {}; elif command -v pacman >/dev/null 2>&1; then pacman -Sy --noconfirm {}; else echo 'Package manager not supported'; exit 1; fi",
         tool_name, tool_name, tool_name, tool_name
@@ -580,7 +768,10 @@ pub async fn firewall_install(
 
     // If firewalld was installed, enable service
     if tool_name == "firewalld" {
-        let _ = run_cmd_priv(&state, &conn_id, "systemctl enable --now firewalld 2>/dev/null || true").await;
+        let (enable_out, enable_code) = run_cmd_priv(&state, &conn_id, "systemctl enable --now firewalld 2>&1").await;
+        if enable_code != 0 {
+            return Err(format!("firewalld installed, but enabling its service failed: {}", enable_out.trim()));
+        }
     }
 
     Ok(format!("{} installed successfully!", tool_name.to_uppercase()))
@@ -593,14 +784,64 @@ pub async fn firewall_set_default_policy(
     direction: String, // "incoming" or "outgoing"
     policy: String,    // "allow" or "deny"
 ) -> Result<String, String> {
+    crate::store::audit::enforce_policy_permission("firewall_set_default_policy")?;
     let dir = direction.trim().to_lowercase();
     let pol = policy.trim().to_lowercase();
-    let cmd = format!("ufw default {} {} 2>&1", pol, dir);
-    let (stdout, code) = run_cmd_priv(&state, &conn_id, &cmd).await;
-    if code != 0 {
-        return Err(format!("Failed to set default policy: {}", stdout.trim()));
+    if !matches!(dir.as_str(), "incoming" | "outgoing" | "routed")
+        || !matches!(pol.as_str(), "allow" | "deny" | "reject")
+    {
+        return Err("Default policy must use incoming/outgoing/routed and allow/deny/reject.".into());
     }
-    Ok(format!("Default policy for {} set to {}", dir, pol.to_uppercase()))
+
+    let fw = detect_firewall(&state, &conn_id).await;
+    // Safety guard: if setting incoming policy to deny/reject, ensure active SSH port rule is in place
+    let conn = crate::ssh::connection::resolve_connection(&state, &conn_id);
+    let port = conn.map(|c| c.config.port).unwrap_or(22);
+
+    let cmd = match fw {
+        "ufw" => {
+            if dir == "incoming" && (pol == "deny" || pol == "reject") {
+                format!("ufw allow {}/tcp 2>&1 && ufw default {} {} 2>&1", port, pol, dir)
+            } else {
+                format!("ufw default {} {} 2>&1", pol, dir)
+            }
+        }
+        "iptables" => {
+            if pol == "reject" {
+                return Err("iptables default chain policies only support ACCEPT or DROP (not REJECT).".into());
+            }
+            let chain = match dir.as_str() {
+                "incoming" => "INPUT",
+                "outgoing" => "OUTPUT",
+                _ => "FORWARD",
+            };
+            let target = if pol == "allow" { "ACCEPT" } else { "DROP" };
+            if dir == "incoming" && pol == "deny" {
+                format!(
+                    "iptables -C INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>&1; iptables -C INPUT -i lo -j ACCEPT 2>/dev/null || iptables -I INPUT 2 -i lo -j ACCEPT 2>&1; iptables -C INPUT -p tcp --dport {0} -j ACCEPT 2>/dev/null || iptables -I INPUT 3 -p tcp --dport {0} -j ACCEPT 2>&1; iptables -P INPUT DROP 2>&1",
+                    port
+                )
+            } else {
+                format!("iptables -P {} {} 2>&1", chain, target)
+            }
+        }
+        "firewalld" => {
+            return Err("firewalld manages default filtering via zone targets rather than UFW default policies.".into());
+        }
+        "nftables" => {
+            return Err("Default policy switching is not implemented for raw nftables; configure base chain policy in /etc/nftables.conf.".into());
+        }
+        _ => return Err("No supported firewall backend is installed on this host.".into()),
+    };
+
+    let (stdout, code) = run_cmd_priv(&state, &conn_id, &cmd).await;
+    if code == -1 {
+        return Err("No active SSH connection.".into());
+    }
+    if code != 0 {
+        return Err(format!("Failed to set default policy on {}: {}", fw, stdout.trim()));
+    }
+    Ok(format!("Default {} policy for {} set to {}", fw, dir, pol.to_uppercase()))
 }
 
 #[tauri::command]
@@ -608,12 +849,29 @@ pub async fn firewall_reset(
     state: tauri::State<'_, AppState>,
     conn_id: String,
 ) -> Result<String, String> {
-    let cmd = "echo y | ufw reset 2>&1";
-    let (stdout, code) = run_cmd_priv(&state, &conn_id, cmd).await;
-    if code != 0 {
-        return Err(format!("Failed to reset firewall: {}", stdout.trim()));
+    crate::store::audit::enforce_policy_permission("firewall_reset")?;
+    let fw = detect_firewall(&state, &conn_id).await;
+    // Safety guard: ensure active SSH port is immediately restored so the session is not severed
+    let conn = crate::ssh::connection::resolve_connection(&state, &conn_id);
+    let port = conn.map(|c| c.config.port).unwrap_or(22);
+
+    let cmd = match fw {
+        "ufw" => format!("echo y | ufw reset 2>&1 && ufw allow {}/tcp 2>&1 && ufw status | head -n 5", port),
+        "firewalld" => "firewall-cmd --complete-reload 2>&1 && firewall-cmd --state 2>&1".to_string(),
+        "iptables" | "nftables" => {
+            return Err(format!("Refusing blind reset on '{}' backend to avoid severing active SSH/network connectivity.", fw));
+        }
+        _ => return Err("No supported firewall backend is installed on this host.".into()),
+    };
+    let (stdout, code) = run_cmd_priv(&state, &conn_id, &cmd).await;
+    if code == -1 {
+        return Err("No active SSH connection.".into());
     }
-    Ok("Firewall reset to default state.".to_string())
+    if code != 0 {
+        return Err(format!("Failed to reset {} firewall: {}", fw, stdout.trim()));
+    }
+    crate::store::audit::append_audit_event("firewall_reset", "desktop-user", &conn_id, "ok", Some(format!("backend={} port={}", fw, port)));
+    Ok(format!("{} firewall reset/reloaded; SSH port {} preserved.", fw, port))
 }
 
 #[tauri::command]
@@ -621,14 +879,46 @@ pub async fn firewall_reload(
     state: tauri::State<'_, AppState>,
     conn_id: String,
 ) -> Result<String, String> {
+    crate::store::audit::enforce_policy_permission("firewall_reload")?;
     let fw = detect_firewall(&state, &conn_id).await;
     let cmd = match fw {
-        "firewalld" => "firewall-cmd --reload 2>&1",
-        _ => "ufw reload 2>&1",
+        "firewalld" => "firewall-cmd --reload 2>&1 && firewall-cmd --state 2>&1",
+        "ufw" => "ufw reload 2>&1 && ufw status | head -n 1",
+        "nftables" => "nft -c -f /etc/nftables.conf 2>&1 && systemctl reload nftables 2>&1",
+        "iptables" => {
+            "if command -v netfilter-persistent >/dev/null 2>&1; then netfilter-persistent reload 2>&1; elif systemctl list-unit-files iptables.service >/dev/null 2>&1; then systemctl reload iptables 2>&1; else echo 'No persistent iptables reload helper found.' >&2; exit 1; fi"
+        }
+        _ => return Err("No supported firewall backend is installed on this host.".into()),
     };
     let (stdout, code) = run_cmd_priv(&state, &conn_id, cmd).await;
-    if code != 0 {
-        return Err(format!("Failed to reload firewall: {}", stdout.trim()));
+    if code == -1 {
+        return Err("No active SSH connection.".into());
     }
-    Ok("Firewall rules reloaded successfully.".to_string())
+    if code != 0 {
+        return Err(format!("Failed to reload {} firewall: {}", fw, stdout.trim()));
+    }
+    Ok(format!("{} firewall rules reloaded successfully.", fw))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn firewall_validation_accepts_ports_services_and_cidrs_and_rejects_injection() {
+        assert!(valid_firewall_port_or_service("22"));
+        assert!(valid_firewall_port_or_service("443"));
+        assert!(valid_firewall_port_or_service("https"));
+        assert!(!valid_firewall_port_or_service("0"));
+        assert!(!valid_firewall_port_or_service("22;id"));
+        assert!(!valid_firewall_port_or_service(""));
+
+        assert!(valid_zone("public"));
+        assert!(!valid_zone("public && id"));
+
+        assert!(valid_ip_or_cidr("10.0.0.0/8"));
+        assert!(valid_ip_or_cidr("2001:db8::/32"));
+        assert!(!valid_ip_or_cidr("10.0.0.1/99"));
+        assert!(!valid_ip_or_cidr("1.2.3.4;whoami"));
+    }
 }

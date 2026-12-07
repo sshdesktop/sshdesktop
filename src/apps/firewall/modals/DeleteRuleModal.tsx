@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { X, Trash2, AlertTriangle, AlertCircle } from 'lucide-react';
 import { FirewallRuleItem, firewallDeleteRuleAdvanced } from '../../../lib/tauri-bridge';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface DeleteRuleModalProps {
   connId: string;
@@ -44,7 +45,7 @@ export default function DeleteRuleModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-150">
+    <PortalModal isOpen={Boolean(rule)} onClose={onClose}>
       <div className="bg-[#181825]/95 border border-white/20 rounded-3xl max-w-md w-full shadow-2xl p-6 space-y-4">
         <div className="flex items-center space-x-3 pb-3 border-b border-white/10">
           <div className="w-10 h-10 rounded-2xl bg-rose-500/20 border border-rose-500/40 flex items-center justify-center text-rose-400">
@@ -117,6 +118,6 @@ export default function DeleteRuleModal({
           </div>
         </div>
       </div>
-    </div>
+    </PortalModal>
   );
 }

@@ -2,14 +2,16 @@ import React, { useState } from 'react';
 import Editor from '@monaco-editor/react';
 import { 
   Info, X, RefreshCw, Copy, Check, FileCode,
-  ZoomIn, ZoomOut, WrapText, Download
+  ZoomIn, ZoomOut, WrapText, Download, HardDrive, Network, Layers, Container as ContainerIcon
 } from 'lucide-react';
 import { ContainerItem, ContainerInspectData } from '../types';
 import { DockerCommandSnippet } from './DockerCodeViewer';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface DockerInspectModalProps {
   container: ContainerItem | null;
   inspectData: ContainerInspectData | null;
+  resourceType?: 'container' | 'volume' | 'network' | 'image';
   isLoading: boolean;
   onClose: () => void;
 }
@@ -17,10 +19,14 @@ interface DockerInspectModalProps {
 export const DockerInspectModal: React.FC<DockerInspectModalProps> = ({
   container,
   inspectData,
+  resourceType = 'container',
   isLoading,
   onClose,
 }) => {
-  const [inspectTab, setInspectTab] = useState<'overview' | 'env' | 'ports' | 'mounts' | 'raw'>('overview');
+  const isGeneric = resourceType !== 'container';
+  const [inspectTab, setInspectTab] = useState<'overview' | 'env' | 'ports' | 'mounts' | 'raw'>(
+    isGeneric ? 'raw' : 'overview'
+  );
   const [copiedJson, setCopiedJson] = useState(false);
   const [editorFontSize, setEditorFontSize] = useState<number>(12);
   const [isWordWrap, setIsWordWrap] = useState<boolean>(true);
@@ -40,26 +46,65 @@ export const DockerInspectModal: React.FC<DockerInspectModalProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `docker-inspect-${container.name || container.id}.json`;
+    a.download = `docker-inspect-${resourceType}-${container.name || container.id}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
 
+  const getResourceIcon = () => {
+    switch (resourceType) {
+      case 'volume':
+        return <HardDrive className="w-4 h-4 text-purple-400" />;
+      case 'network':
+        return <Network className="w-4 h-4 text-cyan-400" />;
+      case 'image':
+        return <Layers className="w-4 h-4 text-amber-400" />;
+      default:
+        return <ContainerIcon className="w-4 h-4 text-blue-400" />;
+    }
+  };
+
+  const getCliCommand = () => {
+    switch (resourceType) {
+      case 'volume':
+        return `docker volume inspect ${container.name}`;
+      case 'network':
+        return `docker network inspect ${container.id}`;
+      case 'image':
+        return `docker image inspect ${container.id}`;
+      default:
+        return `docker inspect ${container.id}`;
+    }
+  };
+
+  const getSubtitle = () => {
+    switch (resourceType) {
+      case 'volume':
+        return 'Detailed volume inspection & filesystem mountpoint metadata';
+      case 'network':
+        return 'Detailed network inspection, IPAM, and connected container metadata';
+      case 'image':
+        return 'Detailed image inspection, layers, and configuration metadata';
+      default:
+        return 'Detailed container inspection & metadata';
+    }
+  };
+
   return (
-    <div className="fixed inset-0 bg-black/75 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-200">
-      <div className="bg-[#181825] border border-white/20 rounded-3xl w-full max-w-4xl shadow-2xl overflow-hidden flex flex-col h-[620px]">
+    <PortalModal isOpen={!!container} onClose={onClose}>
+      <div className="bg-[#181825] border border-white/20 rounded-3xl w-full max-w-4xl shadow-2xl overflow-hidden flex flex-col h-[620px] max-h-[90vh]">
         {/* Header */}
         <div className="px-6 py-4 bg-[#141422] border-b border-white/10 flex items-center justify-between shrink-0">
           <div className="flex items-center space-x-3">
             <div className="w-8 h-8 rounded-xl bg-purple-600/30 border border-purple-400/30 flex items-center justify-center">
-              <Info className="w-4 h-4 text-purple-400" />
+              {getResourceIcon()}
             </div>
             <div>
               <h3 className="text-sm font-bold text-white flex items-center space-x-2">
                 <span>{container.name}</span>
                 <span className="font-mono text-xs text-gray-400 font-normal">({container.id})</span>
               </h3>
-              <p className="text-[11px] text-gray-400">Detailed container inspection & metadata</p>
+              <p className="text-[11px] text-gray-400">{getSubtitle()}</p>
             </div>
           </div>
           <button 
@@ -73,7 +118,7 @@ export const DockerInspectModal: React.FC<DockerInspectModalProps> = ({
         {/* CLI Command Preview Snippet */}
         <div className="px-6 py-2 bg-[#12131d] border-b border-white/10">
           <DockerCommandSnippet 
-            command={`docker inspect ${container.id}`}
+            command={getCliCommand()}
             label="CLI Command"
           />
         </div>
@@ -81,38 +126,42 @@ export const DockerInspectModal: React.FC<DockerInspectModalProps> = ({
         {/* Inspector Navigation Tabs */}
         <div className="px-6 bg-[#161622] border-b border-white/10 flex items-center justify-between shrink-0">
           <div className="flex items-center space-x-4">
-            <button
-              onClick={() => setInspectTab('overview')}
-              className={`py-2.5 text-xs font-medium border-b-2 transition-all cursor-pointer ${
-                inspectTab === 'overview' ? 'border-blue-500 text-blue-400 font-semibold' : 'border-transparent text-gray-400 hover:text-white'
-              }`}
-            >
-              Overview & Network
-            </button>
-            <button
-              onClick={() => setInspectTab('env')}
-              className={`py-2.5 text-xs font-medium border-b-2 transition-all cursor-pointer ${
-                inspectTab === 'env' ? 'border-blue-500 text-blue-400 font-semibold' : 'border-transparent text-gray-400 hover:text-white'
-              }`}
-            >
-              Environment ({inspectData?.env.length || 0})
-            </button>
-            <button
-              onClick={() => setInspectTab('ports')}
-              className={`py-2.5 text-xs font-medium border-b-2 transition-all cursor-pointer ${
-                inspectTab === 'ports' ? 'border-blue-500 text-blue-400 font-semibold' : 'border-transparent text-gray-400 hover:text-white'
-              }`}
-            >
-              Port Bindings ({inspectData?.ports.length || 0})
-            </button>
-            <button
-              onClick={() => setInspectTab('mounts')}
-              className={`py-2.5 text-xs font-medium border-b-2 transition-all cursor-pointer ${
-                inspectTab === 'mounts' ? 'border-blue-500 text-blue-400 font-semibold' : 'border-transparent text-gray-400 hover:text-white'
-              }`}
-            >
-              Mounts & Volumes ({inspectData?.mounts.length || 0})
-            </button>
+            {!isGeneric && (
+              <>
+                <button
+                  onClick={() => setInspectTab('overview')}
+                  className={`py-2.5 text-xs font-medium border-b-2 transition-all cursor-pointer ${
+                    inspectTab === 'overview' ? 'border-blue-500 text-blue-400 font-semibold' : 'border-transparent text-gray-400 hover:text-white'
+                  }`}
+                >
+                  Overview & Network
+                </button>
+                <button
+                  onClick={() => setInspectTab('env')}
+                  className={`py-2.5 text-xs font-medium border-b-2 transition-all cursor-pointer ${
+                    inspectTab === 'env' ? 'border-blue-500 text-blue-400 font-semibold' : 'border-transparent text-gray-400 hover:text-white'
+                  }`}
+                >
+                  Environment ({inspectData?.env.length || 0})
+                </button>
+                <button
+                  onClick={() => setInspectTab('ports')}
+                  className={`py-2.5 text-xs font-medium border-b-2 transition-all cursor-pointer ${
+                    inspectTab === 'ports' ? 'border-blue-500 text-blue-400 font-semibold' : 'border-transparent text-gray-400 hover:text-white'
+                  }`}
+                >
+                  Port Bindings ({inspectData?.ports.length || 0})
+                </button>
+                <button
+                  onClick={() => setInspectTab('mounts')}
+                  className={`py-2.5 text-xs font-medium border-b-2 transition-all cursor-pointer ${
+                    inspectTab === 'mounts' ? 'border-blue-500 text-blue-400 font-semibold' : 'border-transparent text-gray-400 hover:text-white'
+                  }`}
+                >
+                  Mounts & Volumes ({inspectData?.mounts.length || 0})
+                </button>
+              </>
+            )}
             <button
               onClick={() => setInspectTab('raw')}
               className={`py-2.5 text-xs font-medium border-b-2 transition-all cursor-pointer flex items-center space-x-1.5 ${
@@ -124,7 +173,7 @@ export const DockerInspectModal: React.FC<DockerInspectModalProps> = ({
             </button>
           </div>
 
-          {inspectTab === 'raw' && (
+          {(inspectTab === 'raw' || isGeneric) && (
             <div className="flex items-center space-x-2 py-1.5">
               {/* Zoom controls */}
               <div className="flex items-center bg-white/5 rounded-lg border border-white/10 px-1 py-0.5 space-x-1 text-gray-300">
@@ -332,6 +381,6 @@ export const DockerInspectModal: React.FC<DockerInspectModalProps> = ({
           ) : null}
         </div>
       </div>
-    </div>
+    </PortalModal>
   );
 };

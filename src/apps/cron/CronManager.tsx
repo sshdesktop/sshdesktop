@@ -1,12 +1,23 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { 
   Clock, Plus, Trash2, Calendar, CheckCircle2, Search, RefreshCw, 
   Play, Edit3, Terminal, Sliders, FileText, Check, Copy, AlertCircle, 
-  AlertTriangle, Layers, Zap, X, Shield, ArrowRight, CornerDownRight, 
-  RotateCcw, Sparkles, Server, ChevronRight
+  AlertTriangle, X, Shield, RotateCcw, Sparkles, Server, ToggleLeft, ToggleRight,
+  Download, Upload, Activity, Info
 } from 'lucide-react';
-import { cronList, cronAdd, cronRemove, sshExec } from '../../lib/tauri-bridge';
+import { cronList, cronListAll, cronAdd, cronRemove, cronRollback, sshExec } from '../../lib/tauri-bridge';
 import { useConnectionStore } from '../../lib/store';
+import { 
+  humanizeCron, 
+  validateCronExpression, 
+  calculateNextRuns, 
+  formatNextRunRelative, 
+  analyzeCronSecurity, 
+  parseCrontab,
+  buildSafeCrontabUpdateScript
+} from './cron-utils';
+import { notifySuccess, notifyError } from '../../components/alert-utils';
+import { PortalModal } from '../../components/PortalModal';
 
 interface CronEntry {
   id: string;
@@ -17,6 +28,10 @@ interface CronEntry {
   user: string;
   enabled: boolean;
   comment?: string;
+  source?: string;
+  nextRuns: Date[];
+  securityRisk: 'low' | 'medium' | 'high';
+  securityWarnings: string[];
 }
 
 interface CronTemplate {
@@ -27,111 +42,89 @@ interface CronTemplate {
   category: 'maintenance' | 'database' | 'security' | 'sync';
 }
 
+interface ConfirmModalState {
+  open: boolean;
+  title: string;
+  message: string;
+  detail?: string;
+  confirmLabel: string;
+  isDanger?: boolean;
+  onConfirm: () => void | Promise<void>;
+}
+
 const PRODUCTION_TEMPLATES: CronTemplate[] = [
   {
     title: 'MySQL / MariaDB Nightly Dump',
     desc: 'Exports compressed SQL dump to /var/backups every night at 2:00 AM',
     schedule: '0 2 * * *',
-    command: 'mysqldump --all-databases | gzip > /var/backups/db-$(date +\\%F).sql.gz',
+    command: 'mysqldump --all-databases | gzip > /var/backups/db-$(date +\\%F).sql.gz 2>&1',
     category: 'database'
   },
   {
     title: 'PostgreSQL Database Backup',
     desc: 'Runs pg_dumpall with timestamp every night at 2:30 AM',
     schedule: '30 2 * * *',
-    command: 'pg_dumpall -U postgres | gzip > /var/backups/pg-$(date +\\%F).sql.gz',
+    command: 'pg_dumpall -U postgres | gzip > /var/backups/pg-$(date +\\%F).sql.gz 2>&1',
     category: 'database'
   },
   {
     title: 'Purge /tmp & Stale Caches Weekly',
     desc: 'Safely removes files older than 7 days from /tmp every Sunday at 3:00 AM',
     schedule: '0 3 * * 0',
-    command: 'find /tmp -type f -atime +7 -delete',
+    command: 'find /tmp -type f -atime +7 -delete > /dev/null 2>&1',
     category: 'maintenance'
   },
   {
     title: 'Certbot SSL Certificate Auto-Renew',
     desc: 'Checks and renews Let\'s Encrypt SSL certificates twice a month',
     schedule: '0 0 1,15 * *',
-    command: 'certbot renew --quiet --post-hook "systemctl reload nginx"',
+    command: 'certbot renew --quiet --post-hook "systemctl reload nginx" > /dev/null 2>&1',
     category: 'security'
   },
   {
     title: 'Docker System Prune Weekly',
     desc: 'Reclaims disk space by pruning unused containers & images every Sunday at 4:00 AM',
     schedule: '0 4 * * 0',
-    command: 'docker system prune -af --volumes',
+    command: 'docker system prune -af --volumes > /dev/null 2>&1',
     category: 'maintenance'
   },
   {
     title: 'NTP Time Synchronization Daily',
     desc: 'Synchronizes system clock with global NTP time servers daily at 1:00 AM',
     schedule: '0 1 * * *',
-    command: 'chronyc makestep || ntpdate -s pool.ntp.org',
+    command: 'chronyc makestep || ntpdate -s pool.ntp.org > /dev/null 2>&1',
     category: 'sync'
   },
   {
     title: 'Git Repository Auto-Pull',
     desc: 'Pulls latest release commits from origin branch every 15 minutes',
     schedule: '*/15 * * * *',
-    command: 'cd /var/www/app && git pull --ff-only',
+    command: 'cd /var/www/app && git pull --ff-only > /dev/null 2>&1',
     category: 'sync'
   },
   {
     title: 'Rotate System Logs Daily',
     desc: 'Forces logrotate execution every night at 4:30 AM',
     schedule: '30 4 * * *',
-    command: '/usr/sbin/logrotate -f /etc/logrotate.conf',
+    command: '/usr/sbin/logrotate -f /etc/logrotate.conf > /dev/null 2>&1',
     category: 'maintenance'
   }
 ];
 
-function humanizeCron(schedule: string): string {
-  const s = schedule.trim();
-  if (s === '@reboot') return 'Once at system boot';
-  if (s === '@hourly' || s === '0 * * * *') return 'Hourly at minute 0';
-  if (s === '@daily' || s === '@midnight' || s === '0 0 * * *') return 'Daily at midnight (00:00)';
-  if (s === '@weekly' || s === '0 0 * * 0') return 'Weekly on Sunday at 00:00';
-  if (s === '@monthly' || s === '0 0 1 * *') return 'Monthly on the 1st at 00:00';
-  if (s === '@yearly' || s === '@annually' || s === '0 0 1 1 *') return 'Yearly on Jan 1st at 00:00';
-
-  const parts = s.split(/\s+/);
-  if (parts.length < 5) return 'Custom Schedule';
-
-  const [min, hour, dom, mon, dow] = parts;
-
-  if (min === '*' && hour === '*') return 'Every minute';
-  if (min.startsWith('*/') && hour === '*') return `Every ${min.slice(2)} minutes`;
-  if (hour.startsWith('*/') && min === '0') return `Every ${hour.slice(2)} hours at :00`;
-
-  const dowNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-  let timeStr = `${hour.padStart(2, '0')}:${min.padStart(2, '0')}`;
-
-  if (dom === '*' && mon === '*' && dow === '*') {
-    return `Daily at ${timeStr}`;
-  }
-
-  if (dom === '*' && mon === '*' && dow !== '*') {
-    const dName = dowNames[parseInt(dow, 10)] || `Day ${dow}`;
-    return `Weekly on ${dName} at ${timeStr}`;
-  }
-
-  if (dom !== '*' && mon === '*') {
-    return `Monthly on day ${dom} at ${timeStr}`;
-  }
-
-  return `Scheduled for ${schedule}`;
-}
-
 export default function CronManager() {
-  const [activeTab, setActiveTab] = useState<'tasks' | 'builder' | 'templates' | 'raw'>('tasks');
+  const [activeTab, setActiveTab] = useState<'tasks' | 'builder' | 'templates' | 'raw' | 'logs'>('tasks');
+  const [scopeFilter, setScopeFilter] = useState<'user' | 'all'>('user');
   const [crons, setCrons] = useState<CronEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [search, setSearch] = useState('');
   const [feedback, setFeedback] = useState<{ msg: string; type: 'success' | 'error' } | null>(null);
 
-  // New Cron Modal & Form State
+  // Non-blocking modal confirm state
+  const [confirmModal, setConfirmModal] = useState<ConfirmModalState | null>(null);
+
+  // New & Edit Cron Modal State
   const [showAddModal, setShowAddModal] = useState(false);
+  const [editingJob, setEditingJob] = useState<CronEntry | null>(null);
   const [newCron, setNewCron] = useState({
     schedule: '0 0 * * *',
     command: '',
@@ -152,85 +145,291 @@ export default function CronManager() {
   const [rawCrontab, setRawCrontab] = useState('');
   const [isSavingRaw, setIsSavingRaw] = useState(false);
 
+  // Import Crontab Modal State
+  const [showImportModal, setShowImportModal] = useState(false);
+  const [importText, setImportText] = useState('');
+
   // Test Run Output Modal
   const [testOutput, setTestOutput] = useState<{ command: string; stdout: string; stderr: string; code: number; timeMs: number } | null>(null);
   const [isTesting, setIsTesting] = useState(false);
 
-  const activeConnId = useConnectionStore(s => s.activeConnectionId) || 'default';
+  // Logs & Daemon Status State
+  const [daemonStatus, setDaemonStatus] = useState<string>('Unknown');
+  const [daemonLogs, setDaemonLogs] = useState<string>('');
+  const [isLoadingLogs, setIsLoadingLogs] = useState(false);
 
-  const showNotification = (msg: string, type: 'success' | 'error' = 'success') => {
+  // Copy Feedback State
+  const [copiedRaw, setCopiedRaw] = useState(false);
+
+  const activeConnId = useConnectionStore(s => s.activeConnectionId) || 'default';
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const showNotification = useCallback((msg: string, type: 'success' | 'error' = 'success') => {
     setFeedback({ msg, type });
     setTimeout(() => setFeedback(null), 3500);
-  };
+    if (type === 'error') {
+      notifyError(msg, 'Cron Scheduler Error', 'Cron');
+    } else {
+      notifySuccess(msg, 'Cron Scheduler', 'Cron');
+    }
+  }, []);
+
+  // Keyboard Navigation
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      // Escape to close modals
+      if (e.key === 'Escape') {
+        if (confirmModal) {
+          setConfirmModal(null);
+          return;
+        }
+        if (showAddModal) {
+          setShowAddModal(false);
+          setEditingJob(null);
+          return;
+        }
+        if (showImportModal) {
+          setShowImportModal(false);
+          return;
+        }
+        if (testOutput) {
+          setTestOutput(null);
+          return;
+        }
+      }
+
+      const isMac = navigator.platform.toUpperCase().indexOf('MAC') >= 0;
+      const modifier = isMac ? e.metaKey : e.ctrlKey;
+
+      if (modifier && (e.key === 'n' || e.key === 'N')) {
+        e.preventDefault();
+        setEditingJob(null);
+        setNewCron({ schedule: '0 0 * * *', command: '', human: 'Daily at midnight (00:00)' });
+        setShowAddModal(true);
+      } else if (modifier && (e.key === 'r' || e.key === 'R') && !e.shiftKey) {
+        e.preventDefault();
+        void loadCrons();
+      } else if (modifier && (e.key === 'f' || e.key === 'F')) {
+        e.preventDefault();
+        if (activeTab === 'tasks') {
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [confirmModal, showAddModal, showImportModal, testOutput, activeTab]);
 
   // Load Crons from Server
   const loadCrons = useCallback(async () => {
     setLoading(true);
     try {
-      // Load parsed list
-      const list = await cronList(activeConnId);
-      if (list && Array.isArray(list)) {
-        setCrons(list.map((c: any, idx: number) => ({
-          id: String(c.line_number || idx + 1),
-          lineNumber: c.line_number || idx + 1,
-          schedule: c.schedule || '0 0 * * *',
-          human: humanizeCron(c.schedule || ''),
-          command: c.command || '',
-          user: c.user || 'root',
-          enabled: !String(c.schedule || '').startsWith('#'),
+      if (scopeFilter === 'user') {
+        // Load raw crontab first
+        const rawRes = await sshExec(activeConnId, 'crontab -l 2>/dev/null || echo "# No crontab for current user"');
+        const rawText = rawRes.stdout || '';
+        setRawCrontab(rawText);
+
+        // Parse full crontab including active, disabled, comments, next runs
+        const parsed = parseCrontab(rawText);
+        setCrons(parsed.jobs.map(j => ({
+          ...j,
+          user: 'current'
         })));
       } else {
-        setCrons([]);
+        // Load all system-wide crontabs
+        const allList = await cronListAll(activeConnId);
+        if (Array.isArray(allList)) {
+          setCrons(allList.map((c: any, idx: number) => {
+            const sched = c.schedule || '0 0 * * *';
+            const cmd = c.command || '';
+            const nextRuns = calculateNextRuns(sched, 3);
+            const sec = analyzeCronSecurity(cmd);
+            return {
+              id: `sys-${idx + 1}-${c.line_number || idx}`,
+              lineNumber: c.line_number || idx + 1,
+              schedule: sched,
+              human: humanizeCron(sched),
+              command: cmd,
+              user: c.user || 'root',
+              enabled: !String(sched).startsWith('#'),
+              source: c.source || '/etc/crontab',
+              nextRuns,
+              securityRisk: sec.risk,
+              securityWarnings: sec.warnings
+            };
+          }));
+        } else {
+          setCrons([]);
+        }
       }
-
-      // Load raw crontab
-      const rawRes = await sshExec(activeConnId, 'crontab -l 2>/dev/null || echo "# No crontab for current user"');
-      setRawCrontab(rawRes.stdout || '');
-
     } catch (err) {
       console.warn('Failed to load crontab:', err);
       setCrons([]);
     } finally {
       setLoading(false);
     }
+  }, [activeConnId, scopeFilter]);
+
+  useEffect(() => {
+    void loadCrons();
+  }, [loadCrons]);
+
+  // Load Service Status & Logs
+  const loadServiceLogs = useCallback(async () => {
+    setIsLoadingLogs(true);
+    try {
+      const [statusRes, logsRes] = await Promise.all([
+        sshExec(activeConnId, 'systemctl is-active cron 2>/dev/null || systemctl is-active crond 2>/dev/null || (pgrep crond >/dev/null && echo "running") || echo "inactive"'),
+        sshExec(activeConnId, 'journalctl -u cron -n 60 --no-pager 2>/dev/null || journalctl -u crond -n 60 --no-pager 2>/dev/null || tail -n 60 /var/log/syslog 2>/dev/null | grep -i cron || tail -n 60 /var/log/cron 2>/dev/null || echo "No cron log entries found."')
+      ]);
+      setDaemonStatus(statusRes.stdout?.trim() || 'inactive');
+      setDaemonLogs(logsRes.stdout || logsRes.stderr || 'No log output available.');
+    } catch (err: any) {
+      setDaemonStatus('error');
+      setDaemonLogs(`Failed to query daemon: ${err?.message || err}`);
+    } finally {
+      setIsLoadingLogs(false);
+    }
   }, [activeConnId]);
 
   useEffect(() => {
-    loadCrons();
-  }, [loadCrons]);
+    if (activeTab === 'logs') {
+      void loadServiceLogs();
+    }
+  }, [activeTab, loadServiceLogs]);
 
-  // Remove Cron
-  const removeCron = async (lineNum: number, cmdText: string) => {
-    if (!confirm(`Are you sure you want to remove this scheduled cron job?\n\n"${cmdText.slice(0, 60)}..."`)) return;
+  // Remove Cron via non-blocking dialog
+  const promptRemoveCron = (lineNum: number, cmdText: string) => {
+    setConfirmModal({
+      open: true,
+      title: 'Remove Scheduled Task',
+      message: 'Are you sure you want to permanently delete this scheduled cron job?',
+      detail: cmdText,
+      confirmLabel: 'Delete Task',
+      isDanger: true,
+      onConfirm: async () => {
+        try {
+          await cronRemove(activeConnId, lineNum, cmdText);
+          showNotification('Cron task removed successfully');
+          await loadCrons();
+        } catch (err: any) {
+          showNotification(`Failed to remove task: ${err?.message || err}`, 'error');
+        } finally {
+          setConfirmModal(null);
+        }
+      }
+    });
+  };
+
+  // Rollback Crontab via non-blocking dialog
+  const promptRollbackCrontab = () => {
+    setConfirmModal({
+      open: true,
+      title: 'Rollback Crontab to Previous Snapshot',
+      message: 'Restore crontab from the previous snapshot saved before the last edit?',
+      detail: 'Any cron jobs created or modified since the last backup snapshot will be reverted.',
+      confirmLabel: 'Restore Snapshot',
+      isDanger: false,
+      onConfirm: async () => {
+        try {
+          const msg = await cronRollback(activeConnId);
+          showNotification(msg || 'Crontab restored from previous snapshot');
+          await loadCrons();
+        } catch (err: any) {
+          showNotification(`Rollback failed: ${err?.message || err}`, 'error');
+        } finally {
+          setConfirmModal(null);
+        }
+      }
+    });
+  };
+
+  // Toggle Job Enable / Disable
+  const handleToggleJob = async (job: CronEntry) => {
     try {
-      await cronRemove(activeConnId, lineNum);
-      showNotification('Cron task removed successfully');
-      await loadCrons();
+      const lines = rawCrontab.split(/\r?\n/);
+      const targetIdx = job.lineNumber - 1;
+      if (targetIdx < 0 || targetIdx >= lines.length) {
+        showNotification('Unable to locate job line in current crontab', 'error');
+        return;
+      }
+
+      if (job.enabled) {
+        // Disable by prepending # [DISABLED]
+        lines[targetIdx] = `# [DISABLED] ${job.schedule} ${job.command}`;
+      } else {
+        // Enable by stripping leading # and [DISABLED]
+        lines[targetIdx] = `${job.schedule} ${job.command}`;
+      }
+
+      const updatedText = lines.join('\n');
+      const escaped = updatedText.replace(/'/g, "'\\''");
+      const updateCmd = `printf '%s\\n' '${escaped}' | crontab -`;
+      const fullScript = buildSafeCrontabUpdateScript(updateCmd);
+      const res = await sshExec(activeConnId, fullScript);
+
+      if (res.exit_code === 0) {
+        showNotification(job.enabled ? 'Task paused (commented out)' : 'Task re-enabled');
+        await loadCrons();
+      } else {
+        showNotification(`Failed to toggle task: ${res.stderr || res.stdout}`, 'error');
+      }
     } catch (err: any) {
-      showNotification(`Failed to remove task: ${err?.message || err}`, 'error');
+      showNotification(`Toggle failed: ${err?.message || err}`, 'error');
     }
   };
 
-  // Add Cron
-  const handleAddSubmit = async (e: React.FormEvent) => {
+  // Add / Edit Cron Submit
+  const handleAddOrEditSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newCron.command.trim()) return;
+
+    // Validate cron expression
+    const validation = validateCronExpression(newCron.schedule.trim());
+    if (!validation.valid) {
+      setAddModalError(validation.error || 'Invalid cron schedule expression.');
+      return;
+    }
+
     setIsSubmitting(true);
     setAddModalError(null);
     try {
-      await cronAdd(activeConnId, newCron.schedule.trim(), newCron.command.trim());
-      showNotification('Scheduled cron task created successfully');
+      if (editingJob) {
+        // Replace existing entry by removing line and adding new entry
+        await cronRemove(activeConnId, editingJob.lineNumber, editingJob.command);
+        await cronAdd(activeConnId, newCron.schedule.trim(), newCron.command.trim());
+        showNotification('Scheduled task updated successfully');
+      } else {
+        await cronAdd(activeConnId, newCron.schedule.trim(), newCron.command.trim());
+        showNotification('Scheduled task created successfully');
+      }
       setShowAddModal(false);
+      setEditingJob(null);
       setAddModalError(null);
       setNewCron({ schedule: '0 0 * * *', command: '', human: 'Daily at midnight (00:00)' });
       await loadCrons();
     } catch (err: any) {
       const msg = err?.message || String(err);
       setAddModalError(msg);
-      showNotification(`Error adding cron task: ${msg}`, 'error');
+      showNotification(`Error saving task: ${msg}`, 'error');
     } finally {
       setIsSubmitting(false);
     }
+  };
+
+  // Open Edit Modal
+  const openEditModal = (job: CronEntry) => {
+    setEditingJob(job);
+    setNewCron({
+      schedule: job.schedule,
+      command: job.command,
+      human: humanizeCron(job.schedule)
+    });
+    setAddModalError(null);
+    setShowAddModal(true);
   };
 
   // Execute / Test Run Cron Command Right Now
@@ -267,22 +466,73 @@ export default function CronManager() {
     }
   };
 
-  // Save Raw Crontab
+  // Save Raw Crontab with syntax check
   const handleSaveRaw = async () => {
     setIsSavingRaw(true);
     try {
+      // Validate crontab text
+      const parsed = parseCrontab(rawCrontab);
+      const invalidJobs = parsed.jobs.filter(j => !validateCronExpression(j.schedule).valid);
+      if (invalidJobs.length > 0) {
+        showNotification(`Cannot save: Line ${invalidJobs[0].lineNumber} has invalid schedule '${invalidJobs[0].schedule}'`, 'error');
+        setIsSavingRaw(false);
+        return;
+      }
+
       const escaped = rawCrontab.replace(/'/g, "'\\''");
-      const res = await sshExec(activeConnId, `echo '${escaped}' | crontab -`);
+      const updateCmd = `printf '%s\\n' '${escaped}' | crontab -`;
+      const fullScript = buildSafeCrontabUpdateScript(updateCmd);
+      const res = await sshExec(activeConnId, fullScript);
+
       if (res.exit_code === 0) {
-        showNotification('Crontab saved and reloaded');
+        showNotification('Crontab saved safely with backup snapshot');
         await loadCrons();
       } else {
-        alert(`Failed to save crontab:\n${res.stderr}`);
+        showNotification(`Failed to save crontab: ${res.stderr || res.stdout}`, 'error');
       }
     } catch (err: any) {
-      alert(`Error saving raw crontab: ${err?.message || err}`);
+      showNotification(`Error saving raw crontab: ${err?.message || err}`, 'error');
     } finally {
       setIsSavingRaw(false);
+    }
+  };
+
+  // Export Crontab
+  const handleExportCrontab = () => {
+    const blob = new Blob([rawCrontab], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `crontab-${activeConnId}-${new Date().toISOString().slice(0, 10)}.cron`;
+    link.click();
+    URL.revokeObjectURL(url);
+    showNotification('Crontab exported successfully');
+  };
+
+  // Copy Raw to Clipboard
+  const handleCopyRaw = () => {
+    navigator.clipboard.writeText(rawCrontab);
+    setCopiedRaw(true);
+    setTimeout(() => setCopiedRaw(false), 2000);
+    showNotification('Crontab copied to clipboard');
+  };
+
+  // Import Crontab
+  const handleApplyImport = async () => {
+    if (!importText.trim()) return;
+    try {
+      const parsed = parseCrontab(importText);
+      if (parsed.jobs.length === 0 && parsed.envVars.length === 0) {
+        showNotification('No valid cron jobs or settings found in import data', 'error');
+        return;
+      }
+      setRawCrontab(importText);
+      setShowImportModal(false);
+      setImportText('');
+      setActiveTab('raw');
+      showNotification('Crontab imported into editor. Click Save to apply to server.');
+    } catch (err: any) {
+      showNotification(`Import failed: ${err?.message || err}`, 'error');
     }
   };
 
@@ -295,12 +545,16 @@ export default function CronManager() {
     return humanizeCron(builderExpr);
   }, [builderExpr]);
 
+  const builderNextRuns = useMemo(() => {
+    return calculateNextRuns(builderExpr, 3);
+  }, [builderExpr]);
+
   const handleBuilderSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!builderCmd.trim()) return;
     try {
       await cronAdd(activeConnId, builderExpr, builderCmd.trim());
-      showNotification(`Task created: ${builderHuman}`);
+      showNotification(`Task scheduled: ${builderHuman}`);
       setBuilderCmd('');
       setActiveTab('tasks');
       await loadCrons();
@@ -310,6 +564,7 @@ export default function CronManager() {
   };
 
   const handleApplyTemplate = (tmpl: CronTemplate) => {
+    setEditingJob(null);
     setNewCron({
       schedule: tmpl.schedule,
       command: tmpl.command,
@@ -347,7 +602,7 @@ export default function CronManager() {
         </div>
       )}
 
-      {/* 1. macOS Top Header Toolbar */}
+      {/* 1. Header Toolbar */}
       <header className="px-5 py-3.5 bg-[#14141e]/90 backdrop-blur-xl border-b border-white/[0.08] flex items-center justify-between shrink-0 overflow-x-auto no-scrollbar gap-3">
         
         {/* Left: App Identity */}
@@ -363,7 +618,7 @@ export default function CronManager() {
                 <span>crond Active</span>
               </span>
             </div>
-            <p className="text-[11px] text-gray-400 leading-none mt-0.5">macOS Automated Background Job Orchestrator</p>
+            <p className="text-[11px] text-gray-400 leading-none mt-0.5">Automated Linux Background Job Orchestrator</p>
           </div>
         </div>
 
@@ -419,23 +674,48 @@ export default function CronManager() {
             <FileText className="w-3.5 h-3.5 text-emerald-400" />
             <span>Crontab Raw</span>
           </button>
+
+          <button
+            onClick={() => setActiveTab('logs')}
+            className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-medium transition-all ${
+              activeTab === 'logs'
+                ? 'bg-blue-600 text-white shadow-md shadow-blue-600/30 font-semibold'
+                : 'text-gray-400 hover:text-white hover:bg-white/5'
+            }`}
+          >
+            <Terminal className="w-3.5 h-3.5 text-amber-400" />
+            <span>Service & Logs</span>
+          </button>
         </div>
 
         {/* Right: Actions */}
         <div className="flex items-center space-x-2 shrink-0">
           <button
-            onClick={() => setShowAddModal(true)}
-            className="flex items-center space-x-1.5 px-3.5 py-1.5 bg-blue-600 hover:bg-blue-500 active:scale-95 text-white rounded-xl text-xs font-semibold shadow-md shadow-blue-600/25 transition-all border border-blue-400/30"
+            onClick={() => {
+              setEditingJob(null);
+              setNewCron({ schedule: '0 0 * * *', command: '', human: 'Daily at midnight (00:00)' });
+              setShowAddModal(true);
+            }}
+            className="flex items-center space-x-1.5 px-3.5 py-1.5 bg-blue-600 hover:bg-blue-500 active:scale-95 text-white rounded-xl text-xs font-semibold shadow-md shadow-blue-600/25 transition-all border border-blue-400/30 cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
             <span>New Task</span>
           </button>
 
           <button
-            onClick={loadCrons}
+            onClick={() => promptRollbackCrontab()}
+            className="flex items-center space-x-1 px-3 py-1.5 bg-white/10 hover:bg-amber-500/20 text-gray-300 hover:text-amber-300 rounded-xl text-xs font-medium transition-all border border-white/10 cursor-pointer"
+            title="Rollback crontab to snapshot taken before last modification"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Rollback</span>
+          </button>
+
+          <button
+            onClick={() => void loadCrons()}
             disabled={loading}
-            className="p-2 bg-white/10 hover:bg-white/15 active:scale-95 text-gray-300 hover:text-white rounded-xl transition-all border border-white/10"
-            title="Refresh Crontab"
+            className="p-2 bg-white/10 hover:bg-white/15 active:scale-95 text-gray-300 hover:text-white rounded-xl transition-all border border-white/10 cursor-pointer"
+            title="Refresh Crontab (Ctrl+R)"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-blue-400' : ''}`} />
           </button>
@@ -455,40 +735,74 @@ export default function CronManager() {
 
           <div className="flex items-center space-x-2.5 px-3 py-1.5 bg-[#1e1e2e] rounded-xl border border-white/10 shadow-sm">
             <Calendar className="w-3.5 h-3.5 text-blue-400" />
-            <span className="text-[11px] text-gray-400">Daily Recurrence:</span>
-            <span className="text-xs font-bold text-white font-mono">
-              {crons.filter(c => c.schedule.includes('0 * * * *') || c.schedule.includes('0 0 * * *')).length}
+            <span className="text-[11px] text-gray-400">Active Tasks:</span>
+            <span className="text-xs font-bold text-emerald-400 font-mono">
+              {crons.filter(c => c.enabled).length}
             </span>
           </div>
 
           <div className="flex items-center space-x-2.5 px-3 py-1.5 bg-[#1e1e2e] rounded-xl border border-white/10 shadow-sm">
             <Server className="w-3.5 h-3.5 text-purple-400" />
-            <span className="text-[11px] text-gray-400">Target User:</span>
-            <span className="text-xs font-bold text-purple-300 font-mono">
-              {crons[0]?.user || 'root'}
-            </span>
+            <span className="text-[11px] text-gray-400">Scope:</span>
+            <div className="flex items-center space-x-1 bg-black/30 p-0.5 rounded-lg border border-white/5">
+              <button
+                onClick={() => setScopeFilter('user')}
+                className={`px-2 py-0.5 rounded text-[10px] font-medium transition-all cursor-pointer ${
+                  scopeFilter === 'user' ? 'bg-purple-600 text-white font-semibold' : 'text-gray-400 hover:text-white'
+                }`}
+              >
+                User ({crons[0]?.user || 'current'})
+              </button>
+              <button
+                onClick={() => setScopeFilter('all')}
+                className={`px-2 py-0.5 rounded text-[10px] font-medium transition-all cursor-pointer ${
+                  scopeFilter === 'all' ? 'bg-purple-600 text-white font-semibold' : 'text-gray-400 hover:text-white'
+                }`}
+              >
+                System (/etc)
+              </button>
+            </div>
           </div>
         </div>
 
-        {/* Search Input */}
+        {/* Search Input & Actions */}
         {activeTab === 'tasks' && (
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
-            <input
-              type="text"
-              placeholder="Search scheduled jobs..."
-              value={search}
-              onChange={e => setSearch(e.target.value)}
-              className="bg-[#1e1e2e] border border-white/10 rounded-xl pl-8 pr-8 py-1.5 text-xs text-white placeholder-gray-500 focus:outline-none focus:border-blue-500 font-mono w-52"
-            />
-            {search && (
-              <button
-                onClick={() => setSearch('')}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-white"
-              >
-                <X className="w-3 h-3" />
-              </button>
-            )}
+          <div className="flex items-center space-x-2 shrink-0">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
+              <input
+                ref={searchInputRef}
+                type="text"
+                placeholder="Search scheduled jobs (Ctrl+F)..."
+                value={search}
+                onChange={e => setSearch(e.target.value)}
+                className="bg-[#1e1e2e] border border-white/10 rounded-xl pl-8 pr-8 py-1.5 text-xs text-white placeholder-gray-500 focus:outline-none focus:border-blue-500 font-mono w-60"
+              />
+              {search && (
+                <button
+                  onClick={() => setSearch('')}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-white"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+
+            <button
+              onClick={handleExportCrontab}
+              className="p-1.5 bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white rounded-xl border border-white/10 transition-all cursor-pointer"
+              title="Export Crontab File"
+            >
+              <Download className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              onClick={() => setShowImportModal(true)}
+              className="p-1.5 bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white rounded-xl border border-white/10 transition-all cursor-pointer"
+              title="Import Crontab File"
+            >
+              <Upload className="w-3.5 h-3.5" />
+            </button>
           </div>
         )}
       </div>
@@ -503,25 +817,31 @@ export default function CronManager() {
               <table className="w-full text-left text-xs border-collapse font-mono">
                 <thead className="bg-[#11111a] text-gray-400 border-b border-white/10 sticky top-0 z-10 shadow-md uppercase tracking-wider text-[10px] font-sans">
                   <tr>
+                    <th className="py-3 px-4 w-20">Status</th>
                     <th className="py-3 px-4 w-32">Schedule</th>
-                    <th className="py-3 px-4 w-56">Frequency</th>
+                    <th className="py-3 px-4 w-48">Frequency</th>
+                    <th className="py-3 px-4 w-36">Next Run</th>
                     <th className="py-3 px-4">Command</th>
                     <th className="py-3 px-4 w-24">User</th>
-                    <th className="py-3 px-4 text-right pr-6 w-32 font-sans">Actions</th>
+                    <th className="py-3 px-4 text-right pr-6 w-36 font-sans">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-white/[0.04]">
                   {filteredCrons.length === 0 ? (
                     <tr>
-                      <td colSpan={5} className="py-20 text-center font-sans">
+                      <td colSpan={7} className="py-20 text-center font-sans">
                         <div className="flex flex-col items-center justify-center space-y-3">
                           <Clock className="w-10 h-10 text-gray-600 stroke-[1.5]" />
                           <div className="text-gray-400 font-medium">
                             {loading ? 'Reading crontab from Linux server...' : 'No scheduled cron tasks found'}
                           </div>
                           <button
-                            onClick={() => setShowAddModal(true)}
-                            className="px-3.5 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-semibold shadow-md transition-all font-sans"
+                            onClick={() => {
+                              setEditingJob(null);
+                              setNewCron({ schedule: '0 0 * * *', command: '', human: 'Daily at midnight (00:00)' });
+                              setShowAddModal(true);
+                            }}
+                            className="px-3.5 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-semibold shadow-md transition-all font-sans cursor-pointer"
                           >
                             Create First Scheduled Task
                           </button>
@@ -534,8 +854,29 @@ export default function CronManager() {
                         key={job.id}
                         className={`group transition-colors ${
                           idx % 2 === 0 ? 'bg-transparent' : 'bg-white/[0.015]'
-                        } hover:bg-blue-500/10`}
+                        } hover:bg-blue-500/10 ${!job.enabled ? 'opacity-60' : ''}`}
                       >
+                        {/* Status Toggle */}
+                        <td className="py-3 px-4">
+                          <button
+                            onClick={() => void handleToggleJob(job)}
+                            className="flex items-center space-x-1 cursor-pointer"
+                            title={job.enabled ? 'Click to pause/disable job' : 'Click to resume/enable job'}
+                          >
+                            {job.enabled ? (
+                              <span className="flex items-center space-x-1 px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-[10px] text-emerald-400 font-sans font-semibold">
+                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                                <span>Active</span>
+                              </span>
+                            ) : (
+                              <span className="flex items-center space-x-1 px-2 py-0.5 rounded-full bg-zinc-500/15 border border-zinc-500/30 text-[10px] text-zinc-400 font-sans font-semibold">
+                                <span className="w-1.5 h-1.5 rounded-full bg-zinc-400" />
+                                <span>Paused</span>
+                              </span>
+                            )}
+                          </button>
+                        </td>
+
                         {/* Schedule Badge */}
                         <td className="py-3 px-4">
                           <span className="font-bold text-amber-400 bg-amber-500/15 border border-amber-500/30 px-2 py-0.5 rounded-lg text-xs">
@@ -545,20 +886,51 @@ export default function CronManager() {
 
                         {/* Frequency / Human Description */}
                         <td className="py-3 px-4 text-gray-200 font-sans font-medium text-xs">
-                          {job.human}
+                          <div>{job.human}</div>
+                          {job.comment && (
+                            <div className="text-[10px] text-gray-400 font-sans truncate max-w-xs mt-0.5">
+                              # {job.comment}
+                            </div>
+                          )}
+                        </td>
+
+                        {/* Next Run Times */}
+                        <td className="py-3 px-4 font-mono text-[11px] text-sky-300">
+                          {job.nextRuns.length > 0 ? (
+                            <div title={`Next executions:\n${job.nextRuns.map(d => d.toISOString().replace('T', ' ').slice(0, 19)).join('\n')}`}>
+                              <span>{formatNextRunRelative(job.nextRuns[0])}</span>
+                            </div>
+                          ) : (
+                            <span className="text-gray-500 text-[10px]">At boot / manual</span>
+                          )}
                         </td>
 
                         {/* Command */}
                         <td className="py-3 px-4 text-gray-300 font-mono text-[11px] truncate max-w-md select-text">
-                          <span className="text-cyan-400">$ </span>
-                          <span>{job.command}</span>
+                          <div className="flex items-center space-x-1.5">
+                            <span className="text-cyan-400">$ </span>
+                            <span className="truncate">{job.command}</span>
+                            {job.securityRisk !== 'low' && (
+                              <span 
+                                title={job.securityWarnings.join('\n')}
+                                className="cursor-help shrink-0"
+                              >
+                                <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+                              </span>
+                            )}
+                          </div>
                         </td>
 
-                        {/* User */}
+                        {/* User / Source */}
                         <td className="py-3 px-4">
                           <span className="px-2 py-0.5 rounded-md bg-purple-500/15 text-purple-300 border border-purple-500/30 text-[10px] font-sans font-semibold">
                             {job.user}
                           </span>
+                          {job.source && job.source !== 'crontab' && job.source !== 'current' && (
+                            <div className="text-[9px] text-gray-400 truncate max-w-[100px] mt-0.5 font-mono">
+                              {job.source.replace('/etc/cron.d/', '')}
+                            </div>
+                          )}
                         </td>
 
                         {/* Actions */}
@@ -566,17 +938,26 @@ export default function CronManager() {
                           <div className="flex items-center justify-end space-x-1.5">
                             {/* Run Now */}
                             <button
-                              onClick={() => handleTestRun(job.command)}
-                              className="p-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-400 border border-emerald-500/30 active:scale-95 transition-all"
+                              onClick={() => void handleTestRun(job.command)}
+                              className="p-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-400 border border-emerald-500/30 active:scale-95 transition-all cursor-pointer"
                               title="Execute Task Immediately (Test Run)"
                             >
                               <Play className="w-3.5 h-3.5 fill-current" />
                             </button>
 
+                            {/* Edit */}
+                            <button
+                              onClick={() => openEditModal(job)}
+                              className="p-1.5 rounded-lg bg-blue-500/15 hover:bg-blue-500/25 text-blue-400 border border-blue-500/30 active:scale-95 transition-all cursor-pointer"
+                              title="Edit Cron Task"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                            </button>
+
                             {/* Delete */}
                             <button
-                              onClick={() => removeCron(job.lineNumber, job.command)}
-                              className="p-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-400 border border-rose-500/30 active:scale-95 transition-all"
+                              onClick={() => promptRemoveCron(job.lineNumber, job.command)}
+                              className="p-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-400 border border-rose-500/30 active:scale-95 transition-all cursor-pointer"
                               title="Delete Cron Task"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
@@ -595,12 +976,42 @@ export default function CronManager() {
         {/* TAB 2: INTERACTIVE VISUAL BUILDER */}
         {activeTab === 'builder' && (
           <div className="flex-1 min-h-0 bg-[#1e1e2e]/90 rounded-2xl border border-white/10 shadow-2xl p-6 overflow-y-auto backdrop-blur-md space-y-6">
-            <div className="border-b border-white/10 pb-4">
-              <h3 className="text-base font-bold text-white flex items-center space-x-2">
-                <Sliders className="w-5 h-5 text-sky-400" />
-                <span>Visual Cron Expression Generator</span>
-              </h3>
-              <p className="text-xs text-gray-400 mt-0.5">Visually construct execution frequencies without memorizing cron syntax</p>
+            <div className="border-b border-white/10 pb-4 flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-bold text-white flex items-center space-x-2">
+                  <Sliders className="w-5 h-5 text-sky-400" />
+                  <span>Visual Cron Expression Generator</span>
+                </h3>
+                <p className="text-xs text-gray-400 mt-0.5">Visually construct execution frequencies with live next run simulation</p>
+              </div>
+
+              {/* Quick Presets */}
+              <div className="flex items-center space-x-1.5">
+                <span className="text-[11px] text-gray-400 font-medium mr-1">Quick Presets:</span>
+                {[
+                  { label: 'Every 5m', min: '*/5', hour: '*', dom: '*', mon: '*', dow: '*' },
+                  { label: 'Hourly', min: '0', hour: '*', dom: '*', mon: '*', dow: '*' },
+                  { label: 'Daily 00:00', min: '0', hour: '0', dom: '*', mon: '*', dow: '*' },
+                  { label: 'Daily 03:00', min: '0', hour: '3', dom: '*', mon: '*', dow: '*' },
+                  { label: 'Weekdays 09:00', min: '0', hour: '9', dom: '*', mon: '*', dow: '1-5' },
+                  { label: 'Weekly Sun', min: '0', hour: '0', dom: '*', mon: '*', dow: '0' }
+                ].map((p, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    onClick={() => {
+                      setBuilderMin(p.min);
+                      setBuilderHour(p.hour);
+                      setBuilderDom(p.dom);
+                      setBuilderMon(p.mon);
+                      setBuilderDow(p.dow);
+                    }}
+                    className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white text-[10px] font-mono border border-white/5 transition-all cursor-pointer"
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <form onSubmit={handleBuilderSubmit} className="space-y-6">
@@ -638,6 +1049,7 @@ export default function CronManager() {
                     <option value="*/12">Every 12 Hours (*/12)</option>
                     <option value="2">At 2:00 AM</option>
                     <option value="4">At 4:00 AM</option>
+                    <option value="9">At 9:00 AM</option>
                     <option value="12">At Noon (12:00)</option>
                   </select>
                 </div>
@@ -653,7 +1065,7 @@ export default function CronManager() {
                     <option value="*">Every Day (*)</option>
                     <option value="1">1st of Month</option>
                     <option value="1,15">1st and 15th</option>
-                    <option value="L">Last Day of Month</option>
+                    <option value="15">15th of Month</option>
                   </select>
                 </div>
 
@@ -688,7 +1100,7 @@ export default function CronManager() {
                 </div>
               </div>
 
-              {/* Expression Preview Card */}
+              {/* Expression Preview Card with Next Runs */}
               <div className="bg-[#14141e] p-4 rounded-2xl border border-white/10 flex items-center justify-between">
                 <div>
                   <span className="text-[11px] text-gray-400 block font-medium">Computed Cron Schedule</span>
@@ -699,14 +1111,38 @@ export default function CronManager() {
                   </div>
                 </div>
 
-                <div className="text-right text-xs text-gray-500 font-mono">
-                  Standard 5-part POSIX crontab
+                <div className="text-right text-xs font-mono space-y-1">
+                  <span className="text-[10px] text-gray-400 block uppercase font-sans">Simulated Next Executions:</span>
+                  {builderNextRuns.map((d, i) => (
+                    <div key={i} className="text-sky-300 text-[11px]">
+                      {d.toISOString().replace('T', ' ').slice(0, 16)} ({formatNextRunRelative(d)})
+                    </div>
+                  ))}
                 </div>
               </div>
 
-              {/* Command Input */}
-              <div className="space-y-1.5">
-                <label className="text-xs font-semibold text-gray-300">Linux Command to Execute</label>
+              {/* Command Input with Redirection Helpers */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-semibold text-gray-300">Linux Command to Execute</label>
+                  <div className="flex items-center space-x-1">
+                    <span className="text-[10px] text-gray-400 mr-1">Output redirection helpers:</span>
+                    <button
+                      type="button"
+                      onClick={() => setBuilderCmd(prev => `${prev.trim()} > /dev/null 2>&1`.trim())}
+                      className="px-2 py-0.5 rounded bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white text-[10px] font-mono border border-white/5 cursor-pointer"
+                    >
+                      &gt; /dev/null 2&gt;&amp;1
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBuilderCmd(prev => `${prev.trim()} >> /var/log/cron.log 2>&1`.trim())}
+                      className="px-2 py-0.5 rounded bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white text-[10px] font-mono border border-white/5 cursor-pointer"
+                    >
+                      &gt;&gt; /var/log/cron.log 2&gt;&amp;1
+                    </button>
+                  </div>
+                </div>
                 <input
                   type="text"
                   required
@@ -722,7 +1158,7 @@ export default function CronManager() {
                 <button
                   type="submit"
                   disabled={!builderCmd.trim()}
-                  className="px-6 py-2.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold shadow-lg shadow-blue-600/30 active:scale-95 transition-all flex items-center space-x-2"
+                  className="px-6 py-2.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold shadow-lg shadow-blue-600/30 active:scale-95 transition-all flex items-center space-x-2 cursor-pointer"
                 >
                   <Plus className="w-4 h-4 stroke-[2.5]" />
                   <span>Schedule Task</span>
@@ -767,7 +1203,7 @@ export default function CronManager() {
                   <div className="pt-3 mt-3 border-t border-white/5 flex items-center justify-end">
                     <button
                       onClick={() => handleApplyTemplate(tmpl)}
-                      className="px-3.5 py-1.5 rounded-xl bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 border border-blue-500/30 text-xs font-medium flex items-center space-x-1.5 active:scale-95 transition-all"
+                      className="px-3.5 py-1.5 rounded-xl bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 border border-blue-500/30 text-xs font-medium flex items-center space-x-1.5 active:scale-95 transition-all cursor-pointer"
                     >
                       <Plus className="w-3.5 h-3.5" />
                       <span>Use Recipe</span>
@@ -785,20 +1221,35 @@ export default function CronManager() {
             <div className="flex items-center justify-between shrink-0">
               <div>
                 <h3 className="text-sm font-bold text-white">Direct Crontab Text Editor (crontab -e)</h3>
-                <p className="text-[11px] text-gray-400">Directly inspect and modify crontab contents on the server</p>
+                <p className="text-[11px] text-gray-400">Directly inspect and modify crontab contents with automatic backup snapshot & flock lock</p>
               </div>
 
               <div className="flex items-center space-x-2">
                 <button
-                  onClick={loadCrons}
-                  className="px-3 py-1.5 rounded-xl text-xs bg-white/5 hover:bg-white/10 text-gray-300 transition-colors"
+                  onClick={handleCopyRaw}
+                  className="px-3 py-1.5 rounded-xl text-xs bg-white/5 hover:bg-white/10 text-gray-300 transition-colors flex items-center space-x-1.5 cursor-pointer"
+                  title="Copy Crontab to Clipboard"
+                >
+                  {copiedRaw ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedRaw ? 'Copied' : 'Copy'}</span>
+                </button>
+                <button
+                  onClick={handleExportCrontab}
+                  className="px-3 py-1.5 rounded-xl text-xs bg-white/5 hover:bg-white/10 text-gray-300 transition-colors flex items-center space-x-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Export</span>
+                </button>
+                <button
+                  onClick={() => void loadCrons()}
+                  className="px-3 py-1.5 rounded-xl text-xs bg-white/5 hover:bg-white/10 text-gray-300 transition-colors cursor-pointer"
                 >
                   Discard Changes
                 </button>
                 <button
                   onClick={handleSaveRaw}
                   disabled={isSavingRaw}
-                  className="px-4 py-1.5 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white shadow-md active:scale-95 transition-all flex items-center space-x-1.5"
+                  className="px-4 py-1.5 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white shadow-md active:scale-95 transition-all flex items-center space-x-1.5 cursor-pointer"
                 >
                   {isSavingRaw && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
                   <span>Save Crontab</span>
@@ -815,11 +1266,57 @@ export default function CronManager() {
           </div>
         )}
 
+        {/* TAB 5: SERVICE & LOGS VIEWER */}
+        {activeTab === 'logs' && (
+          <div className="flex-1 min-h-0 bg-[#1e1e2e]/90 rounded-2xl border border-white/10 shadow-2xl p-5 overflow-hidden flex flex-col backdrop-blur-md space-y-3">
+            <div className="flex items-center justify-between shrink-0">
+              <div className="flex items-center space-x-3">
+                <div className="w-9 h-9 rounded-2xl bg-amber-500/20 border border-amber-500/30 flex items-center justify-center text-amber-400">
+                  <Activity className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="flex items-center space-x-2">
+                    <h3 className="text-sm font-bold text-white">Cron Daemon & Execution Journal</h3>
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase ${
+                      daemonStatus === 'active' || daemonStatus === 'running' 
+                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' 
+                        : 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
+                    }`}>
+                      {daemonStatus}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-gray-400">Live journald / syslog entries for scheduled cron jobs</p>
+                </div>
+              </div>
+
+              <button
+                onClick={() => void loadServiceLogs()}
+                disabled={isLoadingLogs}
+                className="px-3.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs text-white flex items-center space-x-1.5 active:scale-95 transition-all cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isLoadingLogs ? 'animate-spin' : ''}`} />
+                <span>Refresh Logs</span>
+              </button>
+            </div>
+
+            <div className="flex-1 w-full bg-[#0d0e15] border border-white/10 rounded-xl p-4 font-mono text-xs text-gray-300 overflow-y-auto whitespace-pre-wrap select-text leading-relaxed">
+              {isLoadingLogs ? (
+                <div className="flex items-center space-x-2 text-gray-400">
+                  <RefreshCw className="w-4 h-4 animate-spin text-blue-400" />
+                  <span>Loading recent cron logs from server...</span>
+                </div>
+              ) : (
+                daemonLogs
+              )}
+            </div>
+          </div>
+        )}
+
       </div>
 
-      {/* ================= MODAL: NEW CRON TASK ================= */}
+      {/* ================= MODAL: NEW / EDIT CRON TASK ================= */}
       {showAddModal && (
-        <div className="fixed inset-0 bg-black/75 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-200">
+        <PortalModal isOpen={showAddModal} onClose={() => { setShowAddModal(false); setEditingJob(null); }}>
           <div className="bg-[#1c1d2e] border border-white/20 rounded-3xl w-full max-w-lg shadow-2xl overflow-hidden flex flex-col">
             {/* Modal Header */}
             <div className="px-6 py-4 bg-[#141422] border-b border-white/10 flex items-center justify-between">
@@ -828,20 +1325,24 @@ export default function CronManager() {
                   <Clock className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-bold text-white">Create Scheduled Task</h3>
-                  <p className="text-[11px] text-gray-400">Add an automated execution rule to user crontab</p>
+                  <h3 className="text-sm font-bold text-white">
+                    {editingJob ? 'Edit Scheduled Task' : 'Create Scheduled Task'}
+                  </h3>
+                  <p className="text-[11px] text-gray-400">
+                    {editingJob ? `Modify cron job at line #${editingJob.lineNumber}` : 'Add an automated execution rule to user crontab'}
+                  </p>
                 </div>
               </div>
               <button 
-                onClick={() => setShowAddModal(false)}
-                className="w-7 h-7 rounded-full bg-white/5 hover:bg-white/10 flex items-center justify-center text-gray-400 hover:text-white"
+                onClick={() => { setShowAddModal(false); setEditingJob(null); }}
+                className="w-7 h-7 rounded-full bg-white/5 hover:bg-white/10 flex items-center justify-center text-gray-400 hover:text-white cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
             {/* Modal Form */}
-            <form onSubmit={handleAddSubmit} className="p-6 space-y-4">
+            <form onSubmit={handleAddOrEditSubmit} className="p-6 space-y-4">
               <div>
                 <label className="block text-xs font-semibold text-gray-300 mb-1">Preset Frequency</label>
                 <select
@@ -850,12 +1351,13 @@ export default function CronManager() {
                     const human = e.target.options[e.target.selectedIndex].text;
                     setNewCron(prev => ({ ...prev, schedule: sched, human }));
                   }}
-                  className="w-full bg-[#13131c] border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-500"
+                  className="w-full bg-[#13131c] border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-500 cursor-pointer"
                 >
                   <option value="0 0 * * *">Daily at midnight (00:00)</option>
                   <option value="0 * * * *">Hourly at minute 0</option>
                   <option value="*/15 * * * *">Every 15 minutes</option>
                   <option value="0 3 * * *">Daily at 3:00 AM</option>
+                  <option value="0 9 * * 1-5">Weekdays (Mon–Fri) at 9:00 AM</option>
                   <option value="0 0 * * 0">Weekly on Sunday at 00:00</option>
                   <option value="0 0 1 * *">Monthly on the 1st</option>
                 </select>
@@ -870,17 +1372,33 @@ export default function CronManager() {
                   onChange={e => setNewCron(prev => ({ ...prev, schedule: e.target.value, human: humanizeCron(e.target.value) }))}
                   className="w-full bg-[#13131c] border border-white/10 rounded-xl px-3.5 py-2 text-xs text-amber-300 font-mono focus:outline-none focus:border-blue-500 font-bold"
                 />
-                <span className="text-[11px] text-emerald-400 mt-1 block">{newCron.human}</span>
+                <div className="flex items-center justify-between text-[11px] mt-1">
+                  <span className="text-emerald-400">{newCron.human}</span>
+                  {calculateNextRuns(newCron.schedule, 1)[0] && (
+                    <span className="text-sky-300 font-mono">
+                      Next: {formatNextRunRelative(calculateNextRuns(newCron.schedule, 1)[0])}
+                    </span>
+                  )}
+                </div>
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-gray-300 mb-1">Command to Execute</label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-semibold text-gray-300">Command to Execute</label>
+                  <button
+                    type="button"
+                    onClick={() => setNewCron(prev => ({ ...prev, command: `${prev.command.trim()} > /dev/null 2>&1`.trim() }))}
+                    className="text-[10px] text-blue-400 hover:text-blue-300 font-mono cursor-pointer"
+                  >
+                    + Append &gt; /dev/null 2&gt;&amp;1
+                  </button>
+                </div>
                 <textarea
                   required
                   rows={3}
                   value={newCron.command}
                   onChange={e => setNewCron(prev => ({ ...prev, command: e.target.value }))}
-                  placeholder="/usr/bin/python3 /opt/scripts/backup.py"
+                  placeholder="/usr/bin/python3 /opt/scripts/backup.py > /dev/null 2>&1"
                   className="w-full bg-[#13131c] border border-white/10 rounded-xl p-3 font-mono text-xs text-white placeholder-gray-600 focus:outline-none focus:border-blue-500"
                 />
               </div>
@@ -896,29 +1414,82 @@ export default function CronManager() {
               <div className="pt-2 flex items-center justify-end space-x-3">
                 <button
                   type="button"
-                  onClick={() => { setShowAddModal(false); setAddModalError(null); }}
-                  className="px-4 py-2 rounded-xl text-xs font-medium text-gray-300 hover:text-white bg-white/5"
+                  onClick={() => { setShowAddModal(false); setEditingJob(null); setAddModalError(null); }}
+                  className="px-4 py-2 rounded-xl text-xs font-medium text-gray-300 hover:text-white bg-white/5 cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={isSubmitting || !newCron.command.trim()}
-                  className="px-5 py-2 rounded-xl text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 active:scale-95 transition-all shadow-lg shadow-blue-600/30 flex items-center space-x-2"
+                  className="px-5 py-2 rounded-xl text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 active:scale-95 transition-all shadow-lg shadow-blue-600/30 flex items-center space-x-2 cursor-pointer"
                 >
                   {isSubmitting && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
-                  <span>Save Task</span>
+                  <span>{editingJob ? 'Update Task' : 'Save Task'}</span>
                 </button>
               </div>
             </form>
           </div>
-        </div>
+        </PortalModal>
+      )}
+
+      {/* ================= MODAL: IMPORT CRONTAB ================= */}
+      {showImportModal && (
+        <PortalModal isOpen={showImportModal} onClose={() => setShowImportModal(false)}>
+          <div className="bg-[#1c1d2e] border border-white/20 rounded-3xl w-full max-w-xl shadow-2xl overflow-hidden flex flex-col">
+            <div className="px-6 py-4 bg-[#141422] border-b border-white/10 flex items-center justify-between">
+              <div className="flex items-center space-x-3">
+                <div className="w-9 h-9 rounded-2xl bg-purple-600/30 border border-purple-400/30 flex items-center justify-center text-purple-400">
+                  <Upload className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-white">Import Crontab</h3>
+                  <p className="text-[11px] text-gray-400">Paste crontab text or load backup configuration</p>
+                </div>
+              </div>
+              <button 
+                onClick={() => setShowImportModal(false)}
+                className="w-7 h-7 rounded-full bg-white/5 hover:bg-white/10 flex items-center justify-center text-gray-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4">
+              <textarea
+                rows={8}
+                value={importText}
+                onChange={e => setImportText(e.target.value)}
+                placeholder="# Paste crontab entries here..."
+                className="w-full bg-[#13131c] border border-white/10 rounded-xl p-3 font-mono text-xs text-white placeholder-gray-600 focus:outline-none focus:border-blue-500"
+              />
+
+              <div className="flex items-center justify-end space-x-3">
+                <button
+                  type="button"
+                  onClick={() => setShowImportModal(false)}
+                  className="px-4 py-2 rounded-xl text-xs font-medium text-gray-300 hover:text-white bg-white/5 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleApplyImport}
+                  disabled={!importText.trim()}
+                  className="px-5 py-2 rounded-xl text-xs font-semibold text-white bg-purple-600 hover:bg-purple-500 active:scale-95 transition-all shadow-lg shadow-purple-600/30 cursor-pointer"
+                >
+                  Import to Editor
+                </button>
+              </div>
+            </div>
+          </div>
+        </PortalModal>
       )}
 
       {/* ================= MODAL: TEST RUN OUTPUT ================= */}
       {testOutput && (
-        <div className="fixed inset-0 bg-black/75 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-200">
-          <div className="bg-[#181825] border border-white/20 rounded-3xl w-full max-w-2xl shadow-2xl overflow-hidden flex flex-col h-[480px]">
+        <PortalModal isOpen={Boolean(testOutput)} onClose={() => setTestOutput(null)}>
+          <div className="bg-[#181825] border border-white/20 rounded-3xl w-full max-w-2xl shadow-2xl overflow-hidden flex flex-col h-[480px] max-h-[85vh]">
             {/* Header */}
             <div className="px-5 py-3.5 bg-[#12121a] border-b border-white/10 flex items-center justify-between">
               <div className="flex items-center space-x-2">
@@ -930,7 +1501,7 @@ export default function CronManager() {
               </div>
               <button 
                 onClick={() => setTestOutput(null)}
-                className="w-6 h-6 rounded-full bg-white/5 hover:bg-white/10 flex items-center justify-center text-gray-400 hover:text-white"
+                className="w-6 h-6 rounded-full bg-white/5 hover:bg-white/10 flex items-center justify-center text-gray-400 hover:text-white cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
@@ -967,13 +1538,60 @@ export default function CronManager() {
               </span>
               <button
                 onClick={() => setTestOutput(null)}
-                className="px-4 py-1.5 bg-white/10 hover:bg-white/20 text-white rounded-xl text-xs font-medium"
+                className="px-4 py-1.5 bg-white/10 hover:bg-white/20 text-white rounded-xl text-xs font-medium cursor-pointer"
               >
                 Close
               </button>
             </div>
           </div>
-        </div>
+        </PortalModal>
+      )}
+
+      {/* ================= MODAL: NON-BLOCKING CONFIRMATION ================= */}
+      {confirmModal && confirmModal.open && (
+        <PortalModal isOpen={Boolean(confirmModal && confirmModal.open)} onClose={() => setConfirmModal(null)}>
+          <div className="bg-[#1c1d2e] border border-white/20 rounded-3xl w-full max-w-md shadow-2xl overflow-hidden p-6 space-y-4">
+            <div className="flex items-start space-x-3.5">
+              <div className={`w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 ${
+                confirmModal.isDanger 
+                  ? 'bg-rose-500/20 border border-rose-500/30 text-rose-400' 
+                  : 'bg-amber-500/20 border border-amber-500/30 text-amber-400'
+              }`}>
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-white">{confirmModal.title}</h3>
+                <p className="text-xs text-gray-300 mt-1 leading-relaxed">{confirmModal.message}</p>
+                {confirmModal.detail && (
+                  <div className="mt-2 p-2.5 rounded-xl bg-black/40 border border-white/5 font-mono text-[11px] text-gray-400 break-all select-text">
+                    {confirmModal.detail}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="pt-2 flex items-center justify-end space-x-3">
+              <button
+                type="button"
+                onClick={() => setConfirmModal(null)}
+                className="px-4 py-2 rounded-xl text-xs font-medium text-gray-300 hover:text-white bg-white/5 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void confirmModal.onConfirm()}
+                className={`px-5 py-2 rounded-xl text-xs font-semibold text-white shadow-lg active:scale-95 transition-all cursor-pointer ${
+                  confirmModal.isDanger 
+                    ? 'bg-rose-600 hover:bg-rose-500 shadow-rose-600/30' 
+                    : 'bg-blue-600 hover:bg-blue-500 shadow-blue-600/30'
+                }`}
+              >
+                {confirmModal.confirmLabel}
+              </button>
+            </div>
+          </div>
+        </PortalModal>
       )}
 
     </div>

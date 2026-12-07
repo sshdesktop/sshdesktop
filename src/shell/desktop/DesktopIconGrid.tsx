@@ -30,9 +30,11 @@ export default function DesktopIconGrid({
   expandedStack,
   onToggleStack,
 }: DesktopIconGridProps) {
-  const { desktopIconSize, theme } = useSettingsStore();
+  const { desktopIconSize, theme, dockPosition, autoHideDock } = useSettingsStore();
   const cfg = ICON_CONFIGS[desktopIconSize || 'medium'];
   const isLight = theme === 'light';
+  const gridOriginX = !autoHideDock && dockPosition === 'left' ? 84 : 24;
+  const gridOriginY = !autoHideDock && dockPosition === 'top' ? 116 : 48;
 
   // Group items by Kind if Stacks is active
   const stacksMap: Record<string, DesktopItem[]> = {};
@@ -65,7 +67,13 @@ export default function DesktopIconGrid({
 
   if (useStacks) {
     return (
-      <div className="absolute inset-0 pointer-events-none p-6 pt-12 overflow-hidden select-none z-[1]">
+      <div
+        className={`absolute inset-0 pointer-events-none p-6 overflow-hidden select-none z-[1] ${
+          !autoHideDock && dockPosition === 'top' ? 'pt-28' : 'pt-12'
+        } ${!autoHideDock && dockPosition === 'left' ? 'pl-20' : ''} ${
+          !autoHideDock && dockPosition === 'right' ? 'pr-20' : ''
+        }`}
+      >
         <div className="flex flex-col flex-wrap gap-4 max-h-[80vh] items-start">
           {Object.entries(stacksMap).map(([stackName, stackItems], idx) => {
             const isExpanded = expandedStack === stackName;
@@ -122,8 +130,8 @@ export default function DesktopIconGrid({
         const pos = isDraggingThis && draggingCurrentPos
           ? draggingCurrentPos
           : iconPositions[item.id] || {
-              x: 24 + Math.floor(idx / Math.max(2, Math.floor((window.innerHeight - 160) / cfg.rowSpacing))) * cfg.colSpacing,
-              y: 48 + (idx % Math.max(2, Math.floor((window.innerHeight - 160) / cfg.rowSpacing))) * cfg.rowSpacing,
+              x: gridOriginX + Math.floor(idx / Math.max(2, Math.floor((window.innerHeight - 160) / cfg.rowSpacing))) * cfg.colSpacing,
+              y: gridOriginY + (idx % Math.max(2, Math.floor((window.innerHeight - 160) / cfg.rowSpacing))) * cfg.rowSpacing,
             };
 
         const isSelected = selectedIds.has(item.id);

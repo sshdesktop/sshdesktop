@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Tag, X, Loader2 } from 'lucide-react';
 import { ImageItem } from '../types';
 import { DockerCommandSnippet } from './DockerCodeViewer';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface DockerTagModalProps {
   image: ImageItem | null;
@@ -37,7 +38,7 @@ export const DockerTagModal: React.FC<DockerTagModalProps> = ({
   const imageDisplayName = image.repository === '<none>' ? image.id : `${image.repository}:${image.tag}`;
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-md flex items-center justify-center p-4">
+    <PortalModal isOpen={!!image} onClose={onClose}>
       <div className="bg-[#1e1e2e] border border-white/15 rounded-3xl w-full max-w-md overflow-hidden shadow-2xl animate-in zoom-in-95 duration-200">
         <div className="px-6 py-4 bg-[#14141e] border-b border-white/10 flex items-center justify-between">
           <div className="flex items-center space-x-2.5">
@@ -117,6 +118,6 @@ export const DockerTagModal: React.FC<DockerTagModalProps> = ({
           </div>
         </form>
       </div>
-    </div>
+    </PortalModal>
   );
 };

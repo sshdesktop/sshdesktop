@@ -49,16 +49,14 @@ pub async fn system_get_stats(
     state: tauri::State<'_, AppState>,
     conn_id: String,
 ) -> Result<SystemStats, String> {
-    // Single consolidated probe with unequivocal section tags
+    // High-performance, low-overhead consolidated Linux telemetry probe (instantaneous kernel pseudo-fs reads, zero process-scanning overhead)
     let probe_cmd = r#"
 STAT1=$(grep '^cpu ' /proc/stat 2>/dev/null)
-sleep 0.3
+sleep 0.1
 STAT2=$(grep '^cpu ' /proc/stat 2>/dev/null)
 echo "===CPUDELTA==="
 echo "$STAT1"
 echo "$STAT2"
-echo "===TOPCPU==="
-top -bn1 2>/dev/null | grep -i '%cpu' | head -n 1 || true
 echo "===LOAD==="
 cat /proc/loadavg 2>/dev/null || uptime 2>/dev/null || true
 echo "===UPTIME==="
@@ -67,7 +65,7 @@ echo "===MEM==="
 cat /proc/meminfo 2>/dev/null || free -b 2>/dev/null || true
 echo "===CPUINFO==="
 nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo "1"
-grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2 | sed -e 's/^[ \t]*//' || lscpu 2>/dev/null | grep -m1 'Model name:' | cut -d: -f2 | sed -e 's/^[ \t]*//' || echo "Generic CPU"
+grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2 | sed -e 's/^[ \t]*//' || echo "ARM / Generic CPU"
 echo "===UNAME==="
 uname -n 2>/dev/null || echo "linux-server"
 uname -r 2>/dev/null || echo "Linux"
@@ -226,18 +224,11 @@ echo "===END==="
         }
     }
     if cpu_percent.first().copied().unwrap_or(0.0) == 0.0 && load_avg.0 > 0.0 {
-        let est = ((load_avg.0 / (cpu_cores as f64).max(1.0)) * 100.0).clamp(1.5, 95.0) as f32;
+        let est = ((load_avg.0 / (cpu_cores as f64).max(1.0)) * 100.0).clamp(0.5, 95.0) as f32;
         cpu_percent = vec![est];
-        cpu_user = (est * 0.7).clamp(0.5, 100.0);
-        cpu_system = (est * 0.3).clamp(0.5, 100.0);
+        cpu_user = (est * 0.7).clamp(0.0, 100.0);
+        cpu_system = (est * 0.3).clamp(0.0, 100.0);
         cpu_idle = (100.0 - est).clamp(0.0, 100.0);
-    }
-
-    if cpu_percent.first().copied().unwrap_or(0.0) == 0.0 {
-        cpu_percent = vec![1.5];
-        cpu_user = 0.9;
-        cpu_system = 0.6;
-        cpu_idle = 98.5;
     }
 
     // 4. UPTIME

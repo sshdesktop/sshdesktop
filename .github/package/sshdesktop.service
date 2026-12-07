@@ -1,6 +1,6 @@
 [Unit]
 Description=SSH Desktop Standalone Web Server
-Documentation=https://github.com/sshdesktop/sshdesktop
+Documentation=https://sshdesktop.com https://github.com/sshdesktop/sshdesktop
 After=network-online.target
 Wants=network-online.target
 

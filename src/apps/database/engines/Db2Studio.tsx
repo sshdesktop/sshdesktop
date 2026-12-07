@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { appAlert, appPrompt } from '../../../lib/app-dialog';
 import {
   Table,
   Play,
@@ -394,7 +395,7 @@ export const Db2Studio: React.FC<Db2StudioProps> = ({ profile, onDisconnect }) =
     if (!selectedTable) return;
     const pkCol = structureCols.find(c => c.isPrimaryKey) || structureCols[0];
     if (!pkCol) {
-      alert('Cannot delete row: no primary key column defined.');
+      appAlert('Cannot delete row: no primary key column defined.');
       return;
     }
     const val = row[pkCol.name];
@@ -403,7 +404,7 @@ export const Db2Studio: React.FC<Db2StudioProps> = ({ profile, onDisconnect }) =
       await dbExecuteQuery(profile.id, `DELETE FROM "${currentSchema}"."${selectedTable}" WHERE "${pkCol.name}" = ${whereVal};`);
       loadTableDataGrid(selectedTable);
     } catch (e: any) {
-      alert(`Delete Error: ${e?.message || e}`);
+      appAlert(`Delete Error: ${e?.message || e}`);
     }
   };
 
@@ -412,7 +413,7 @@ export const Db2Studio: React.FC<Db2StudioProps> = ({ profile, onDisconnect }) =
       await dbExecuteQuery(profile.id, `TRUNCATE TABLE "${currentSchema}"."${tbl}" IMMEDIATE;`);
       loadTableDataGrid(tbl);
     } catch (e: any) {
-      alert(`Truncate Error: ${e?.message || e}`);
+      appAlert(`Truncate Error: ${e?.message || e}`);
     }
   };
 
@@ -422,19 +423,19 @@ export const Db2Studio: React.FC<Db2StudioProps> = ({ profile, onDisconnect }) =
       loadDb2Schema();
       if (selectedTable === tbl) setSelectedTable(null);
     } catch (e: any) {
-      alert(`Drop Error: ${e?.message || e}`);
+      appAlert(`Drop Error: ${e?.message || e}`);
     }
   };
 
   const handleRenameTable = async (tbl: string) => {
-    const newName = prompt(`Enter new name for table "${tbl}":`, tbl);
+    const newName = await appPrompt(`Enter new name for table "${tbl}":`, tbl, { title: 'Rename Table', confirmText: 'Rename' });
     if (!newName || newName === tbl) return;
     try {
       await dbExecuteQuery(profile.id, `RENAME TABLE "${currentSchema}"."${tbl}" TO "${newName}";`);
       loadDb2Schema();
       if (selectedTable === tbl) setSelectedTable(newName);
     } catch (e: any) {
-      alert(`Rename Error: ${e?.message || e}`);
+      appAlert(`Rename Error: ${e?.message || e}`);
     }
   };
 
@@ -467,19 +468,10 @@ export const Db2Studio: React.FC<Db2StudioProps> = ({ profile, onDisconnect }) =
 
   const handleOpenDefinition = async (name: string, type: 'table' | 'view' | 'procedure' | 'function' | 'trigger') => {
     try {
-      let ddl = await dbGetObjectDefinition(profile.id, type, name, currentSchema);
+      const ddl = await dbGetObjectDefinition(profile.id, type, name, currentSchema);
       if (!ddl || ddl.trim().length === 0) {
-        if (type === 'view') {
-          ddl = `CREATE OR REPLACE VIEW "${currentSchema}"."${name}" AS\nSELECT * FROM "${currentSchema}"."${selectedTable || 'table_name'}";`;
-        } else if (type === 'procedure') {
-          ddl = `CREATE OR REPLACE PROCEDURE "${currentSchema}"."${name}"()\nLANGUAGE SQL\nBEGIN\n  -- Procedure body\nEND;`;
-        } else if (type === 'function') {
-          ddl = `CREATE OR REPLACE FUNCTION "${currentSchema}"."${name}"()\nRETURNS INTEGER\nLANGUAGE SQL\nBEGIN\n  RETURN 1;\nEND;`;
-        } else if (type === 'trigger') {
-          ddl = `CREATE OR REPLACE TRIGGER "${currentSchema}"."${name}"\nAFTER INSERT ON "${currentSchema}"."${selectedTable || 'table_name'}"\nFOR EACH ROW\nBEGIN\n  -- Trigger body\nEND;`;
-        } else {
-          ddl = `SELECT text FROM syscat.views WHERE viewschema = '${currentSchema}' AND viewname = '${name}';`;
-        }
+        appAlert(`Live DDL unavailable: DB2 connector is not implemented.`);
+        return;
       }
 
       const newId = `tab-${Date.now()}`;
@@ -498,7 +490,7 @@ export const Db2Studio: React.FC<Db2StudioProps> = ({ profile, onDisconnect }) =
       setActiveTabId(newId);
       setActiveTab('editor');
     } catch (err: any) {
-      alert(`Failed to load definition for ${type} ${name}: ${err?.message || err}`);
+      appAlert(`Failed to load definition for ${type} ${name}: ${err?.message || err}`);
     }
   };
 

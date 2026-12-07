@@ -20,6 +20,14 @@ import {
   Layers
 } from 'lucide-react';
 import { BatchStatementResult } from '../types';
+import {
+  exportRowsToCsv,
+  exportRowsToJson,
+  exportRowsToSqlInsert,
+  sanitizeCsvCell,
+  escapeSqlIdentifier,
+  escapeSqlLiteral,
+} from '../database-utils';
 import { ConfirmModal } from './ConfirmModal';
 
 interface MultiResultViewerProps {
@@ -142,10 +150,10 @@ export const MultiResultViewer: React.FC<MultiResultViewerProps> = ({
 
   const handleCopyRowAsSql = (row: any) => {
     if (!row || typeof row !== 'object') return;
-    const tbl = tableName || 'table_name';
-    const cols = Object.keys(row).join(', ');
+    const tbl = escapeSqlIdentifier(tableName || 'table_name');
+    const cols = Object.keys(row).map(c => escapeSqlIdentifier(c)).join(', ');
     const vals = Object.values(row)
-      .map((v) => (v === null ? 'NULL' : typeof v === 'number' ? v : `'${String(v).replace(/'/g, "''")}'`))
+      .map((v) => escapeSqlLiteral(v))
       .join(', ');
     const sql = `INSERT INTO ${tbl} (${cols}) VALUES (${vals});`;
     navigator.clipboard.writeText(sql);
@@ -156,7 +164,7 @@ export const MultiResultViewer: React.FC<MultiResultViewerProps> = ({
   const handleCopyRowAsCsv = (row: any) => {
     if (!row) return;
     const csv = (typeof row === 'object' ? Object.values(row) : [row])
-      .map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`)
+      .map(sanitizeCsvCell)
       .join(',');
     navigator.clipboard.writeText(csv);
     setCopiedLabel('Copied CSV');
@@ -165,15 +173,36 @@ export const MultiResultViewer: React.FC<MultiResultViewerProps> = ({
 
   const handleExportCsv = () => {
     if (sortedRows.length === 0) return;
-    const header = displayColumns.join(',');
-    const body = sortedRows
-      .map((r) => displayColumns.map((c) => `"${String(r && typeof r === 'object' ? r[c] ?? '' : r ?? '').replace(/"/g, '""')}"`).join(','))
-      .join('\n');
-    const blob = new Blob([`${header}\n${body}`], { type: 'text/csv' });
+    const csvContent = exportRowsToCsv(displayColumns, sortedRows);
+    const blob = new Blob([csvContent], { type: 'text/csv' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = `${tableName || 'query_results'}_${Date.now()}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleExportJson = () => {
+    if (sortedRows.length === 0) return;
+    const jsonContent = exportRowsToJson(sortedRows, true);
+    const blob = new Blob([jsonContent], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${tableName || 'query_results'}_${Date.now()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleExportSql = () => {
+    if (sortedRows.length === 0) return;
+    const sqlContent = exportRowsToSqlInsert(tableName || 'table_name', displayColumns, sortedRows);
+    const blob = new Blob([sqlContent], { type: 'application/sql' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${tableName || 'query_results'}_${Date.now()}.sql`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -255,14 +284,35 @@ export const MultiResultViewer: React.FC<MultiResultViewerProps> = ({
             </span>
           </div>
 
-          <button
-            onClick={handleExportCsv}
-            disabled={sortedRows.length === 0}
-            className="p-1.5 hover:text-white hover:bg-white/5 rounded-lg border border-transparent hover:border-white/10 transition-colors disabled:opacity-40"
-            title="Export as CSV"
-          >
-            <Download className="w-3.5 h-3.5" />
-          </button>
+          <div className="flex items-center gap-1">
+            <button
+              onClick={handleExportCsv}
+              disabled={sortedRows.length === 0}
+              className="px-2 py-0.5 text-[10px] font-mono hover:text-white hover:bg-white/10 rounded border border-white/10 transition-colors disabled:opacity-40 flex items-center gap-1"
+              title="Export as RFC 4180 CSV (Formula Injection Safe)"
+            >
+              <Download className="w-3 h-3 text-emerald-400" />
+              <span>CSV</span>
+            </button>
+            <button
+              onClick={handleExportJson}
+              disabled={sortedRows.length === 0}
+              className="px-2 py-0.5 text-[10px] font-mono hover:text-white hover:bg-white/10 rounded border border-white/10 transition-colors disabled:opacity-40 flex items-center gap-1"
+              title="Export as JSON"
+            >
+              <Download className="w-3 h-3 text-cyan-400" />
+              <span>JSON</span>
+            </button>
+            <button
+              onClick={handleExportSql}
+              disabled={sortedRows.length === 0}
+              className="px-2 py-0.5 text-[10px] font-mono hover:text-white hover:bg-white/10 rounded border border-white/10 transition-colors disabled:opacity-40 flex items-center gap-1"
+              title="Export as SQL INSERT Statements"
+            >
+              <Download className="w-3 h-3 text-blue-400" />
+              <span>SQL</span>
+            </button>
+          </div>
         </div>
 
       </div>

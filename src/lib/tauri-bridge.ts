@@ -1,6 +1,18 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { UserPrivilegeInfo } from './types';
 export type { UserPrivilegeInfo } from './types';
+import {
+  parseAppError,
+  SshDesktopError,
+  UNIFIED_COMMAND_CONTRACT,
+  type AppErrorCode,
+} from './ipc-contract';
+import {
+  SSH_KEY_TAURI_FILTERS,
+  isPublicKeyFilename,
+  validateSshKeyUpload,
+} from './ssh-key-utils';
+export { SshDesktopError, parseAppError, UNIFIED_COMMAND_CONTRACT, type AppErrorCode };
 
 export function isTauri(): boolean {
   return typeof window !== 'undefined' && ('__TAURI_INTERNALS__' in window || '__TAURI__' in window);
@@ -29,6 +41,17 @@ export function getStoredSession(): StoredSession | null {
       clearStoredSession();
       return null;
     }
+    if (parsed && 'token' in parsed) {
+      // Scrub legacy bearer token from browser storage; auth relies on HttpOnly cookie
+      const { token: _t, ...safe } = parsed;
+      try {
+        if (localStorage.getItem(AUTH_STORAGE_KEY)) localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(safe));
+        if (sessionStorage.getItem(AUTH_STORAGE_KEY)) sessionStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(safe));
+        localStorage.removeItem(LEGACY_AUTH_STORAGE_KEY);
+        sessionStorage.removeItem(LEGACY_AUTH_STORAGE_KEY);
+      } catch {}
+      return safe;
+    }
     return parsed;
   } catch {
     return null;
@@ -43,6 +66,12 @@ export function clearStoredSession(): void {
     sessionStorage.removeItem(LEGACY_AUTH_STORAGE_KEY);
     localStorage.removeItem(LEGACY_AUTH_STORAGE_KEY);
   } catch {}
+}
+
+let lastWebSessionAuthenticatedAt = 0;
+
+export function markWebSessionAuthenticated(): void {
+  lastWebSessionAuthenticatedAt = Date.now();
 }
 
 // ----------------- Closed Connections Tracking -----------------
@@ -69,93 +98,155 @@ export function isConnectionClosed(connId?: string | null): boolean {
   return true;
 }
 
-export async function safeInvoke<T>(cmd: string, args: Record<string, any> = {}, fallback: T): Promise<T> {
+export function handleBridgeErrorEvents(cmd: string, args: Record<string, any>, typedErr: SshDesktopError): void {
+  if (typeof window === 'undefined') return;
+  const errMsg = typedErr.message || '';
+  const upper = errMsg.toUpperCase();
+  const targetConnId = args?.connId || args?.connectionId || args?.id;
+  const isExplicitlyClosed = Boolean(targetConnId && isConnectionClosed(targetConnId));
+
+  // 1. Host key security alerts
+  if (typedErr.code === 'HOST_KEY_UNTRUSTED' || upper.includes('SECURITY ALERT') || upper.includes('HOST KEY')) {
+    const alertDetail = {
+      connId: targetConnId,
+      command: cmd,
+      reason: errMsg,
+      code: typedErr.code,
+    };
+    window.dispatchEvent(new CustomEvent('sshdesktop-security-alert', { detail: alertDetail }));
+  }
+
+  // 2. Disconnect detection
+  const isConnectionLoss =
+    errMsg.includes('No active SSH connection') ||
+    errMsg.includes('Connection closed') ||
+    errMsg.includes('connection reset') ||
+    errMsg.includes('broken pipe') ||
+    errMsg.includes('Connection refused') ||
+    errMsg.includes('Connection timed out') ||
+    errMsg.includes('timed out') ||
+    errMsg.includes('Host is down') ||
+    errMsg.includes('No route to host') ||
+    errMsg.includes('Network is unreachable') ||
+    errMsg.includes('closed by remote host') ||
+    errMsg.includes('failed to send channel request') ||
+    errMsg.includes('channel EOF') ||
+    errMsg.includes('Socket closed') ||
+    errMsg.includes('transport error');
+
+  const isCommandTimeout =
+    typedErr.code === 'TIMEOUT' ||
+    /^Command '.+' timed out after \d+ms/i.test(errMsg);
+
+  // Do NOT trigger global disconnect alert when:
+  // 1. It is a connection test (ssh_test_connection)
+  // 2. It is an intentional disconnect or store deletion
+  // 3. It is an initial connection attempt (ssh_connect)
+  // 4. The error is simply that no connection exists for this ID (e.g. un-connected fleet node)
+  // 5. It is an aborted/cancelled request or an individual slow app command client timeout
+  const isNotDropEvent =
+    cmd === 'ssh_test_connection' ||
+    cmd === 'ssh_disconnect' ||
+    cmd === 'store_delete_connection' ||
+    cmd === 'ssh_connect' ||
+    typedErr.code === 'CANCELLED' ||
+    isCommandTimeout ||
+    errMsg.includes('No active SSH connection') ||
+    errMsg.includes('Please connect to a server first');
+
+  if (isConnectionLoss && !isNotDropEvent && !isExplicitlyClosed) {
+    const detail = {
+      connId: targetConnId,
+      command: cmd,
+      reason: errMsg,
+    };
+    window.dispatchEvent(new CustomEvent('sshdesktop-ssh-disconnected', { detail }));
+    window.dispatchEvent(new CustomEvent('clouddesk-ssh-disconnected', { detail }));
+  }
+
+  // 3. Sudo elevation & Interactive authentication required detection
+  const isSudoAuthRequired =
+    upper.includes('INTERACTIVE AUTHENTICATION IS REQUIRED') ||
+    upper.includes('INTERACTIVE AUTHENTICATION REQUIRED') ||
+    upper.includes('SUDO PASSWORD REQUIRED') ||
+    upper.includes('SUDO: A TERMINAL IS REQUIRED') ||
+    upper.includes('A PASSWORD IS REQUIRED') ||
+    upper.includes('PERMISSION DENIED: SUDO PASSWORD REQUIRED');
+
+  if (isSudoAuthRequired) {
+    window.dispatchEvent(new CustomEvent('sshdesktop:open-sudo-auth', {
+      detail: {
+        actionName: `Privileged Operation (${cmd.replace(/_/g, ' ')})`,
+        appName: 'Administrator Privileges',
+      }
+    }));
+  }
+}
+
+export interface SafeInvokeOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export async function safeInvoke<T>(
+  cmd: string,
+  args: Record<string, any> = {},
+  fallback: T,
+  options?: SafeInvokeOptions,
+): Promise<T> {
+  const effectiveTimeoutMs = options?.timeoutMs ?? UNIFIED_COMMAND_CONTRACT[cmd]?.defaultTimeoutMs ?? 30_000;
+  if (options?.signal?.aborted) {
+    throw new SshDesktopError('CANCELLED', `Command '${cmd}' was cancelled before execution.`, cmd);
+  }
   if (isTauri()) {
     try {
       return await invoke<T>(cmd, args);
     } catch (err: any) {
-      console.error(`[SSH Desktop Tauri] Command '${cmd}' failed:`, err);
-      const errMsg = String(err?.message || err);
-      const isConnectionLoss = 
-        errMsg.includes('No active SSH connection') || 
-        errMsg.includes('Connection closed') || 
-        errMsg.includes('connection reset') || 
-        errMsg.includes('broken pipe') ||
-        errMsg.includes('Connection refused') ||
-        errMsg.includes('Connection timed out') ||
-        errMsg.includes('timed out') ||
-        errMsg.includes('Host is down') ||
-        errMsg.includes('No route to host') ||
-        errMsg.includes('Network is unreachable') ||
-        errMsg.includes('closed by remote host') ||
-        errMsg.includes('failed to send channel request') ||
-        errMsg.includes('channel EOF') ||
-        errMsg.includes('Socket closed') ||
-        errMsg.includes('transport error');
-
-      // Do NOT trigger global disconnect alert when:
-      // 1. It is a connection test (ssh_test_connection)
-      // 2. It is an intentional disconnect or store deletion
-      // 3. It is an initial connection attempt (ssh_connect)
-      // 4. The error is simply that no connection exists for this ID (e.g. un-connected fleet node)
-      const isNotDropEvent = 
-        cmd === 'ssh_test_connection' || 
-        cmd === 'ssh_disconnect' || 
-        cmd === 'store_delete_connection' ||
-        cmd === 'ssh_connect' ||
-        errMsg.includes('No active SSH connection') ||
-        errMsg.includes('Please connect to a server first');
-
-      const targetConnId = args?.connId || args?.connectionId || args?.id;
-      const isExplicitlyClosed = targetConnId && isConnectionClosed(targetConnId);
-
-      if (isConnectionLoss && !isNotDropEvent && !isExplicitlyClosed) {
-        if (typeof window !== 'undefined') {
-          const detail = { 
-            connId: targetConnId,
-            command: cmd,
-            reason: errMsg 
-          };
-          window.dispatchEvent(new CustomEvent('sshdesktop-ssh-disconnected', { detail }));
-          window.dispatchEvent(new CustomEvent('clouddesk-ssh-disconnected', { detail }));
-        }
-      }
-      throw err;
+      const typedErr = parseAppError(err, cmd);
+      console.error(`[SSH Desktop Tauri] Command '${cmd}' failed (${typedErr.code}):`, typedErr.message);
+      handleBridgeErrorEvents(cmd, args, typedErr);
+      throw typedErr;
     }
   }
 
   // Web / Node.js Backend Mode (e.g. running via node server.js on port 2222 or web preview)
+  const requestStartedAt = Date.now();
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  options?.signal?.addEventListener('abort', onExternalAbort, { once: true });
+  const timeoutHandle = effectiveTimeoutMs > 0 ? setTimeout(() => controller.abort(), effectiveTimeoutMs) : null;
   try {
-    const session = getStoredSession();
-    const token = session?.token || '';
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
+      'X-Requested-With': 'SSHDesktop',
     };
-    if (token) {
-      headers['X-Session-Token'] = token;
-      headers['Authorization'] = `Bearer ${token}`;
-    }
 
     const res = await fetch('/api/invoke', {
       method: 'POST',
+      credentials: 'same-origin',
       headers,
-      body: JSON.stringify({ cmd, args, sessionToken: token }),
+      signal: controller.signal,
+      body: JSON.stringify({ cmd, args }),
     });
 
     if (res.status === 401) {
-      clearStoredSession();
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('sshdesktop-session-expired', {
-          detail: { reason: 'Your session has expired (1 hour limit). Please sign in again.' }
-        }));
+      const isPublicAuth = cmd === 'auth_login' || cmd === 'auth_get_status';
+      const supersededByFreshLogin = requestStartedAt < lastWebSessionAuthenticatedAt;
+      if (!isPublicAuth && !supersededByFreshLogin) {
+        clearStoredSession();
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('sshdesktop-session-expired', {
+            detail: { reason: 'Your session has expired (1 hour limit). Please sign in again.' }
+          }));
+        }
       }
-      throw new Error('Session expired (1 hour limit). Please sign in again.');
+      throw parseAppError('SESSION_EXPIRED: Your session has expired (1 hour limit). Please sign in again.', cmd, 401);
     }
 
     if (res.ok) {
       const data = await res.json();
       if (data && data.error) {
-        throw new Error(data.error);
+        throw parseAppError(data.error, cmd, res.status);
       }
       return (data ? data.result : fallback) as T;
     } else {
@@ -165,19 +256,37 @@ export async function safeInvoke<T>(cmd: string, args: Record<string, any> = {},
         const jsonErr = JSON.parse(errText);
         parsedMsg = jsonErr.error || errText;
       } catch {}
-      throw new Error(parsedMsg || `HTTP ${res.status}: Failed to invoke '${cmd}'`);
+      throw parseAppError(parsedMsg || `HTTP ${res.status}: Failed to invoke '${cmd}'`, cmd, res.status);
     }
   } catch (err: any) {
-    console.error(`[SSH Desktop Web IPC] Command '${cmd}' failed:`, err);
-    if (
-      cmd === 'ssh_connect' || 
-      cmd === 'ssh_test_connection' || 
-      cmd === 'terminal_create' || 
-      cmd.startsWith('auth_')
-    ) {
-      throw err;
+    const timedOut = controller.signal.aborted && !options?.signal?.aborted;
+    const typedErr = timedOut
+      ? new SshDesktopError('TIMEOUT', `Command '${cmd}' timed out after ${effectiveTimeoutMs}ms.`, cmd)
+      : parseAppError(err, cmd);
+    if (typedErr.code === 'CANCELLED') {
+      throw typedErr;
+    }
+    console.error(`[SSH Desktop Web IPC] Command '${cmd}' failed:`, typedErr);
+    handleBridgeErrorEvents(cmd, args, typedErr);
+    const isReadOnlyFallback =
+      cmd.endsWith('_list') ||
+      cmd.endsWith('_get') ||
+      cmd.endsWith('_status') ||
+      cmd === 'system_get_stats' ||
+      cmd === 'system_get_disks' ||
+      cmd === 'system_get_network' ||
+      cmd === 'network_bandwidth_stats' ||
+      cmd === 'ssh_list_connections' ||
+      cmd === 'ssh_list_tunnels' ||
+      cmd === 'ssh_get_socks5' ||
+      cmd === 'store_list_connections';
+    if (!isReadOnlyFallback) {
+      throw typedErr;
     }
     return fallback;
+  } finally {
+    if (timeoutHandle !== null) clearTimeout(timeoutHandle);
+    options?.signal?.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -189,10 +298,12 @@ function setupWebTerminalSocket(termId: string, connId: string, cols: number, ro
   if (typeof window === 'undefined') return;
   try {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const session = getStoredSession();
-    const tokenParam = session?.token ? `&token=${encodeURIComponent(session.token)}` : '';
-    const wsUrl = `${protocol}//${window.location.host}/ws/terminal?termId=${encodeURIComponent(termId)}&connId=${encodeURIComponent(connId)}&cols=${cols}&rows=${rows}${tokenParam}`;
+    const wsUrl = `${protocol}//${window.location.host}/ws/terminal?termId=${encodeURIComponent(termId)}&connId=${encodeURIComponent(connId)}&cols=${cols}&rows=${rows}`;
     lastKnownTerminalSizes.set(termId, { rows, cols });
+    const oldWs = webTerminalSockets.get(termId);
+    if (oldWs && oldWs.readyState !== WebSocket.CLOSED) {
+      try { oldWs.close(); } catch {}
+    }
     const ws = new WebSocket(wsUrl);
 
     ws.onopen = () => {
@@ -252,35 +363,69 @@ export async function sshListConnections(): Promise<any[]> {
 }
 
 export async function sshTestConnection(config: any): Promise<boolean> {
-  return safeInvoke<boolean>('ssh_test_connection', { config }, true);
+  return safeInvoke<boolean>('ssh_test_connection', { config }, false);
 }
 
 export async function sshGetUserPrivilege(connId: string): Promise<UserPrivilegeInfo> {
   return safeInvoke<UserPrivilegeInfo>('ssh_get_user_privilege', { connId }, {
-    username: 'root',
-    uid: 0,
-    gid: 0,
-    home_dir: '/root',
-    is_root: true,
-    has_sudo: true,
-    sudo_type: 'root',
-    groups: ['root'],
+    username: 'user',
+    uid: 1000,
+    gid: 1000,
+    home_dir: '/home/user',
+    is_root: false,
+    has_sudo: false,
+    sudo_type: 'none',
+    groups: [],
   });
+}
+
+export async function sshSetSudoPassword(
+  connId: string, 
+  password: string, 
+  remember: boolean = false
+): Promise<UserPrivilegeInfo> {
+  if (isTauri()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<UserPrivilegeInfo>('ssh_set_sudo_password', { 
+      connId, 
+      password, 
+      remember 
+    });
+  }
+
+  // Web Mode: Call server API
+  const token = localStorage.getItem('token');
+  const res = await fetch(`/api/ssh_set_sudo_password?conn_id=${encodeURIComponent(connId)}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {})
+    },
+    body: JSON.stringify({ password, remember })
+  });
+
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || 'Failed to authenticate sudo password');
+  }
+
+  const result = await res.json();
+  return result.data || result;
 }
 
 export async function sshExec(connId: string, command: string): Promise<{ stdout: string; stderr: string; exit_code: number; duration_ms: number }> {
   try {
     return await safeInvoke('ssh_exec', { connId, command }, {
       stdout: '',
-      stderr: '',
-      exit_code: 0,
+      stderr: 'Execution failed or bridge disconnected',
+      exit_code: -1,
       duration_ms: 0,
     });
   } catch (err: any) {
     return {
       stdout: '',
       stderr: String(err?.message || err),
-      exit_code: 1,
+      exit_code: -1,
       duration_ms: 0,
     };
   }
@@ -319,19 +464,26 @@ export async function terminalWrite(terminalId: string, data: number[]): Promise
 }
 
 export async function terminalResize(terminalId: string, rows: number, cols: number): Promise<void> {
-  lastKnownTerminalSizes.set(terminalId, { rows, cols });
+  const normalizedRows = Math.max(1, Math.floor(rows));
+  const normalizedCols = Math.max(1, Math.floor(cols));
+  const prev = lastKnownTerminalSizes.get(terminalId);
+  if (prev && prev.rows === normalizedRows && prev.cols === normalizedCols) {
+    return;
+  }
+  lastKnownTerminalSizes.set(terminalId, { rows: normalizedRows, cols: normalizedCols });
   if (!isTauri()) {
     const ws = webTerminalSockets.get(terminalId);
     if (ws && ws.readyState === WebSocket.OPEN) {
       try {
-        ws.send(JSON.stringify({ type: 'resize', rows, cols }));
+        ws.send(JSON.stringify({ type: 'resize', rows: normalizedRows, cols: normalizedCols }));
       } catch {}
     }
   }
-  return safeInvoke<void>('terminal_resize', { terminalId, rows, cols }, undefined);
+  return safeInvoke<void>('terminal_resize', { terminalId, rows: normalizedRows, cols: normalizedCols }, undefined);
 }
 
 export async function terminalClose(terminalId: string): Promise<void> {
+  lastKnownTerminalSizes.delete(terminalId);
   if (!isTauri()) {
     const ws = webTerminalSockets.get(terminalId);
     if (ws) {
@@ -355,12 +507,184 @@ export async function sftpReadFileBase64(connId: string, path: string): Promise<
   return safeInvoke<string>('sftp_read_file_base64', { connId, path }, '');
 }
 
-export async function sftpWriteTextFile(connId: string, path: string, content: string): Promise<void> {
-  return safeInvoke<void>('sftp_write_text_file', { connId, path, content }, undefined);
+export async function sftpWriteTextFile(
+  connId: string,
+  path: string,
+  content: string,
+  expectedHash?: string,
+): Promise<void> {
+  return safeInvoke<void>('sftp_write_text_file', {
+    connId,
+    path,
+    content,
+    expectedHash,
+    expected_hash: expectedHash,
+  }, undefined);
 }
 
-export async function sftpWriteFile(connId: string, path: string, content: number[]): Promise<void> {
-  return safeInvoke<void>('sftp_write_file', { connId, path, content }, undefined);
+export interface UploadProgressCallback {
+  (bytesUploaded: number, currentItemBytes: number, speedBytesPerSec?: number): void;
+}
+
+export async function sftpUploadFile(
+  connId: string,
+  remotePath: string,
+  file: File | Blob,
+  onProgress?: UploadProgressCallback,
+  signal?: AbortSignal,
+): Promise<void> {
+  const totalSize = file.size;
+
+  // Web mode: Direct streaming via /api/upload with native XHR byte-progress
+  if (!isTauri()) {
+    try {
+      await new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) {
+          return reject(new Error('Upload cancelled'));
+        }
+
+        const xhr = new XMLHttpRequest();
+        let lastLoaded = 0;
+        let lastTime = Date.now();
+
+        xhr.upload.onprogress = (e) => {
+          if (e.lengthComputable && onProgress) {
+            const now = Date.now();
+            const elapsedSec = (now - lastTime) / 1000;
+            let speed: number | undefined;
+            if (elapsedSec >= 0.25) {
+              speed = (e.loaded - lastLoaded) / elapsedSec;
+              lastLoaded = e.loaded;
+              lastTime = now;
+            }
+            onProgress(e.loaded, e.total, speed);
+          }
+        };
+
+        xhr.onload = () => {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            if (onProgress) onProgress(totalSize, totalSize);
+            resolve();
+          } else {
+            let errMsg = `Upload failed with HTTP ${xhr.status}`;
+            try {
+              const res = JSON.parse(xhr.responseText);
+              errMsg = res.error || errMsg;
+            } catch {}
+            reject(new Error(errMsg));
+          }
+        };
+
+        xhr.onerror = () => reject(new Error('Network error during file upload'));
+        xhr.onabort = () => reject(new Error('Upload cancelled'));
+
+        if (signal) {
+          signal.addEventListener('abort', () => {
+            try { xhr.abort(); } catch {}
+          }, { once: true });
+        }
+
+        const url = `/api/upload?connId=${encodeURIComponent(connId)}&path=${encodeURIComponent(remotePath)}`;
+        xhr.open('POST', url, true);
+        xhr.setRequestHeader('X-Requested-With', 'SSHDesktop');
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+        xhr.withCredentials = true;
+        xhr.send(file);
+      });
+      return;
+    } catch (webStreamErr: any) {
+      if (signal?.aborted || String(webStreamErr?.message).includes('cancelled')) {
+        throw webStreamErr;
+      }
+      console.warn('[sftpUploadFile] Web stream upload failed, falling back to chunked upload:', webStreamErr);
+    }
+  }
+
+  // Chunked Upload Engine (for Tauri native app or fallback):
+  // Slices file into 2 MiB chunks so memory is constant, JSON is tiny, and progress is live
+  const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MiB
+  const totalChunks = Math.max(1, Math.ceil(totalSize / CHUNK_SIZE));
+  const uploadId = `up_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+
+  let bytesUploaded = 0;
+  let lastProgressTime = Date.now();
+  let lastLoadedBytes = 0;
+
+  try {
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+      if (signal?.aborted) {
+        throw new Error('Upload cancelled');
+      }
+
+      const start = chunkIndex * CHUNK_SIZE;
+      const end = Math.min(start + CHUNK_SIZE, totalSize);
+      const chunkBlob = file.slice(start, end);
+      const chunkBuf = await chunkBlob.arrayBuffer();
+      const chunkUint8 = new Uint8Array(chunkBuf);
+
+      // Fast binary to base64 conversion
+      let binaryStr = '';
+      const len = chunkUint8.byteLength;
+      const CHUNK_READ = 0x8000;
+      for (let i = 0; i < len; i += CHUNK_READ) {
+        binaryStr += String.fromCharCode.apply(null, chunkUint8.subarray(i, Math.min(i + CHUNK_READ, len)) as any);
+      }
+      const chunkBase64 = btoa(binaryStr);
+
+      await safeInvoke<void>(
+        'sftp_upload_chunk',
+        {
+          connId,
+          path: remotePath,
+          uploadId,
+          chunkIndex,
+          totalChunks,
+          totalSize,
+          data: chunkBase64,
+        },
+        undefined,
+        { timeoutMs: 120_000, signal }
+      );
+
+      bytesUploaded += chunkUint8.length;
+      const now = Date.now();
+      const elapsed = (now - lastProgressTime) / 1000;
+      let speed: number | undefined;
+      if (elapsed >= 0.25) {
+        speed = (bytesUploaded - lastLoadedBytes) / elapsed;
+        lastLoadedBytes = bytesUploaded;
+        lastProgressTime = now;
+      }
+
+      if (onProgress) {
+        onProgress(bytesUploaded, totalSize, speed);
+      }
+    }
+  } catch (err: any) {
+    safeInvoke('sftp_upload_cancel', { connId, path: remotePath, uploadId }, undefined).catch(() => {});
+    throw err;
+  }
+}
+
+export async function sftpWriteFile(
+  connId: string,
+  path: string,
+  content: number[] | Uint8Array,
+): Promise<void> {
+  const uint8 = content instanceof Uint8Array ? content : new Uint8Array(content);
+  // If payload exceeds 512 KiB, transfer as base64 string rather than millions of JSON integers!
+  if (uint8.length > 512 * 1024) {
+    let binaryStr = '';
+    const len = uint8.byteLength;
+    const CHUNK_READ = 0x8000;
+    for (let i = 0; i < len; i += CHUNK_READ) {
+      binaryStr += String.fromCharCode.apply(null, uint8.subarray(i, Math.min(i + CHUNK_READ, len)) as any);
+    }
+    const base64 = btoa(binaryStr);
+    return safeInvoke<void>('sftp_write_file', { connId, path, content: base64, base64: true }, undefined, { timeoutMs: 180_000 });
+  }
+  const payload = Array.isArray(content) ? content : Array.from(content);
+  return safeInvoke<void>('sftp_write_file', { connId, path, content: payload }, undefined, { timeoutMs: 180_000 });
 }
 
 export async function sftpMkdir(connId: string, path: string): Promise<void> {
@@ -400,9 +724,21 @@ export async function sftpDownloadFile(connId: string, remotePath: string, local
       }
       return await sftpDownloadToDownloads(connId, remotePath);
     }
-    // Web browser fallback
-    const textContent = await sftpReadTextFile(connId, remotePath);
-    const blob = new Blob([textContent], { type: 'application/octet-stream' });
+    // Web browser fallback: read as base64 to avoid corrupting binary files (images, archives, executables)
+    let blob: Blob;
+    try {
+      const base64Content = await sftpReadFileBase64(connId, remotePath);
+      const binaryString = atob(base64Content);
+      const len = binaryString.length;
+      const bytes = new Uint8Array(len);
+      for (let i = 0; i < len; i++) {
+        bytes[i] = binaryString.charCodeAt(i);
+      }
+      blob = new Blob([bytes], { type: 'application/octet-stream' });
+    } catch {
+      const textContent = await sftpReadTextFile(connId, remotePath);
+      blob = new Blob([textContent], { type: 'application/octet-stream' });
+    }
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -451,8 +787,19 @@ export async function processList(connId: string = 'default'): Promise<any[]> {
   }
 }
 
-export async function processKill(connId: string, pid: number, signal: string): Promise<void> {
-  return safeInvoke<void>('process_kill', { connId, pid, signal }, undefined);
+export async function processKill(
+  connId: string,
+  pid: number,
+  signal: string,
+  expectedName?: string,
+): Promise<void> {
+  return safeInvoke<void>('process_kill', {
+    connId,
+    pid,
+    signal,
+    expectedName,
+    expected_name: expectedName,
+  }, undefined);
 }
 
 export async function processRenice(connId: string, pid: number, value: number): Promise<void> {
@@ -584,9 +931,9 @@ export async function networkBandwidthStats(connId: string): Promise<NetworkBand
   });
 }
 
-export async function packageList(connId: string): Promise<any[]> {
+export async function packageList(connId: string, options?: SafeInvokeOptions): Promise<any[]> {
   try {
-    return await safeInvoke<any[]>('package_list', { connId }, []);
+    return await safeInvoke<any[]>('package_list', { connId }, [], options);
   } catch {
     return [];
   }
@@ -600,21 +947,25 @@ export async function packageRemove(connId: string, name: string): Promise<strin
   return safeInvoke<string>('package_remove', { connId, name }, 'Removed');
 }
 
+export async function packagePreview(connId: string, name: string, action: 'install' | 'remove'): Promise<string> {
+  return safeInvoke<string>('package_preview', { connId, name, action }, '');
+}
+
 export async function packageUpdate(connId: string): Promise<string> {
   return safeInvoke<string>('package_update', { connId }, 'Updated');
 }
 
-export async function packageUpgradable(connId: string): Promise<any[]> {
+export async function packageUpgradable(connId: string, options?: SafeInvokeOptions): Promise<any[]> {
   try {
-    return await safeInvoke<any[]>('package_upgradable', { connId }, []);
+    return await safeInvoke<any[]>('package_upgradable', { connId }, [], options);
   } catch {
     return [];
   }
 }
 
-export async function packageSearch(connId: string, query: string): Promise<any[]> {
+export async function packageSearch(connId: string, query: string, options?: SafeInvokeOptions): Promise<any[]> {
   try {
-    return await safeInvoke<any[]>('package_search', { connId, query }, []);
+    return await safeInvoke<any[]>('package_search', { connId, query }, [], options);
   } catch {
     return [];
   }
@@ -684,9 +1035,52 @@ export async function whoIsLoggedIn(connId: string): Promise<string> {
   return safeInvoke<string>('who_is_logged_in', { connId }, '');
 }
 
+export async function lastLogins(connId: string): Promise<string> {
+  return safeInvoke<string>('last_logins', { connId }, '');
+}
+
+export interface UserAuditLogsResult {
+  raw_output: string;
+  is_elevated: boolean;
+  is_root: boolean;
+  has_sudo: boolean;
+}
+
+export async function userAuditLogs(connId: string, elevated?: boolean): Promise<UserAuditLogsResult> {
+  try {
+    return await safeInvoke<UserAuditLogsResult>('user_audit_logs', { connId, elevated }, {
+      raw_output: '',
+      is_elevated: false,
+      is_root: false,
+      has_sudo: false,
+    });
+  } catch (err) {
+    console.warn('userAuditLogs invocation failed:', err);
+    return {
+      raw_output: '',
+      is_elevated: false,
+      is_root: false,
+      has_sudo: false,
+    };
+  }
+}
+
+export async function fetchUserLogsRaw(connId: string): Promise<string> {
+  const audit = await userAuditLogs(connId);
+  return audit.raw_output || '';
+}
+
 export async function cronList(connId: string): Promise<any[]> {
   try {
     return await safeInvoke<any[]>('cron_list', { connId }, []);
+  } catch {
+    return [];
+  }
+}
+
+export async function cronListAll(connId: string): Promise<any[]> {
+  try {
+    return await safeInvoke<any[]>('cron_list_all', { connId }, []);
   } catch {
     return [];
   }
@@ -696,20 +1090,31 @@ export async function cronAdd(connId: string, schedule: string, command: string)
   return safeInvoke<void>('cron_add', { connId, schedule, command }, undefined);
 }
 
-export async function cronRemove(connId: string, lineNumber: number): Promise<void> {
-  return safeInvoke<void>('cron_remove', { connId, lineNumber }, undefined);
+export async function cronRemove(connId: string, lineNumber: number, command?: string): Promise<void> {
+  return safeInvoke<void>('cron_remove', { connId, lineNumber, command }, undefined);
 }
 
-export async function logsJournal(connId: string, unit?: string, lines: number = 100): Promise<string> {
-  return safeInvoke<string>('logs_journal', { connId, unit, lines }, '');
+export async function cronRollback(connId: string): Promise<string> {
+  return safeInvoke<string>('cron_rollback', { connId }, 'Crontab restored from previous snapshot.');
 }
 
-export async function logsFile(connId: string, path: string): Promise<string> {
-  return safeInvoke<string>('logs_file', { connId, path }, '');
+export async function logsJournal(
+  connId: string,
+  unit?: string,
+  lines: number = 100,
+  priority?: string,
+  since?: string,
+  boot?: boolean
+): Promise<string> {
+  return safeInvoke<string>('logs_journal', { connId, unit, lines, priority, since, boot }, '');
 }
 
-export async function logsDmesg(connId: string): Promise<string> {
-  return safeInvoke<string>('logs_dmesg', { connId }, '');
+export async function logsFile(connId: string, path: string, lines: number = 200): Promise<string> {
+  return safeInvoke<string>('logs_file', { connId, path, lines }, '');
+}
+
+export async function logsDmesg(connId: string, lines: number = 200): Promise<string> {
+  return safeInvoke<string>('logs_dmesg', { connId, lines }, '');
 }
 
 export interface FirewallStatusInfo {
@@ -1074,6 +1479,18 @@ export async function storeDeleteConnection(id: string): Promise<void> {
   return safeInvoke<void>('store_delete_connection', { id }, undefined);
 }
 
+export async function storeSecretSave(key: string, value: string): Promise<boolean> {
+  return safeInvoke<boolean>('store_secret_save', { key, value }, false);
+}
+
+export async function storeSecretLoad(key: string): Promise<string | null> {
+  return safeInvoke<string | null>('store_secret_load', { key }, null);
+}
+
+export async function storeSecretDelete(key: string): Promise<boolean> {
+  return safeInvoke<boolean>('store_secret_delete', { key }, false);
+}
+
 export async function settingsGet(): Promise<any> {
   return safeInvoke<any>('settings_get', {}, { theme: 'catppuccin-mocha', accentColor: 'blue', fontSize: 14 });
 }
@@ -1089,14 +1506,21 @@ export async function pickKeyFile(): Promise<string | null> {
       const selected = await open({
         multiple: false,
         directory: false,
-        filters: [
-          {
-            name: 'PEM Private Key (*.pem)',
-            extensions: ['pem']
-          }
-        ]
+        filters: SSH_KEY_TAURI_FILTERS
       });
       if (selected && typeof selected === 'string') {
+        if (isPublicKeyFilename(selected)) {
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('sshdesktop:notify', {
+              detail: {
+                title: 'Public Key Selected',
+                message: 'Selected file is a .pub public key. Please select the matching private key file (e.g. id_ed25519, id_rsa, *.pem, *.key, or *.ppk).',
+                type: 'warning'
+              }
+            }));
+          }
+          return null;
+        }
         return selected;
       }
     } catch (e) {
@@ -1105,11 +1529,11 @@ export async function pickKeyFile(): Promise<string | null> {
   }
 
   // Web Browser mode: Open standard browser file selector dialog
-  // Strict PEM only & Zero disk writes: Kept in memory only
+  // Omit accept filter so extensionless OpenSSH keys (id_ed25519, id_rsa) stay selectable on macOS/Linux;
+  // validate strictly by file size and cryptographic private key header in memory (zero server disk writes).
   return new Promise<string | null>((resolve) => {
     const input = document.createElement('input');
     input.type = 'file';
-    input.accept = '.pem';
     input.style.position = 'fixed';
     input.style.left = '-9999px';
     input.style.top = '-9999px';
@@ -1137,8 +1561,16 @@ export async function pickKeyFile(): Promise<string | null> {
         return;
       }
 
-      if (!file.name.toLowerCase().endsWith('.pem')) {
-        alert('Only .pem private key files are supported. Please select a valid .pem key.');
+      if (isPublicKeyFilename(file.name)) {
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('sshdesktop:notify', {
+            detail: {
+              title: 'Public Key Selected',
+              message: `"${file.name}" is a public key (.pub). Select the matching private key file (e.g. id_ed25519, id_rsa, *.pem, or *.key).`,
+              type: 'warning'
+            }
+          }));
+        }
         if (!resolved) {
           resolved = true;
           resolve(null);
@@ -1151,10 +1583,31 @@ export async function pickKeyFile(): Promise<string | null> {
       // Strictly in-memory: NEVER write or upload key to server disk!
       const reader = new FileReader();
       reader.onload = (e) => {
-        const text = ((e.target?.result as string) || '').trim();
+        const rawText = (e.target?.result as string) || '';
+        const validation = validateSshKeyUpload(file.name, rawText, {
+          mode: isTauri() ? 'desktop' : 'web',
+          fileSizeBytes: file.size
+        });
+        if (!validation.valid) {
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('sshdesktop:notify', {
+              detail: {
+                title: validation.title,
+                message: validation.error,
+                type: 'warning'
+              }
+            }));
+          }
+          if (!resolved) {
+            resolved = true;
+            resolve(null);
+          }
+          cleanup();
+          return;
+        }
         if (!resolved) {
           resolved = true;
-          resolve(text);
+          resolve(validation.normalizedContent);
         }
         cleanup();
       };
@@ -1431,7 +1884,17 @@ export async function mongodbInsertDocument(
 }
 
 export async function sendDesktopNotification(title: string, body: string): Promise<void> {
-  return safeInvoke<void>('send_desktop_notification', { title, body }, undefined);
+  try {
+    if (!isTauri()) {
+      if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+        try { new Notification(title, { body }); } catch {}
+      }
+      return;
+    }
+    await safeInvoke<void>('send_desktop_notification', { title, body }, undefined);
+  } catch {
+    // Graceful no-op fallback - notifications must never cause file operations to fail
+  }
 }
 
 export async function sftpCreateZipPure(
@@ -1474,21 +1937,21 @@ export async function dbGetObjectDefinition(
 
 export async function dbGetCapabilities(connectionId: string): Promise<ServerCapabilities> {
   return safeInvoke<ServerCapabilities>('db_get_capabilities', { connectionId }, {
-    engine: 'mysql',
+    engine: 'unknown',
     server_version: '',
-    supports_transactions: true,
+    supports_transactions: false,
     supports_schemas: false,
-    supports_procedures: true,
-    supports_functions: true,
-    supports_triggers: true,
-    supports_views: true,
-    supports_indexes: true,
-    supports_foreign_keys: true,
-    supports_explain: true,
-    supports_process_list: true,
-    read_only: false,
-    supports_rename_table: true,
-    supports_alter_column: true,
+    supports_procedures: false,
+    supports_functions: false,
+    supports_triggers: false,
+    supports_views: false,
+    supports_indexes: false,
+    supports_foreign_keys: false,
+    supports_explain: false,
+    supports_process_list: false,
+    read_only: true,
+    supports_rename_table: false,
+    supports_alter_column: false,
   });
 }
 
@@ -1500,6 +1963,8 @@ export interface SshTunnelInfo {
   remote_host: string;
   remote_port: number;
   created_at: number;
+  tunnel_type?: 'local' | 'remote' | 'dynamic' | string;
+  bytes_transferred?: number;
 }
 
 export async function sshStartTunnel(
@@ -1532,13 +1997,19 @@ export async function sshListTunnels(): Promise<SshTunnelInfo[]> {
 
 export async function sshStartSocks5(
   connId: string,
-  preferredPort?: number
+  preferredPort?: number,
+  username?: string,
+  password?: string,
+  requireAuth?: boolean
 ): Promise<number> {
   return safeInvoke<number>(
     'ssh_start_socks5',
     {
       connId,
       preferredPort: preferredPort ? Number(preferredPort) : undefined,
+      username,
+      password,
+      requireAuth,
     },
     0
   );
@@ -1583,12 +2054,10 @@ export function getProxiedBrowserUrl(url: string, connId?: string | null): strin
     const trimmed = (url || '').trim();
     if (!trimmed || trimmed === 'about:blank' || trimmed === 'about:newtab') return trimmed;
     const fullUrl = trimmed.startsWith('http://') || trimmed.startsWith('https://') ? trimmed : `http://${trimmed}`;
-    const parsed = new URL(fullUrl);
-    const proto = parsed.protocol.replace(':', '');
-    const port = parsed.port || (proto === 'https' ? '443' : '80');
     const targetConn = connId || 'default';
-    const pathAndQuery = (parsed.pathname || '/') + (parsed.search || '') + (parsed.hash || '');
-    return `/api/browser/gateway/${encodeURIComponent(targetConn)}/${proto}/${parsed.hostname}:${port}${pathAndQuery}`;
+    const session = getStoredSession();
+    const tokenPart = session?.token ? `&token=${encodeURIComponent(session.token)}` : '';
+    return `/api/browser/proxy?url=${encodeURIComponent(fullUrl)}&connId=${encodeURIComponent(targetConn)}${tokenPart}`;
   } catch {
     return url;
   }
@@ -1618,7 +2087,7 @@ export async function openExternalUrl(
     url.includes('0.0.0.0') ||
     /^(https?:\/\/)?(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)/.test(url);
 
-  if (forceGateway || isLocalOrPrivate) {
+  if (forceGateway === true || (forceGateway === undefined && isLocalOrPrivate)) {
     const proxiedUrl = getProxiedBrowserUrl(url, connId);
     window.open(proxiedUrl, '_blank');
     return;
@@ -1697,6 +2166,7 @@ export interface AuthStatusResponse {
   is_configured: boolean;
   is_authenticated: boolean;
   must_change_password: boolean;
+  totp_enabled?: boolean;
   is_first_login?: boolean;
   initial_credentials_cmd?: string;
   username: string;
@@ -1709,6 +2179,7 @@ export interface AuthStatusResponse {
 export interface AuthActionResult {
   success: boolean;
   must_change_password: boolean;
+  mfa_required?: boolean;
   username: string;
   token?: string;
   expires_at?: number;
@@ -1716,11 +2187,28 @@ export interface AuthActionResult {
   message?: string;
 }
 
+export interface TotpSetupResponse {
+  secret: string;
+  otpauth_url: string;
+  totp_enabled: boolean;
+}
+
+export interface ScopedApiToken {
+  id: string;
+  name: string;
+  role: 'admin' | 'operator' | 'read_only';
+  prefix: string;
+  createdAt?: string;
+  created_at?: string;
+  expiresAt?: string | null;
+  expires_at?: string | null;
+  revoked: boolean;
+}
+
 export async function authGetStatus(): Promise<AuthStatusResponse> {
-  const session = getStoredSession();
   const hasChanged = localStorage.getItem('sshdesktop_credentials_changed') === 'true';
   const customUser = localStorage.getItem('sshdesktop_custom_uname');
-  return safeInvoke<AuthStatusResponse>('auth_get_status', { token: session?.token }, {
+  return safeInvoke<AuthStatusResponse>('auth_get_status', {}, {
     is_configured: true,
     is_authenticated: false,
     must_change_password: !hasChanged,
@@ -1731,13 +2219,38 @@ export async function authGetStatus(): Promise<AuthStatusResponse> {
   });
 }
 
-export async function authLogin(username: string, password: string): Promise<AuthActionResult> {
-  return safeInvoke<AuthActionResult>('auth_login', { username, password }, {
+export async function authLogin(username: string, password: string, totpCode?: string): Promise<AuthActionResult> {
+  const res = await safeInvoke<AuthActionResult>('auth_login', {
+    username,
+    password,
+    totpCode: totpCode || undefined,
+    totp_code: totpCode || undefined,
+  }, {
     success: false,
     must_change_password: false,
     username,
     message: 'Authentication unavailable',
   });
+  if (res?.success) {
+    markWebSessionAuthenticated();
+  }
+  return res;
+}
+
+export async function authTotpSetup(): Promise<TotpSetupResponse> {
+  return safeInvoke<TotpSetupResponse>('auth_totp_setup', {}, {
+    secret: '',
+    otpauth_url: '',
+    totp_enabled: false,
+  });
+}
+
+export async function authTotpEnable(secret: string, code: string): Promise<boolean> {
+  return safeInvoke<boolean>('auth_totp_enable', { secret, code }, false);
+}
+
+export async function authTotpDisable(password: string, code: string): Promise<boolean> {
+  return safeInvoke<boolean>('auth_totp_disable', { password, code }, false);
 }
 
 export async function authChangeCredentials(currentPassword: string, newUsername: string, newPassword: string): Promise<AuthActionResult> {
@@ -1767,8 +2280,8 @@ export interface ProxiedPageResponse {
   final_url: string;
 }
 
-export async function browserProxyFetch(url: string): Promise<ProxiedPageResponse> {
-  return safeInvoke<ProxiedPageResponse>('browser_proxy_fetch', { url }, {
+export async function browserProxyFetch(url: string, socksPort?: number): Promise<ProxiedPageResponse> {
+  return safeInvoke<ProxiedPageResponse>('browser_proxy_fetch', { url, socksPort: socksPort || null }, {
     status: 500,
     content_type: 'text/html',
     body: '<html><body><h3>Proxy unavailable</h3></body></html>',
@@ -1793,7 +2306,7 @@ export interface SshConfigHost {
 }
 
 export interface HostKeyVerification {
-  status: 'trusted' | 'not_found' | 'changed' | 'error';
+  status: 'trusted' | 'not_found' | 'changed' | 'failed' | 'error';
   key_type?: string;
   fingerprint_sha256?: string;
   raw_public_key_b64?: string;
@@ -1844,8 +2357,8 @@ export async function sshConfigSaveHost(host: SshConfigHost): Promise<void> {
 
 export async function sshVerifyHostKey(host: string, port: number = 22): Promise<HostKeyVerification> {
   return safeInvoke<HostKeyVerification>('ssh_verify_host_key', { host, port }, {
-    status: 'trusted',
-    message: 'Host key verified',
+    status: 'failed',
+    message: 'Host key verification failed or unavailable',
   });
 }
 
@@ -1895,3 +2408,295 @@ export async function sshAgentGetStatus(): Promise<SshAgentStatus> {
     message: 'SSH agent status unavailable',
   });
 }
+
+// ----------------- Enterprise Governance: Audit Trail, Policy, Capabilities & Backup -----------------
+export interface WorkspaceAuditEntry {
+  ts: string;
+  event: string;
+  username?: string;
+  target?: string;
+  status?: string;
+  details?: string;
+  ip?: string;
+  prev_hash?: string;
+  hash?: string;
+}
+
+export interface AuditChainVerification {
+  valid: boolean;
+  total: number;
+  verified: number;
+  brokenAt?: number | null;
+  broken_at?: number | null;
+  reason?: string | null;
+}
+
+export interface WorkspaceSecurityPolicy {
+  role: 'admin' | 'operator' | 'read_only';
+  blockMetadataEgress: boolean;
+  updatedAt?: string | null;
+  updatedBy?: string | null;
+}
+
+export async function auditGetLogs(limit = 200): Promise<WorkspaceAuditEntry[]> {
+  return safeInvoke<WorkspaceAuditEntry[]>('audit_get_logs', { limit }, []);
+}
+
+export async function auditVerifyChain(): Promise<AuditChainVerification> {
+  return safeInvoke<AuditChainVerification>('audit_verify_chain', {}, {
+    valid: false,
+    total: 0,
+    verified: 0,
+    reason: 'Verification unavailable',
+  });
+}
+
+export async function auditExportSiem(format: 'cef' | 'syslog' | 'ndjson'): Promise<string> {
+  return safeInvoke<string>('audit_export_siem', { format }, '');
+}
+
+export async function policyGetMode(): Promise<WorkspaceSecurityPolicy> {
+  return safeInvoke<WorkspaceSecurityPolicy>('policy_get_mode', {}, {
+    role: 'admin',
+    blockMetadataEgress: true,
+  });
+}
+
+export async function policySetMode(role: 'admin' | 'operator' | 'read_only', blockMetadataEgress = true): Promise<WorkspaceSecurityPolicy> {
+  return safeInvoke<WorkspaceSecurityPolicy>('policy_set_mode', {
+    role,
+    block_metadata_egress: blockMetadataEgress,
+    blockMetadataEgress,
+  }, { role, blockMetadataEgress });
+}
+
+export async function getRuntimeCapabilities(): Promise<any> {
+  return safeInvoke<any>('runtime_capabilities', {}, null);
+}
+
+export async function backupExportConfig(): Promise<any> {
+  return safeInvoke<any>('backup_export_config', {}, null);
+}
+
+export async function backupImportConfig(bundle: any): Promise<any> {
+  return safeInvoke<any>('backup_import_config', { bundle }, { imported: false });
+}
+
+export async function tokensList(): Promise<ScopedApiToken[]> {
+  return safeInvoke<ScopedApiToken[]>('tokens_list', {}, []);
+}
+
+export async function tokensCreate(
+  name: string,
+  role: 'admin' | 'operator' | 'read_only',
+  expiresInDays?: number,
+): Promise<ScopedApiToken & { token: string }> {
+  return safeInvoke<ScopedApiToken & { token: string }>('tokens_create', {
+    name,
+    role,
+    expiresInDays,
+    expires_in_days: expiresInDays,
+  }, {
+    id: '',
+    name,
+    role,
+    prefix: '',
+    token: '',
+    revoked: false,
+  });
+}
+
+export async function tokensRevoke(id: string): Promise<boolean> {
+  return safeInvoke<boolean>('tokens_revoke', { id }, false);
+}
+
+export async function vaultRotateKey(): Promise<{ rotated: boolean; entriesReencrypted?: number }> {
+  return safeInvoke<{ rotated: boolean; entriesReencrypted?: number }>('vault_rotate_key', {}, { rotated: false });
+}
+
+export interface TeamMember {
+  username: string;
+  role: 'admin' | 'operator' | 'read_only';
+  disabled: boolean;
+  created_at: number;
+  last_login_at?: number | null;
+}
+
+export interface SsoOidcConfig {
+  enabled: boolean;
+  provider_name: string;
+  issuer_url: string;
+  client_id: string;
+  redirect_uri: string;
+  default_role: 'admin' | 'operator' | 'read_only';
+}
+
+export interface CommandApprovalRecord {
+  id: string;
+  action: string;
+  target: string;
+  reason: string;
+  requested_by: string;
+  status: 'pending' | 'approved' | 'rejected';
+  decided_by?: string | null;
+  created_at: string;
+  decided_at?: string | null;
+}
+
+export interface SessionRecordingMeta {
+  id: string;
+  title: string;
+  host: string;
+  bytes: number;
+  created_at: string;
+  storage_path?: string;
+}
+
+export async function teamList(): Promise<TeamMember[]> {
+  return safeInvoke<TeamMember[]>('team_list', {}, []);
+}
+
+export async function teamAdd(
+  username: string,
+  password: string,
+  role: 'admin' | 'operator' | 'read_only',
+): Promise<TeamMember> {
+  return safeInvoke<TeamMember>('team_add', { username, password, role }, {
+    username,
+    role,
+    disabled: false,
+    created_at: 0,
+  });
+}
+
+export async function teamSetRole(
+  username: string,
+  role: 'admin' | 'operator' | 'read_only',
+  disabled?: boolean,
+): Promise<boolean> {
+  return safeInvoke<boolean>('team_set_role', { username, role, disabled }, false);
+}
+
+export async function teamRemove(username: string): Promise<boolean> {
+  return safeInvoke<boolean>('team_remove', { username }, false);
+}
+
+export async function ssoGetConfig(): Promise<SsoOidcConfig> {
+  return safeInvoke<SsoOidcConfig>('sso_get_config', {}, {
+    enabled: false,
+    provider_name: 'OIDC Identity Provider',
+    issuer_url: '',
+    client_id: '',
+    redirect_uri: '',
+    default_role: 'read_only',
+  });
+}
+
+export async function ssoSetConfig(config: SsoOidcConfig): Promise<SsoOidcConfig> {
+  return safeInvoke<SsoOidcConfig>('sso_set_config', { config, ...config }, config);
+}
+
+export async function approvalRequest(action: string, target: string, reason = ''): Promise<CommandApprovalRecord> {
+  return safeInvoke<CommandApprovalRecord>('approval_request', { action, target, reason }, {
+    id: '',
+    action,
+    target,
+    reason,
+    requested_by: '',
+    status: 'pending',
+    created_at: new Date().toISOString(),
+  });
+}
+
+export async function approvalList(): Promise<CommandApprovalRecord[]> {
+  return safeInvoke<CommandApprovalRecord[]>('approval_list', {}, []);
+}
+
+export async function approvalDecide(
+  id: string,
+  decision: 'approved' | 'rejected',
+): Promise<CommandApprovalRecord | null> {
+  return safeInvoke<CommandApprovalRecord | null>('approval_decide', { id, decision }, null);
+}
+
+export async function recordingsList(connId?: string): Promise<SessionRecordingMeta[]> {
+  return safeInvoke<SessionRecordingMeta[]>('recordings_list', {
+    ...(connId ? { connId, conn_id: connId } : {}),
+  }, []);
+}
+
+export async function recordingsSave(
+  title: string,
+  host: string,
+  contentCast: string,
+  connId?: string,
+): Promise<SessionRecordingMeta> {
+  return safeInvoke<SessionRecordingMeta>('recordings_save', {
+    title,
+    host,
+    contentCast,
+    content_cast: contentCast,
+    ...(connId ? { connId, conn_id: connId } : {}),
+  }, {
+    id: '',
+    title,
+    host,
+    bytes: contentCast.length,
+    created_at: new Date().toISOString(),
+  });
+}
+
+export async function recordingsGet(id: string, connId?: string): Promise<string> {
+  return safeInvoke<string>('recordings_get', {
+    id,
+    ...(connId ? { connId, conn_id: connId } : {}),
+  }, '');
+}
+
+export async function recordingsDelete(id: string, connId?: string): Promise<boolean> {
+  return safeInvoke<boolean>('recordings_delete', {
+    id,
+    ...(connId ? { connId, conn_id: connId } : {}),
+  }, true);
+}
+
+export async function sshRotateServerKey(
+  connId: string,
+  oldPublicKey?: string,
+  filename?: string,
+  comment?: string,
+  passphrase?: string,
+): Promise<GeneratedKeyPair> {
+  return safeInvoke<GeneratedKeyPair>('ssh_rotate_server_key', {
+    connId,
+    oldPublicKey,
+    old_public_key: oldPublicKey,
+    filename,
+    comment,
+    passphrase,
+  }, {
+    private_key_path: '',
+    public_key_path: '',
+    public_key_content: '',
+    fingerprint_sha256: '',
+  });
+}
+
+// ----------------- Centralized Application Lifecycle & Shutdown -----------------
+export async function appExitClean(): Promise<void> {
+  if (isTauri()) {
+    try {
+      await safeInvoke<void>('app_request_shutdown', {}, undefined);
+    } catch {
+      try {
+        const { exit } = await import('@tauri-apps/api/app');
+        await exit(0);
+      } catch {
+        window.close();
+      }
+    }
+  } else {
+    window.close();
+  }
+}
+

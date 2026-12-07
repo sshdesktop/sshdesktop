@@ -1,5 +1,18 @@
 import { sshExec } from '../../lib/tauri-bridge';
-import { SslCertificate, CertbotStatus, IssueCertForm, SelfSignedForm, SslDiagnosticResult, CertStatus } from './types';
+import {
+  SslCertificate,
+  CertbotStatus,
+  IssueCertForm,
+  SelfSignedForm,
+  SslDiagnosticResult,
+  CertStatus,
+  CsrForm,
+  CsrResult,
+} from './types';
+
+const sq = (s: string) => "'" + String(s).replace(/'/g, "'\\''") + "'";
+const DOMAIN_REGEX = /^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
+const EMAIL_REGEX = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
 
 /**
  * Detect Certbot CLI, systemd auto-renewal timer, and installed web servers on the remote host
@@ -588,15 +601,25 @@ export async function issueCertificate(
     throw new Error('At least one domain name is required.');
   }
 
+  for (const d of domainList) {
+    if (!DOMAIN_REGEX.test(d) || d.length > 253) {
+      throw new Error(`Invalid domain name: "${d}". Domain must follow standard DNS syntax.`);
+    }
+  }
+
   const primaryDomain = domainList[0];
   const allDomains = domainList.join(' ');
   const serverAliases = domainList.length > 1
     ? `ServerAlias ${domainList.slice(1).join(' ')}`
     : '';
 
-  const domainFlags = domainList.map(d => `-d "${d}"`).join(' ');
-  const emailFlag = form.email.trim()
-    ? `-m "${form.email.trim()}" --no-eff-email`
+  const domainFlags = domainList.map(d => `-d ${sq(d)}`).join(' ');
+  const trimmedEmail = form.email.trim();
+  if (trimmedEmail && (!EMAIL_REGEX.test(trimmedEmail) || trimmedEmail.length > 254 || /['"\\;\$`\s]/.test(trimmedEmail))) {
+    throw new Error(`Invalid email address: "${trimmedEmail}".`);
+  }
+  const emailFlag = trimmedEmail
+    ? `-m ${sq(trimmedEmail)} --no-eff-email`
     : '--register-unsafely-without-email --no-eff-email';
 
   const dryRunFlag = form.dryRun ? '--dry-run' : '';
@@ -1022,7 +1045,12 @@ export async function renewCertificates(
 ): Promise<{ success: boolean; output: string }> {
   let subcmd = 'renew --non-interactive --no-eff-email';
   if (dryRun) subcmd += ' --dry-run';
-  if (certName) subcmd += ` --cert-name "${certName}" --force-renewal`;
+  if (certName) {
+    if (!/^[a-zA-Z0-9._-]+$/.test(certName)) {
+      throw new Error('Invalid certificate name for renewal.');
+    }
+    subcmd += ` --cert-name ${sq(certName)} --force-renewal`;
+  }
 
   const script = `
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin:$PATH"
@@ -1070,6 +1098,10 @@ export async function revokeCertificate(
   certName: string,
   reason: string = 'unspecified'
 ): Promise<{ success: boolean; output: string }> {
+  if (!/^[a-zA-Z0-9._-]+$/.test(certName)) {
+    throw new Error('Invalid certificate name for revocation.');
+  }
+  const safeReason = /^[a-zA-Z0-9_-]+$/.test(reason) ? reason : 'unspecified';
   const script = `
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin:$PATH"
 
@@ -1081,7 +1113,7 @@ else
   CERTBOT="certbot"
 fi
 
-sudo $CERTBOT revoke --cert-name "${certName}" --reason "${reason}" --delete-after-revoke --non-interactive 2>&1
+sudo $CERTBOT revoke --cert-name ${sq(certName)} --reason ${sq(safeReason)} --delete-after-revoke --non-interactive 2>&1
 `;
 
   const res = await sshExec(connId, script);
@@ -1098,6 +1130,9 @@ export async function deleteCertificate(
   connId: string,
   certName: string
 ): Promise<{ success: boolean; output: string }> {
+  if (!/^[a-zA-Z0-9._-]+$/.test(certName)) {
+    throw new Error('Invalid certificate name for deletion.');
+  }
   const script = `
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin:$PATH"
 
@@ -1109,7 +1144,7 @@ else
   CERTBOT="certbot"
 fi
 
-sudo $CERTBOT delete --cert-name "${certName}" --non-interactive 2>&1
+sudo $CERTBOT delete --cert-name ${sq(certName)} --non-interactive 2>&1
 `;
 
   const res = await sshExec(connId, script);
@@ -1126,7 +1161,36 @@ export async function inspectCertificate(
   connId: string,
   certPath: string
 ): Promise<string> {
-  const cmd = `sudo openssl x509 -in "${certPath}" -text -noout 2>/dev/null || openssl x509 -in "${certPath}" -text -noout`;
+  const qPath = sq(certPath);
+  const cmd = `
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+
+if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+  SUDO="sudo"
+else
+  SUDO=""
+fi
+
+echo "===CERTIFICATE_TEXT==="
+$SUDO openssl x509 -in ${qPath} -text -noout 2>/dev/null || openssl x509 -in ${qPath} -text -noout 2>/dev/null || echo "Unable to inspect certificate"
+
+echo "===FINGERPRINTS==="
+echo -n "SHA-256 Fingerprint: "
+($SUDO openssl x509 -in ${qPath} -noout -fingerprint -sha256 2>/dev/null || openssl x509 -in ${qPath} -noout -fingerprint -sha256 2>/dev/null || true)
+echo -n "SHA-1 Fingerprint:   "
+($SUDO openssl x509 -in ${qPath} -noout -fingerprint -sha1 2>/dev/null || openssl x509 -in ${qPath} -noout -fingerprint -sha1 2>/dev/null || true)
+
+echo "===CHAIN_INSPECTION==="
+DIR=$(dirname ${qPath})
+if [ -f "$DIR/chain.pem" ]; then
+  echo "Intermediate Chain File: $DIR/chain.pem (Present)"
+  ($SUDO openssl x509 -in "$DIR/chain.pem" -noout -issuer -subject 2>/dev/null || openssl x509 -in "$DIR/chain.pem" -noout -issuer -subject 2>/dev/null || true)
+elif [ -f "$DIR/fullchain.pem" ]; then
+  echo "Full Chain Bundle: $DIR/fullchain.pem (Present)"
+else
+  echo "Intermediate Chain File: Standalone certificate or chain file not in $DIR"
+fi
+`;
   const res = await sshExec(connId, cmd);
   return res.stdout || res.stderr || 'No certificate details available.';
 }
@@ -1138,26 +1202,57 @@ export async function readCertificatePem(
   connId: string,
   certPath: string
 ): Promise<string> {
-  const cmd = `sudo cat "${certPath}" 2>/dev/null || cat "${certPath}"`;
+  const qPath = sq(certPath);
+  const cmd = `sudo cat ${qPath} 2>/dev/null || cat ${qPath}`;
   const res = await sshExec(connId, cmd);
   return res.stdout || '';
 }
 
 /**
  * Generates a self-signed SSL/TLS certificate pair using OpenSSL
- * Uses -batch flag and sanitized inputs so it NEVER prompts or hangs on stdin!
+ * Uses -batch flag, modern browser SAN extensions (-addext), and sanitized inputs so it NEVER prompts or hangs on stdin!
  */
 export async function generateSelfSignedCertificate(
   connId: string,
   form: SelfSignedForm
 ): Promise<{ success: boolean; certPath: string; keyPath: string; output: string }> {
-  const outDir = form.outputDir.replace(/\/+$/, '') || '/etc/ssl/certs';
-  const cleanDomain = (form.domain || 'localhost').trim().replace(/[^a-zA-Z0-9.-]/g, '');
+  const outDir = (form.outputDir || '/etc/ssl/certs').trim().replace(/\/+$/, '') || '/etc/ssl/certs';
+  if (!/^\/[a-zA-Z0-9._\/-]+$/.test(outDir)) {
+    throw new Error('Invalid output directory path.');
+  }
+  const cleanDomain = (form.domain || 'localhost').trim().toLowerCase();
+  if (!DOMAIN_REGEX.test(cleanDomain) && cleanDomain !== 'localhost') {
+    throw new Error(`Invalid domain name for self-signed certificate: "${cleanDomain}".`);
+  }
   const certPath = `${outDir}/${cleanDomain}.crt`;
   const keyPath = `${outDir}/${cleanDomain}.key`;
-  const country = (form.country || 'US').trim().substring(0, 2).toUpperCase() || 'US';
-  const org = (form.organization || 'Local Development').trim().replace(/[\/="]/g, '') || 'Dev';
-  const days = Number(form.validDays) || 365;
+  const country = (form.country || 'US').trim().substring(0, 2).toUpperCase().replace(/[^A-Z]/g, '') || 'US';
+  const org = (form.organization || 'Local Development').trim().replace(/[^a-zA-Z0-9\s._-]/g, '') || 'Dev';
+  const days = Math.max(1, Math.min(3650, Number(form.validDays) || 365));
+
+  const sanList: string[] = [];
+  if (cleanDomain === 'localhost') {
+    sanList.push('DNS:localhost', 'IP:127.0.0.1', 'IP:::1');
+  } else {
+    sanList.push(`DNS:${cleanDomain}`);
+  }
+  if (form.sanDomains) {
+    const rawSans = form.sanDomains.split(/[\s,]+/);
+    for (const raw of rawSans) {
+      const s = raw.trim().toLowerCase();
+      if (!s) continue;
+      if (DOMAIN_REGEX.test(s)) {
+        if (!sanList.includes(`DNS:${s}`)) sanList.push(`DNS:${s}`);
+      } else if (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(s)) {
+        if (!sanList.includes(`IP:${s}`)) sanList.push(`IP:${s}`);
+      }
+    }
+  }
+  const sanExt = sanList.join(',');
+  const addExtFlag = sanExt ? `-addext ${sq(`subjectAltName=${sanExt}`)}` : '';
+  const keyTypeFlag = form.keyType === 'ecdsa'
+    ? '-newkey ec -pkeyopt ec_paramgen_curve:prime256v1'
+    : '-newkey rsa:2048';
 
   const script = `
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
@@ -1168,21 +1263,29 @@ else
   SUDO=""
 fi
 
-$SUDO mkdir -p "${outDir}" 2>&1
+$SUDO mkdir -p ${sq(outDir)} 2>&1
 
-$SUDO openssl req -x509 -nodes -days ${days} -newkey rsa:2048 -batch \\
-  -keyout "${keyPath}" \\
-  -out "${certPath}" \\
-  -subj "/C=${country}/O=${org}/CN=${cleanDomain}" 2>&1
+if ! $SUDO openssl req -x509 -nodes -days ${days} ${keyTypeFlag} -batch \\
+  -keyout ${sq(keyPath)} \\
+  -out ${sq(certPath)} \\
+  -subj "/C=${country}/O=${org}/CN=${cleanDomain}" \\
+  ${addExtFlag} 2>&1; then
+  # Fallback for OpenSSL versions without -addext
+  $SUDO openssl req -x509 -nodes -days ${days} ${keyTypeFlag} -batch \\
+    -keyout ${sq(keyPath)} \\
+    -out ${sq(certPath)} \\
+    -subj "/C=${country}/O=${org}/CN=${cleanDomain}" 2>&1
+fi
 
-$SUDO chmod 644 "${certPath}" 2>/dev/null || true
-$SUDO chmod 600 "${keyPath}" 2>/dev/null || true
+$SUDO chmod 644 ${sq(certPath)} 2>/dev/null || true
+$SUDO chmod 600 ${sq(keyPath)} 2>/dev/null || true
 
-if [ -s "${certPath}" ] && [ -s "${keyPath}" ]; then
+if [ -s ${sq(certPath)} ] && [ -s ${sq(keyPath)} ]; then
   echo "===SELF_SIGNED_DONE==="
   echo "Certificate File : ${certPath}"
   echo "Private Key File : ${keyPath}"
   echo "Common Name (CN) : ${cleanDomain}"
+  echo "SANs Extensions  : ${sanExt}"
   echo "Organization (O) : ${org}"
   echo "Country (C)      : ${country}"
   echo "Validity Period  : ${days} days"
@@ -1202,6 +1305,163 @@ fi
 }
 
 /**
+ * Generates an enterprise PKCS#10 Certificate Signing Request (CSR) and private key pair
+ */
+export async function generateCertificateSigningRequest(
+  connId: string,
+  form: CsrForm
+): Promise<CsrResult> {
+  const outDir = (form.outputDir || '/etc/ssl/certs').trim().replace(/\/+$/, '') || '/etc/ssl/certs';
+  if (!/^\/[a-zA-Z0-9._\/-]+$/.test(outDir)) {
+    throw new Error('Invalid output directory path.');
+  }
+  const cleanDomain = (form.domain || '').trim().toLowerCase();
+  if (!DOMAIN_REGEX.test(cleanDomain) && cleanDomain !== 'localhost') {
+    throw new Error(`Invalid primary domain name for CSR: "${cleanDomain}".`);
+  }
+  const csrPath = `${outDir}/${cleanDomain}.csr`;
+  const keyPath = `${outDir}/${cleanDomain}.key`;
+
+  const country = (form.country || 'US').trim().substring(0, 2).toUpperCase().replace(/[^A-Z]/g, '') || 'US';
+  const org = (form.organization || 'Enterprise Org').trim().replace(/[^a-zA-Z0-9\s._-]/g, '') || 'Enterprise';
+  const ou = (form.organizationalUnit || '').trim().replace(/[^a-zA-Z0-9\s._-]/g, '');
+  const state = (form.stateOrProvince || '').trim().replace(/[^a-zA-Z0-9\s._-]/g, '');
+  const locality = (form.locality || '').trim().replace(/[^a-zA-Z0-9\s._-]/g, '');
+
+  let subj = `/C=${country}/O=${org}`;
+  if (ou) subj += `/OU=${ou}`;
+  if (state) subj += `/ST=${state}`;
+  if (locality) subj += `/L=${locality}`;
+  subj += `/CN=${cleanDomain}`;
+
+  const sanList: string[] = [`DNS:${cleanDomain}`];
+  if (form.sanDomains) {
+    const rawSans = form.sanDomains.split(/[\s,]+/);
+    for (const raw of rawSans) {
+      const s = raw.trim().toLowerCase();
+      if (!s) continue;
+      if (DOMAIN_REGEX.test(s)) {
+        if (!sanList.includes(`DNS:${s}`)) sanList.push(`DNS:${s}`);
+      } else if (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(s)) {
+        if (!sanList.includes(`IP:${s}`)) sanList.push(`IP:${s}`);
+      }
+    }
+  }
+  const sanExt = sanList.join(',');
+  const addExtFlag = sanExt ? `-addext ${sq(`subjectAltName=${sanExt}`)}` : '';
+  const keyTypeFlag = form.keyType === 'ecdsa'
+    ? '-newkey ec -pkeyopt ec_paramgen_curve:prime256v1'
+    : `-newkey rsa:${form.rsaKeySize === 4096 ? 4096 : 2048}`;
+
+  const script = `
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+
+if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+  SUDO="sudo"
+else
+  SUDO=""
+fi
+
+$SUDO mkdir -p ${sq(outDir)} 2>&1
+
+if ! $SUDO openssl req -new -nodes ${keyTypeFlag} -batch \\
+  -keyout ${sq(keyPath)} \\
+  -out ${sq(csrPath)} \\
+  -subj "${subj}" \\
+  ${addExtFlag} 2>&1; then
+  # Fallback without -addext
+  $SUDO openssl req -new -nodes ${keyTypeFlag} -batch \\
+    -keyout ${sq(keyPath)} \\
+    -out ${sq(csrPath)} \\
+    -subj "${subj}" 2>&1
+fi
+
+$SUDO chmod 644 ${sq(csrPath)} 2>/dev/null || true
+$SUDO chmod 600 ${sq(keyPath)} 2>/dev/null || true
+
+if [ -s ${sq(csrPath)} ] && [ -s ${sq(keyPath)} ]; then
+  echo "===CSR_GEN_DONE==="
+  echo "CSR File        : ${csrPath}"
+  echo "Private Key File: ${keyPath}"
+  echo "Subject         : ${subj}"
+  echo "SANs            : ${sanExt}"
+  echo "===BEGIN_CSR_PEM==="
+  $SUDO cat ${sq(csrPath)} 2>/dev/null || cat ${sq(csrPath)}
+  echo "===END_CSR_PEM==="
+fi
+`;
+
+  const res = await sshExec(connId, script);
+  const out = (res.stdout || '') + (res.stderr ? '\n' + res.stderr : '');
+  const isSuccess = out.includes('===CSR_GEN_DONE===') || (res.exit_code === 0 && !out.toLowerCase().includes('error'));
+
+  let csrPem = '';
+  const pemMatch = out.match(/===BEGIN_CSR_PEM===([\s\S]+?)===END_CSR_PEM===/);
+  if (pemMatch) {
+    csrPem = pemMatch[1].trim();
+  } else if (out.includes('-----BEGIN CERTIFICATE REQUEST-----')) {
+    const rawMatch = out.match(/-----BEGIN CERTIFICATE REQUEST-----[\s\S]+?-----END CERTIFICATE REQUEST-----/);
+    if (rawMatch) csrPem = rawMatch[0];
+  }
+
+  return {
+    success: isSuccess,
+    csrPath,
+    keyPath,
+    csrPem,
+    output: out,
+  };
+}
+
+/**
+ * Exports the inventory of SSL/TLS certificates to an RFC 4180-compliant CSV string.
+ */
+export function exportCertificateInventoryCsv(
+  certificates: SslCertificate[],
+  hostname: string = 'localhost'
+): string {
+  const headers = [
+    'Hostname',
+    'ID',
+    'Name',
+    'Domains',
+    'Status',
+    'DaysRemaining',
+    'ExpiryDate',
+    'KeyType',
+    'Issuer',
+    'SerialNumber',
+    'CertPath',
+    'KeyPath',
+    'AutoRenewal',
+  ];
+
+  const escapeCsvField = (val: unknown): string => {
+    if (val === null || val === undefined) return '""';
+    const s = String(val);
+    return `"${s.replace(/"/g, '""')}"`;
+  };
+
+  const rows = certificates.map(c => [
+    escapeCsvField(hostname),
+    escapeCsvField(c.id),
+    escapeCsvField(c.name),
+    escapeCsvField(c.domains.join('; ')),
+    escapeCsvField(c.status),
+    escapeCsvField(c.daysRemaining),
+    escapeCsvField(c.expiryDate),
+    escapeCsvField(c.keyType || 'RSA'),
+    escapeCsvField(c.issuer || 'Unknown'),
+    escapeCsvField(c.serialNumber || ''),
+    escapeCsvField(c.certPath),
+    escapeCsvField(c.keyPath),
+    escapeCsvField(c.autoRenewal ? 'Yes' : 'No'),
+  ]);
+
+  return [headers.map(escapeCsvField).join(','), ...rows.map(r => r.join(','))].join('\r\n');
+}
+
+/**
  * Tests live SSL/TLS connection and handshake to a domain or localhost port
  */
 export async function testSslDiagnostics(
@@ -1209,8 +1469,12 @@ export async function testSslDiagnostics(
   domain: string,
   port: number = 443
 ): Promise<SslDiagnosticResult> {
-  const cleanDomain = domain.trim().replace(/^https?:\/\//i, '').replace(/:\d+$/, '');
-  const cmd = `echo | openssl s_client -servername "${cleanDomain}" -connect "${cleanDomain}:${port}" 2>&1`;
+  const cleanDomain = domain.trim().replace(/^https?:\/\//i, '').replace(/:\d+$/, '').toLowerCase();
+  if (!DOMAIN_REGEX.test(cleanDomain) && cleanDomain !== 'localhost' && !/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(cleanDomain)) {
+    throw new Error(`Invalid target domain or IP: "${domain}".`);
+  }
+  const safePort = Math.max(1, Math.min(65535, Number(port) || 443));
+  const cmd = `echo | openssl s_client -servername ${sq(cleanDomain)} -connect ${sq(`${cleanDomain}:${safePort}`)} 2>&1`;
 
   try {
     const res = await sshExec(connId, cmd);
@@ -1228,7 +1492,8 @@ export async function testSslDiagnostics(
 
     const certTextMatch = out.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/);
     if (certTextMatch) {
-      const inspectRes = await sshExec(connId, `printf '%s' "${certTextMatch[0]}" | openssl x509 -noout -subject -issuer -dates`);
+      const b64 = btoa(certTextMatch[0]);
+      const inspectRes = await sshExec(connId, `printf '%s' ${sq(b64)} | base64 -d | openssl x509 -noout -subject -issuer -dates`);
       const details = inspectRes.stdout || '';
       for (const line of details.split('\n')) {
         if (line.startsWith('subject=')) subject = line.replace('subject=', '').trim();

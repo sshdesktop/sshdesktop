@@ -1,3 +1,14 @@
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn valid_package_name(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && value.len() <= 200
+        && value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '_' | ':' | '@' | '=' | '-'))
+}
+
 use serde::{Deserialize, Serialize};
 use crate::AppState;
 use crate::ssh::exec::{run_cmd, run_cmd_priv};
@@ -61,8 +72,11 @@ pub async fn package_list(
         _ => return Err("No supported package manager found (apt/dnf/yum/pacman/zypper/apk).".into()),
     };
 
-    if code == -1 && stdout.is_empty() {
+    if code == -1 {
         return Err("No active SSH connection.".into());
+    }
+    if code != 0 {
+        return Err(format!("Failed to list installed packages (exit code {}): {}", code, stdout.trim()));
     }
 
     let mut list = Vec::new();
@@ -105,9 +119,10 @@ pub async fn package_search(
     query: String,
 ) -> Result<Vec<PackageInfo>, String> {
     // Validate query
-    if query.chars().any(|c| matches!(c, ';' | '&' | '|' | '`' | '$' | '(' | ')')) {
-        return Err("Invalid search query.".into());
+    if query.trim().is_empty() || query.len() > 128 || query.chars().any(|c| c.is_control()) {
+        return Err("Search query must be 1–128 characters and contain no control characters.".into());
     }
+    let query_arg = shell_quote(query.trim());
 
     let pm = detect_pkg_manager(&state, &conn_id).await;
 
@@ -115,17 +130,17 @@ pub async fn package_search(
         "apt" => run_cmd(
             &state,
             &conn_id,
-            &format!("apt-cache search '{}' 2>/dev/null | head -n 20", query),
+            &format!("apt-cache search {} 2>/dev/null | head -n 20", query_arg),
         ).await,
         "dnf" => run_cmd(
             &state,
             &conn_id,
-            &format!("dnf search '{}' 2>/dev/null | grep -v '^=\\|^Last' | head -n 20", query),
+            &format!("dnf search {} 2>/dev/null | grep -v '^=\\|^Last' | head -n 20", query_arg),
         ).await,
         "yum" => run_cmd(
             &state,
             &conn_id,
-            &format!("yum search '{}' 2>/dev/null | head -n 20", query),
+            &format!("yum search {} 2>/dev/null | head -n 20", query_arg),
         ).await,
         _ => return Err("No supported package manager found.".into()),
     };
@@ -171,6 +186,7 @@ pub async fn package_search(
 fn build_install_command(pm: &str, raw_name: &str) -> (String, Option<String>) {
     let name = raw_name.trim();
     let lower = name.to_lowercase();
+    let package_arg = shell_quote(name);
 
     // 1. MySQL / MariaDB Database Server & Client
     if lower == "mysql-server" || lower == "mysql" || lower == "mariadb-server" || lower == "mariadb" || lower == "mariadb105-server" || lower == "default-mysql-server" {
@@ -183,7 +199,7 @@ fn build_install_command(pm: &str, raw_name: &str) -> (String, Option<String>) {
             _ => "(DEBIAN_FRONTEND=noninteractive apt-get install -y mysql-server 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y default-mysql-server 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server 2>&1) && (DEBIAN_FRONTEND=noninteractive apt-get install -y mysql-client 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y default-mysql-client 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-client 2>&1 || true)",
         }.to_string();
 
-        let post = "if [ ! -d /var/lib/mysql/mysql ]; then (mariadb-install-db --user=mysql --basedir=/usr --datadir=/var/lib/mysql 2>/dev/null || mysql_install_db --user=mysql --datadir=/var/lib/mysql 2>/dev/null || true); fi; (systemctl enable --now mariadb 2>/dev/null || systemctl enable --now mysqld 2>/dev/null || systemctl enable --now mysql 2>/dev/null || rc-service mariadb start 2>/dev/null || service mariadb start 2>/dev/null || service mysql start 2>/dev/null || service mysqld start 2>/dev/null || true); mysql -e \"CREATE USER IF NOT EXISTS 'root'@'127.0.0.1' IDENTIFIED BY ''; GRANT ALL PRIVILEGES ON *.* TO 'root'@'127.0.0.1' WITH GRANT OPTION; FLUSH PRIVILEGES;\" 2>/dev/null || true; mysql -e \"CREATE USER IF NOT EXISTS 'root'@'localhost' IDENTIFIED BY ''; GRANT ALL PRIVILEGES ON *.* TO 'root'@'localhost' WITH GRANT OPTION; FLUSH PRIVILEGES;\" 2>/dev/null || true".to_string();
+        let post = "if [ ! -d /var/lib/mysql/mysql ]; then (mariadb-install-db --user=mysql --basedir=/usr --datadir=/var/lib/mysql 2>/dev/null || mysql_install_db --user=mysql --datadir=/var/lib/mysql 2>/dev/null || true); fi; (systemctl enable --now mariadb 2>/dev/null || systemctl enable --now mysqld 2>/dev/null || systemctl enable --now mysql 2>/dev/null || rc-service mariadb start 2>/dev/null || service mariadb start 2>/dev/null || service mysql start 2>/dev/null || service mysqld start 2>/dev/null || true); DB_INIT_PWD=$(openssl rand -hex 16 2>/dev/null || head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n'); if [ -n \"$DB_INIT_PWD\" ]; then umask 077 && printf 'MySQL/MariaDB Initial Root Password: %s\\n' \"$DB_INIT_PWD\" > /root/.sshdesktop-mysql-init.txt; mysql -e \"CREATE USER IF NOT EXISTS 'root'@'127.0.0.1' IDENTIFIED BY '$DB_INIT_PWD'; GRANT ALL PRIVILEGES ON *.* TO 'root'@'127.0.0.1' WITH GRANT OPTION; FLUSH PRIVILEGES;\" 2>/dev/null || true; mysql -e \"ALTER USER IF EXISTS 'root'@'localhost' IDENTIFIED BY '$DB_INIT_PWD'; FLUSH PRIVILEGES;\" 2>/dev/null || true; fi".to_string();
         return (install_cmd, Some(post));
     }
 
@@ -340,7 +356,7 @@ fn build_install_command(pm: &str, raw_name: &str) -> (String, Option<String>) {
     if lower == "kubectl" {
         let install_cmd = match pm {
             "pacman" => "pacman -S --noconfirm kubectl 2>&1",
-            _ => "((command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y kubectl 2>&1) || (command -v dnf >/dev/null && dnf install -y kubectl 2>&1) || (curl -fsSL -o /usr/local/bin/kubectl \"https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt 2>/dev/null || echo 'v1.29.0')/bin/linux/amd64/kubectl\" && chmod +x /usr/local/bin/kubectl 2>&1))",
+            _ => "( (command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y kubectl 2>&1) || (command -v dnf >/dev/null && dnf install -y kubectl 2>&1) || (curl -fsSL -o /usr/local/bin/kubectl \"https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt 2>/dev/null || echo 'v1.29.0')/bin/linux/amd64/kubectl\" && chmod +x /usr/local/bin/kubectl 2>&1) )",
         }.to_string();
         return (install_cmd, None);
     }
@@ -349,7 +365,7 @@ fn build_install_command(pm: &str, raw_name: &str) -> (String, Option<String>) {
     if lower == "helm" {
         let install_cmd = match pm {
             "pacman" => "pacman -S --noconfirm helm 2>&1",
-            _ => "((command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y helm 2>&1) || (command -v dnf >/dev/null && dnf install -y helm 2>&1) || (curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash 2>&1))",
+            _ => "( (command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y helm 2>&1) || (command -v dnf >/dev/null && dnf install -y helm 2>&1) || (curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash 2>&1) )",
         }.to_string();
         return (install_cmd, None);
     }
@@ -358,7 +374,7 @@ fn build_install_command(pm: &str, raw_name: &str) -> (String, Option<String>) {
     if lower == "terraform" {
         let install_cmd = match pm {
             "pacman" => "pacman -S --noconfirm terraform 2>&1",
-            _ => "((command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y terraform 2>&1) || (command -v dnf >/dev/null && dnf install -y terraform 2>&1) || (curl -fsSL https://releases.hashicorp.com/terraform/1.7.5/terraform_1.7.5_linux_amd64.zip -o /tmp/tf.zip && unzip -o /tmp/tf.zip -d /usr/local/bin/ && chmod +x /usr/local/bin/terraform && rm -f /tmp/tf.zip 2>&1))",
+            _ => "( (command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y terraform 2>&1) || (command -v dnf >/dev/null && dnf install -y terraform 2>&1) || (curl -fsSL https://releases.hashicorp.com/terraform/1.7.5/terraform_1.7.5_linux_amd64.zip -o /tmp/tf.zip && unzip -o /tmp/tf.zip -d /usr/local/bin/ && chmod +x /usr/local/bin/terraform && rm -f /tmp/tf.zip 2>&1) )",
         }.to_string();
         return (install_cmd, None);
     }
@@ -367,7 +383,7 @@ fn build_install_command(pm: &str, raw_name: &str) -> (String, Option<String>) {
     if lower == "k9s" {
         let install_cmd = match pm {
             "pacman" => "pacman -S --noconfirm k9s 2>&1",
-            _ => "((command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y k9s 2>&1) || (command -v dnf >/dev/null && dnf install -y k9s 2>&1) || (curl -fsSL https://github.com/derailed/k9s/releases/download/v0.32.4/k9s_Linux_amd64.tar.gz | tar -xz -C /usr/local/bin k9s && chmod +x /usr/local/bin/k9s 2>&1))",
+            _ => "( (command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y k9s 2>&1) || (command -v dnf >/dev/null && dnf install -y k9s 2>&1) || (curl -fsSL https://github.com/derailed/k9s/releases/download/v0.32.4/k9s_Linux_amd64.tar.gz | tar -xz -C /usr/local/bin k9s && chmod +x /usr/local/bin/k9s 2>&1) )",
         }.to_string();
         return (install_cmd, None);
     }
@@ -494,15 +510,19 @@ fn build_install_command(pm: &str, raw_name: &str) -> (String, Option<String>) {
 
     // Generic fallback for any other package name
     let install_cmd = match pm {
-        "dnf" => format!("dnf install -y '{}' 2>&1", name),
-        "yum" => format!("yum install -y '{}' 2>&1", name),
-        "pacman" => format!("pacman -S --noconfirm '{}' 2>&1", name),
-        "zypper" => format!("zypper --non-interactive in '{}' 2>&1", name),
-        "apk" => format!("apk add --no-cache '{}' 2>&1", name),
-        _ => format!("DEBIAN_FRONTEND=noninteractive apt-get install -y '{}' 2>&1", name),
+        "dnf" => format!("dnf install -y {} 2>&1", package_arg),
+        "yum" => format!("yum install -y {} 2>&1", package_arg),
+        "pacman" => format!("pacman -S --noconfirm {} 2>&1", package_arg),
+        "zypper" => format!("zypper --non-interactive in {} 2>&1", package_arg),
+        "apk" => format!("apk add --no-cache {} 2>&1", package_arg),
+        _ => format!("DEBIAN_FRONTEND=noninteractive apt-get install -y {} 2>&1", package_arg),
     };
 
-    let post = format!("if systemctl list-unit-files '{name}.service' >/dev/null 2>&1; then systemctl enable --now '{name}' 2>/dev/null || true; fi", name = name);
+    let service_arg = shell_quote(&format!("{}.service", name));
+    let post = format!(
+        "if systemctl list-unit-files {} >/dev/null 2>&1; then systemctl enable --now {} 2>/dev/null || true; fi",
+        service_arg, service_arg
+    );
     (install_cmd, Some(post))
 }
 
@@ -512,15 +532,20 @@ pub async fn package_install(
     conn_id: String,
     name: String,
 ) -> Result<String, String> {
-    if name.chars().any(|c| matches!(c, ';' | '&' | '|' | '`' | '$' | '(' | ')')) {
-        return Err("Invalid package name.".into());
+    if !valid_package_name(&name) {
+        return Err("Invalid package name. Use letters, numbers, '.', '+', '_', ':', '@', '=' or '-'.".into());
     }
+    let package_arg = shell_quote(&name);
 
     let pm = detect_pkg_manager(&state, &conn_id).await;
+    if pm == "unknown" {
+        return Err("No supported package manager found; installation was not attempted.".into());
+    }
     let (install_cmd, post_setup) = build_install_command(&pm, &name);
 
+    // Add inner spaces so "(...)" wrapping a subshell never triggers bash "((" arithmetic syntax.
     let full_cmd = if let Some(post) = post_setup {
-        format!("{} && (systemctl daemon-reload 2>/dev/null || true) && ({})", install_cmd, post)
+        format!("{} && (systemctl daemon-reload 2>/dev/null || true) && ( {} )", install_cmd, post)
     } else {
         format!("{} && (systemctl daemon-reload 2>/dev/null || true)", install_cmd)
     };
@@ -529,7 +554,7 @@ pub async fn package_install(
     if code == -1 {
         return Err("No active SSH connection.".into());
     }
-    if code != 0 && !stdout.contains("already installed") && !stdout.contains("Nothing to do") && !stdout.contains("Complete!") {
+    if code != 0 {
         return Err(format!("Install failed: {}", stdout.trim()));
     }
 
@@ -543,9 +568,10 @@ pub async fn package_remove(
     conn_id: String,
     name: String,
 ) -> Result<String, String> {
-    if name.chars().any(|c| matches!(c, ';' | '&' | '|' | '`' | '$' | '(' | ')')) {
+    if !valid_package_name(&name) {
         return Err("Invalid package name.".into());
     }
+    let package_arg = shell_quote(&name);
 
     let pm = detect_pkg_manager(&state, &conn_id).await;
     let lower = name.to_lowercase();
@@ -556,32 +582,32 @@ pub async fn package_remove(
             if is_mysql {
                 "DEBIAN_FRONTEND=noninteractive apt-get remove -y mysql-server default-mysql-server mariadb-server 2>&1 && (systemctl daemon-reload 2>/dev/null || true)".to_string()
             } else {
-                format!("DEBIAN_FRONTEND=noninteractive apt-get remove -y '{}' 2>&1 && (systemctl daemon-reload 2>/dev/null || true)", name)
+                format!("DEBIAN_FRONTEND=noninteractive apt-get remove -y {} 2>&1 && (systemctl daemon-reload 2>/dev/null || true)", package_arg)
             }
         },
         "dnf" => {
             if is_mysql {
                 "dnf remove -y mysql-server mariadb-server mariadb105-server mariadb 2>&1 && (systemctl daemon-reload 2>/dev/null || true)".to_string()
             } else {
-                format!("dnf remove -y '{}' 2>&1 && (systemctl daemon-reload 2>/dev/null || true)", name)
+                format!("dnf remove -y {} 2>&1 && (systemctl daemon-reload 2>/dev/null || true)", package_arg)
             }
         },
         "yum" => {
             if is_mysql {
                 "yum remove -y mysql-server mariadb-server mariadb 2>&1 && (systemctl daemon-reload 2>/dev/null || true)".to_string()
             } else {
-                format!("yum remove -y '{}' 2>&1 && (systemctl daemon-reload 2>/dev/null || true)", name)
+                format!("yum remove -y {} 2>&1 && (systemctl daemon-reload 2>/dev/null || true)", package_arg)
             }
         },
         "pacman" => {
             if is_mysql {
                 "pacman -R --noconfirm mariadb mariadb-clients mysql 2>&1 && (systemctl daemon-reload 2>/dev/null || true)".to_string()
             } else {
-                format!("pacman -R --noconfirm '{}' 2>&1 && (systemctl daemon-reload 2>/dev/null || true)", name)
+                format!("pacman -R --noconfirm {} 2>&1 && (systemctl daemon-reload 2>/dev/null || true)", package_arg)
             }
         },
-        "zypper" => format!("zypper --non-interactive rm '{}' 2>&1 && (systemctl daemon-reload 2>/dev/null || true)", name),
-        "apk" => format!("apk del '{}' 2>&1", name),
+        "zypper" => format!("zypper --non-interactive rm {} 2>&1 && (systemctl daemon-reload 2>/dev/null || true)", package_arg),
+        "apk" => format!("apk del {} 2>&1", package_arg),
         _ => return Err("No supported package manager found.".into()),
     };
 
@@ -589,7 +615,7 @@ pub async fn package_remove(
     if code == -1 {
         return Err("No active SSH connection.".into());
     }
-    if code != 0 && !stdout.is_empty() {
+    if code != 0 {
         return Err(format!("Remove failed: {}", stdout.trim()));
     }
 
@@ -617,6 +643,10 @@ pub async fn package_update(
     }
 
     // apt-get update exits 0 on success; dnf/yum check-update exits 100 if updates available
+    let expected_update_available = matches!(pm.as_str(), "dnf" | "yum") && code == 100;
+    if code != 0 && !expected_update_available {
+        return Err(format!("Package repository update failed (exit code {}): {}", code, stdout.trim()));
+    }
     if !stdout.is_empty() {
         return Ok(stdout);
     }
@@ -635,23 +665,27 @@ pub async fn package_upgradable(
         "apt" => run_cmd(
             &state,
             &conn_id,
-            "apt list --upgradable 2>/dev/null | tail -n +2",
+            "timeout 40 apt list --upgradable 2>/dev/null | tail -n +2",
         ).await,
         "dnf" => run_cmd(
             &state,
             &conn_id,
-            "dnf list updates 2>/dev/null | tail -n +2",
+            "(dnf -C list updates 2>/dev/null || timeout 20 dnf list updates 2>/dev/null) | tail -n +2",
         ).await,
         "yum" => run_cmd(
             &state,
             &conn_id,
-            "yum list updates 2>/dev/null | tail -n +2",
+            "(yum -C list updates 2>/dev/null || timeout 20 yum list updates 2>/dev/null) | tail -n +2",
         ).await,
-        _ => return Ok(vec![]), // pacman: no easy list; return empty
+        "pacman" => return Ok(vec![]), // pacman has no built-in upgradable-list command.
+        _ => return Err(format!("Upgradable package listing is not supported for package manager '{}'.", pm)),
     };
 
     if code == -1 {
         return Err("No active SSH connection.".into());
+    }
+    if code != 0 {
+        return Err(format!("Failed to check upgradable packages (exit code {}): {}", code, stdout.trim()));
     }
 
     let mut list = Vec::new();
@@ -665,8 +699,11 @@ pub async fn package_upgradable(
         if parts.is_empty() { continue; }
 
         let raw_name = parts[0];
-        let name = raw_name.split('/').next().unwrap_or(raw_name)
-            .split('.').next().unwrap_or(raw_name)
+        let name = raw_name.split('/').next().unwrap_or(raw_name);
+        let name = ["x86_64", "aarch64", "noarch", "i686", "i386", "armv7hl", "ppc64le", "s390x"]
+            .iter()
+            .find_map(|arch| name.strip_suffix(&format!(".{}", arch)))
+            .unwrap_or(name)
             .to_string();
         let version = parts.get(1).copied().unwrap_or("latest").to_string();
 
@@ -689,4 +726,65 @@ pub async fn package_detect_manager(
     conn_id: String,
 ) -> Result<String, String> {
     Ok(detect_pkg_manager(&state, &conn_id).await)
+}
+
+fn build_preview_command(pm: &str, name: &str, action: &str) -> Result<String, String> {
+    let package_arg = shell_quote(name);
+    let cmd = match (pm, action) {
+        ("apt", "install") => format!("DEBIAN_FRONTEND=noninteractive apt-get -s install {} 2>&1", package_arg),
+        ("apt", "remove") => format!("DEBIAN_FRONTEND=noninteractive apt-get -s remove {} 2>&1", package_arg),
+        ("dnf", "install") => format!("dnf install --assumeno {} 2>&1 || true", package_arg),
+        ("dnf", "remove") => format!("dnf remove --assumeno {} 2>&1 || true", package_arg),
+        ("yum", "install") => format!("yum install --assumeno {} 2>&1 || true", package_arg),
+        ("yum", "remove") => format!("yum remove --assumeno {} 2>&1 || true", package_arg),
+        ("pacman", "install") => format!("pacman -Sp --print-format '%n %v %s' {} 2>&1", package_arg),
+        ("pacman", "remove") => format!("pacman -Rsp --print-format '%n %v %s' {} 2>&1", package_arg),
+        ("zypper", "install") => format!("zypper --non-interactive install --dry-run {} 2>&1", package_arg),
+        ("zypper", "remove") => format!("zypper --non-interactive rm --dry-run {} 2>&1", package_arg),
+        ("apk", "install") => format!("apk add --simulate {} 2>&1", package_arg),
+        ("apk", "remove") => format!("apk del --simulate {} 2>&1", package_arg),
+        _ => return Err(format!("Dependency simulation preview is unsupported for package manager '{}'.", pm)),
+    };
+    Ok(cmd)
+}
+
+#[tauri::command]
+pub async fn package_preview(
+    state: tauri::State<'_, AppState>,
+    conn_id: String,
+    name: String,
+    action: String,
+) -> Result<String, String> {
+    if !valid_package_name(&name) {
+        return Err("Invalid package name.".into());
+    }
+    let clean_action = match action.trim().to_ascii_lowercase().as_str() {
+        "install" => "install",
+        "remove" => "remove",
+        _ => return Err("Action must be 'install' or 'remove'.".into()),
+    };
+    let pm = detect_pkg_manager(&state, &conn_id).await;
+    let cmd = build_preview_command(&pm, &name, clean_action)?;
+    let (stdout, code) = run_cmd_priv(&state, &conn_id, &cmd).await;
+    if code == -1 {
+        return Err("No active SSH connection.".into());
+    }
+    Ok(if stdout.trim().is_empty() {
+        format!("No additional dependency changes reported for {} ({}).", name, clean_action)
+    } else {
+        stdout
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_command_uses_non_destructive_dry_run_flags() {
+        assert!(build_preview_command("apt", "nginx", "install").unwrap().contains("apt-get -s install"));
+        assert!(build_preview_command("dnf", "nginx", "remove").unwrap().contains("--assumeno"));
+        assert!(build_preview_command("apk", "curl", "install").unwrap().contains("--simulate"));
+        assert!(build_preview_command("unknown", "curl", "install").is_err());
+    }
 }

@@ -1,5 +1,7 @@
 import { ApiHeader, ApiQueryParam, ApiFormDataItem, ApiResponsePayload } from '../../lib/tauri-bridge';
 
+export type { ApiHeader, ApiQueryParam, ApiFormDataItem, ApiResponsePayload };
+
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD' | 'OPTIONS';
 
 export type BodyType = 'none' | 'json' | 'form-data' | 'x-www-form-urlencoded' | 'raw';

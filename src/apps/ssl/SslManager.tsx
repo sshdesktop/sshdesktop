@@ -8,7 +8,15 @@ import {
 } from 'lucide-react';
 import { useConnectionStore } from '../../lib/store';
 import { useUserPrivilege } from '../../lib/permissions';
-import { SslCertificate, CertbotStatus, IssueCertForm, SelfSignedForm, SslDiagnosticResult } from './types';
+import {
+  SslCertificate,
+  CertbotStatus,
+  IssueCertForm,
+  SelfSignedForm,
+  SslDiagnosticResult,
+  CsrForm,
+  CsrResult,
+} from './types';
 import {
   detectCertbotStatus,
   installCertbot,
@@ -23,8 +31,12 @@ import {
   inspectCertificate,
   readCertificatePem,
   generateSelfSignedCertificate,
+  generateCertificateSigningRequest,
+  exportCertificateInventoryCsv,
   testSslDiagnostics,
 } from './certbot-service';
+import { notifySuccess, notifyError } from '../../components/alert-utils';
+import { PortalModal } from '../../components/PortalModal';
 
 export default function SslManager() {
   const activeConnectionId = useConnectionStore(s => s.activeConnectionId);
@@ -34,7 +46,7 @@ export default function SslManager() {
   });
   const { hasSudo, isRoot, username } = useUserPrivilege();
 
-  const [activeTab, setActiveTab] = useState<'certificates' | 'issue' | 'renewal' | 'self-signed' | 'diagnostics'>('certificates');
+  const [activeTab, setActiveTab] = useState<'certificates' | 'issue' | 'renewal' | 'self-signed' | 'csr' | 'diagnostics'>('certificates');
   const [certificates, setCertificates] = useState<SslCertificate[]>([]);
   const [certbotStatus, setCertbotStatus] = useState<CertbotStatus | null>(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -42,7 +54,17 @@ export default function SslManager() {
   const [searchQuery, setSearchQuery] = useState('');
 
   // Notification Banner
-  const [message, setMessage] = useState<{ text: string; isError: boolean } | null>(null);
+  const [message, setMessageRaw] = useState<{ text: string; isError: boolean } | null>(null);
+  const setMessage = useCallback((val: { text: string; isError: boolean } | null) => {
+    setMessageRaw(val);
+    if (val) {
+      if (val.isError) {
+        notifyError(val.text, 'SSL & Certbot Error', 'SSL');
+      } else {
+        notifySuccess(val.text, 'SSL & Certbot', 'SSL');
+      }
+    }
+  }, []);
 
   // Modals & Drawers
   const [selectedCertForInspect, setSelectedCertForInspect] = useState<SslCertificate | null>(null);
@@ -89,10 +111,13 @@ export default function SslManager() {
   // Self-Signed Generator Form
   const [selfSignedForm, setSelfSignedForm] = useState<SelfSignedForm>({
     domain: 'localhost',
+    sanDomains: '127.0.0.1, ::1',
     organization: 'Development Local CA',
     country: 'US',
     validDays: 365,
     outputDir: '/etc/ssl/certs',
+    keyType: 'rsa',
+    modernBrowserSan: true,
   });
   const [isGeneratingSelfSigned, setIsGeneratingSelfSigned] = useState(false);
   const [selfSignedResult, setSelfSignedResult] = useState<{
@@ -101,6 +126,23 @@ export default function SslManager() {
     keyPath: string;
     output: string;
   } | null>(null);
+
+  // Enterprise PKCS#10 CSR Form State
+  const [csrForm, setCsrForm] = useState<CsrForm>({
+    domain: '',
+    sanDomains: '',
+    organization: 'Enterprise Infrastructure',
+    organizationalUnit: 'Security Operations',
+    country: 'US',
+    stateOrProvince: 'California',
+    locality: 'San Francisco',
+    keyType: 'rsa',
+    rsaKeySize: 2048,
+    outputDir: '/etc/ssl/certs',
+  });
+  const [isGeneratingCsr, setIsGeneratingCsr] = useState(false);
+  const [csrResult, setCsrResult] = useState<CsrResult | null>(null);
+  const [copiedCsrPem, setCopiedCsrPem] = useState(false);
 
   // SSL Diagnostics State
   const [diagDomain, setDiagDomain] = useState<string>('');
@@ -399,6 +441,57 @@ export default function SslManager() {
     }
   };
 
+  // Handle Enterprise PKCS#10 CSR Generation
+  const handleGenerateCsr = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeConnectionId || !csrForm.domain.trim()) return;
+    setIsGeneratingCsr(true);
+    setCsrResult(null);
+    setMessage(null);
+    setCopiedCsrPem(false);
+
+    try {
+      const res = await generateCertificateSigningRequest(activeConnectionId, csrForm);
+      setCsrResult(res);
+      if (res.success) {
+        setMessage({ text: `CSR generated successfully at ${res.csrPath}!`, isError: false });
+      } else {
+        setMessage({ text: 'CSR generation failed. Review terminal log below.', isError: true });
+      }
+    } catch (err: any) {
+      setCsrResult({
+        success: false,
+        csrPath: '',
+        keyPath: '',
+        csrPem: '',
+        output: String(err?.message || err),
+      });
+      setMessage({ text: `CSR Error: ${err?.message || err}`, isError: true });
+    } finally {
+      setIsGeneratingCsr(false);
+    }
+  };
+
+  // Handle Export Inventory to CSV
+  const handleExportInventoryCsv = () => {
+    if (certificates.length === 0) {
+      setMessage({ text: 'No certificates found to export.', isError: true });
+      return;
+    }
+    const hostname = activeServer?.host || 'server';
+    const csvContent = exportCertificateInventoryCsv(certificates, hostname);
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `ssl-inventory-${hostname}-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    setMessage({ text: `SSL certificate inventory exported to CSV (${certificates.length} records).`, isError: false });
+  };
+
   // Handle Certificate Deletion / Revocation
   const handleConfirmDelete = async () => {
     if (!activeConnectionId || !certToDelete) return;
@@ -649,6 +742,7 @@ export default function SslManager() {
           { id: 'issue', label: 'Issue New SSL', icon: Plus },
           { id: 'renewal', label: 'Auto-Renewal & Cron', icon: Clock },
           { id: 'self-signed', label: 'Self-Signed Generator', icon: KeyRound },
+          { id: 'csr', label: 'CSR Generator (Enterprise PKI)', icon: FileText },
           { id: 'diagnostics', label: 'TLS Handshake Diagnostics', icon: Activity },
         ].map(tab => {
           const Icon = tab.icon;
@@ -690,20 +784,32 @@ export default function SslManager() {
                 />
               </div>
 
-              <div className="flex items-center space-x-1.5 bg-[#181825] p-1 rounded-xl border border-white/10">
-                {(['all', 'valid', 'expiring', 'expired'] as const).map(f => (
-                  <button
-                    key={f}
-                    onClick={() => setStatusFilter(f)}
-                    className={`px-3 py-1 rounded-lg text-xs font-medium capitalize transition-colors cursor-pointer ${
-                      statusFilter === f 
-                        ? 'bg-emerald-600 text-white shadow-sm' 
-                        : 'text-gray-400 hover:text-white'
-                    }`}
-                  >
-                    {f === 'expiring' ? 'Expiring Soon' : f}
-                  </button>
-                ))}
+              <div className="flex items-center space-x-2">
+                <button
+                  onClick={handleExportInventoryCsv}
+                  disabled={certificates.length === 0}
+                  className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white border border-white/10 text-xs font-medium transition-colors cursor-pointer disabled:opacity-40"
+                  title="Export certificate inventory as RFC 4180 CSV compliance report"
+                >
+                  <Download className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Export CSV</span>
+                </button>
+
+                <div className="flex items-center space-x-1.5 bg-[#181825] p-1 rounded-xl border border-white/10">
+                  {(['all', 'valid', 'expiring', 'expired'] as const).map(f => (
+                    <button
+                      key={f}
+                      onClick={() => setStatusFilter(f)}
+                      className={`px-3 py-1 rounded-lg text-xs font-medium capitalize transition-colors cursor-pointer ${
+                        statusFilter === f 
+                          ? 'bg-emerald-600 text-white shadow-sm' 
+                          : 'text-gray-400 hover:text-white'
+                      }`}
+                    >
+                      {f === 'expiring' ? 'Expiring Soon' : f}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
 
@@ -762,6 +868,12 @@ export default function SslManager() {
                               {isExpired ? 'Expired' : isExpiring ? `Expires in ${cert.daysRemaining} days` : `Valid (${cert.daysRemaining} days left)`}
                             </span>
                           </span>
+
+                          {cert.daysRemaining > 0 && cert.daysRemaining <= 14 && (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40 animate-pulse">
+                              Urgent (≤ 14d)
+                            </span>
+                          )}
 
                           {cert.isCertbot && (
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-blue-500/10 text-blue-300 border border-blue-500/20">
@@ -1351,6 +1463,32 @@ export default function SslManager() {
                 </div>
               </div>
 
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-white mb-1">Subject Alt Names (SANs, comma-separated)</label>
+                  <input
+                    type="text"
+                    value={selfSignedForm.sanDomains || ''}
+                    onChange={e => setSelfSignedForm({ ...selfSignedForm, sanDomains: e.target.value })}
+                    placeholder="localhost, 127.0.0.1, dev.local"
+                    className="w-full bg-[#101018] border border-white/10 rounded-xl px-3 py-2 text-xs text-white font-mono placeholder-gray-600 focus:outline-none focus:border-purple-500"
+                  />
+                  <span className="text-[10px] text-gray-500 mt-0.5 block">Includes modern browser SAN extensions to prevent NET::ERR_CERT_COMMON_NAME_INVALID</span>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-white mb-1">Key Algorithm</label>
+                  <select
+                    value={selfSignedForm.keyType || 'rsa'}
+                    onChange={e => setSelfSignedForm({ ...selfSignedForm, keyType: e.target.value as 'rsa' | 'ecdsa' })}
+                    className="w-full bg-[#101018] border border-white/10 rounded-xl px-3 py-2 text-xs text-white font-mono"
+                  >
+                    <option value="rsa">RSA 2048-bit (Universal Compatibility)</option>
+                    <option value="ecdsa">ECDSA P-256 (High Performance TLS)</option>
+                  </select>
+                </div>
+              </div>
+
               <div className="pt-2 flex justify-end">
                 <button
                   type="submit"
@@ -1468,6 +1606,256 @@ export default function SslManager() {
           </div>
         )}
 
+        {/* TAB: CSR GENERATOR (ENTERPRISE PKI) */}
+        {activeTab === 'csr' && (
+          <div className="max-w-2xl mx-auto space-y-6">
+            <div>
+              <h2 className="text-base font-bold text-white tracking-tight">Generate Certificate Signing Request (PKCS#10 CSR)</h2>
+              <p className="text-xs text-gray-400">
+                Generate a private key and standardized PKCS#10 CSR with Subject Alternative Names (SANs) for internal enterprise PKI, Active Directory CS, HashiCorp Vault, or commercial CAs (DigiCert, Sectigo).
+              </p>
+            </div>
+
+            <form onSubmit={handleGenerateCsr} className="bg-[#181825]/90 border border-white/10 rounded-2xl p-5 space-y-4 shadow-xl backdrop-blur-md">
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-white mb-1">Primary Common Name (CN) *</label>
+                  <input
+                    type="text"
+                    required
+                    value={csrForm.domain}
+                    onChange={e => setCsrForm({ ...csrForm, domain: e.target.value })}
+                    placeholder="api.corp.internal or app.example.com"
+                    className="w-full bg-[#101018] border border-white/10 rounded-xl px-3 py-2 text-xs text-white font-mono placeholder-gray-600 focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-white mb-1">Subject Alt Names (SANs, optional)</label>
+                  <input
+                    type="text"
+                    value={csrForm.sanDomains || ''}
+                    onChange={e => setCsrForm({ ...csrForm, sanDomains: e.target.value })}
+                    placeholder="api-dev.corp.internal, 10.0.0.5"
+                    className="w-full bg-[#101018] border border-white/10 rounded-xl px-3 py-2 text-xs text-white font-mono placeholder-gray-600 focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-white mb-1">Organization (O)</label>
+                  <input
+                    type="text"
+                    value={csrForm.organization}
+                    onChange={e => setCsrForm({ ...csrForm, organization: e.target.value })}
+                    placeholder="Acme Corporation"
+                    className="w-full bg-[#101018] border border-white/10 rounded-xl px-3 py-2 text-xs text-white placeholder-gray-600 focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-white mb-1">Organizational Unit (OU)</label>
+                  <input
+                    type="text"
+                    value={csrForm.organizationalUnit || ''}
+                    onChange={e => setCsrForm({ ...csrForm, organizationalUnit: e.target.value })}
+                    placeholder="Security / DevOps"
+                    className="w-full bg-[#101018] border border-white/10 rounded-xl px-3 py-2 text-xs text-white placeholder-gray-600 focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-white mb-1">Country (C, 2-letter)</label>
+                  <input
+                    type="text"
+                    maxLength={2}
+                    value={csrForm.country}
+                    onChange={e => setCsrForm({ ...csrForm, country: e.target.value.toUpperCase() })}
+                    placeholder="US"
+                    className="w-full bg-[#101018] border border-white/10 rounded-xl px-3 py-2 text-xs text-white uppercase font-mono placeholder-gray-600 focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-white mb-1">State / Province (ST)</label>
+                  <input
+                    type="text"
+                    value={csrForm.stateOrProvince || ''}
+                    onChange={e => setCsrForm({ ...csrForm, stateOrProvince: e.target.value })}
+                    placeholder="California"
+                    className="w-full bg-[#101018] border border-white/10 rounded-xl px-3 py-2 text-xs text-white placeholder-gray-600 focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-white mb-1">Locality / City (L)</label>
+                  <input
+                    type="text"
+                    value={csrForm.locality || ''}
+                    onChange={e => setCsrForm({ ...csrForm, locality: e.target.value })}
+                    placeholder="San Francisco"
+                    className="w-full bg-[#101018] border border-white/10 rounded-xl px-3 py-2 text-xs text-white placeholder-gray-600 focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-white mb-1">Key Algorithm & Size</label>
+                  <select
+                    value={`${csrForm.keyType}-${csrForm.rsaKeySize}`}
+                    onChange={e => {
+                      const val = e.target.value;
+                      if (val === 'ecdsa-256') {
+                        setCsrForm({ ...csrForm, keyType: 'ecdsa' });
+                      } else if (val === 'rsa-4096') {
+                        setCsrForm({ ...csrForm, keyType: 'rsa', rsaKeySize: 4096 });
+                      } else {
+                        setCsrForm({ ...csrForm, keyType: 'rsa', rsaKeySize: 2048 });
+                      }
+                    }}
+                    className="w-full bg-[#101018] border border-white/10 rounded-xl px-3 py-2 text-xs text-white font-mono"
+                  >
+                    <option value="rsa-2048">RSA 2048-bit (Standard Enterprise)</option>
+                    <option value="rsa-4096">RSA 4096-bit (High Security)</option>
+                    <option value="ecdsa-256">ECDSA P-256 / prime256v1 (Fast Modern TLS)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-white mb-1">Output Directory</label>
+                  <input
+                    type="text"
+                    value={csrForm.outputDir}
+                    onChange={e => setCsrForm({ ...csrForm, outputDir: e.target.value })}
+                    placeholder="/etc/ssl/certs"
+                    className="w-full bg-[#101018] border border-white/10 rounded-xl px-3 py-2 text-xs text-white font-mono placeholder-gray-600 focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+              </div>
+
+              <div className="pt-2 flex justify-end">
+                <button
+                  type="submit"
+                  disabled={isGeneratingCsr || !activeConnectionId}
+                  className="flex items-center space-x-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow-md shadow-emerald-900/30 transition-all cursor-pointer disabled:opacity-50"
+                >
+                  {isGeneratingCsr ? <RefreshCw className="w-4 h-4 animate-spin" /> : <FileText className="w-4 h-4" />}
+                  <span>{isGeneratingCsr ? 'Generating CSR & Key...' : 'Generate Enterprise CSR'}</span>
+                </button>
+              </div>
+            </form>
+
+            {/* CSR Result Display */}
+            {csrResult && (
+              <div className={`rounded-2xl border p-5 shadow-2xl space-y-4 backdrop-blur-md animate-in fade-in duration-200 ${
+                csrResult.success ? 'bg-emerald-950/20 border-emerald-500/30' : 'bg-rose-950/20 border-rose-500/30'
+              }`}>
+                <div className="flex items-center justify-between pb-3 border-b border-white/10">
+                  <div className="flex items-center space-x-2.5">
+                    {csrResult.success ? <CheckCircle2 className="w-5 h-5 text-emerald-400" /> : <AlertCircle className="w-5 h-5 text-rose-400" />}
+                    <div>
+                      <h4 className="text-sm font-bold text-white">
+                        {csrResult.success ? 'CSR & Private Key Created' : 'CSR Generation Failed'}
+                      </h4>
+                      <p className="text-[11px] text-gray-400">
+                        {csrResult.success
+                          ? 'Submit the CSR text below to your internal or external Certificate Authority.'
+                          : 'Review the error output below.'}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                {csrResult.success && (
+                  <>
+                    <div className="grid grid-cols-2 gap-3 text-xs">
+                      <div className="p-3 rounded-xl bg-black/40 border border-white/5 space-y-1">
+                        <div className="text-[10px] font-bold text-gray-400 uppercase tracking-wider">CSR File (.csr)</div>
+                        <div className="flex items-center justify-between">
+                          <code className="text-emerald-300 font-mono text-[11px] truncate select-all">{csrResult.csrPath}</code>
+                          <button
+                            type="button"
+                            onClick={() => navigator.clipboard.writeText(csrResult.csrPath)}
+                            className="p-1 rounded hover:bg-white/10 text-gray-400 hover:text-white cursor-pointer ml-1"
+                            title="Copy CSR path"
+                          >
+                            <Copy className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="p-3 rounded-xl bg-black/40 border border-white/5 space-y-1">
+                        <div className="text-[10px] font-bold text-gray-400 uppercase tracking-wider">Private Key File (.key)</div>
+                        <div className="flex items-center justify-between">
+                          <code className="text-purple-300 font-mono text-[11px] truncate select-all">{csrResult.keyPath}</code>
+                          <button
+                            type="button"
+                            onClick={() => navigator.clipboard.writeText(csrResult.keyPath)}
+                            className="p-1 rounded hover:bg-white/10 text-gray-400 hover:text-white cursor-pointer ml-1"
+                            title="Copy private key path"
+                          >
+                            <Copy className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    {csrResult.csrPem && (
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-semibold text-gray-300 flex items-center space-x-1.5">
+                            <FileText className="w-3.5 h-3.5 text-emerald-400" />
+                            <span>Certificate Signing Request (PEM Format)</span>
+                          </span>
+                          <div className="flex items-center space-x-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const blob = new Blob([csrResult.csrPem], { type: 'application/x-pem-file' });
+                                const url = URL.createObjectURL(blob);
+                                const a = document.createElement('a');
+                                a.href = url;
+                                a.download = `${csrForm.domain || 'cert'}.csr`;
+                                document.body.appendChild(a);
+                                a.click();
+                                document.body.removeChild(a);
+                                URL.revokeObjectURL(url);
+                              }}
+                              className="text-[11px] text-gray-400 hover:text-white flex items-center space-x-1 cursor-pointer"
+                            >
+                              <Download className="w-3 h-3" />
+                              <span>Download .csr</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                navigator.clipboard.writeText(csrResult.csrPem);
+                                setCopiedCsrPem(true);
+                                setTimeout(() => setCopiedCsrPem(false), 2000);
+                              }}
+                              className="text-[11px] text-gray-400 hover:text-white flex items-center space-x-1 cursor-pointer"
+                            >
+                              {copiedCsrPem ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                              <span>{copiedCsrPem ? 'Copied!' : 'Copy CSR'}</span>
+                            </button>
+                          </div>
+                        </div>
+                        <pre className="p-3.5 rounded-xl text-xs font-mono whitespace-pre-wrap break-all border border-white/10 bg-black/70 text-emerald-300 overflow-y-auto max-h-60 leading-relaxed select-text">
+                          {csrResult.csrPem}
+                        </pre>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* TAB 5: TLS HANDSHAKE DIAGNOSTICS */}
         {activeTab === 'diagnostics' && (
           <div className="max-w-3xl mx-auto space-y-6">
@@ -1563,11 +1951,11 @@ export default function SslManager() {
       </div>
 
       {/* MODAL 1: Inspect Certificate (X.509) */}
-      {selectedCertForInspect && (
-        <div 
-          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-md flex items-center justify-center p-6 animate-in fade-in"
-          onClick={() => setSelectedCertForInspect(null)}
-        >
+      <PortalModal
+        isOpen={Boolean(selectedCertForInspect)}
+        onClose={() => setSelectedCertForInspect(null)}
+      >
+        {selectedCertForInspect && (
           <div 
             className="bg-[#181825] border border-white/20 rounded-3xl w-full max-w-2xl p-6 shadow-2xl space-y-4 max-h-[85vh] flex flex-col"
             onClick={e => e.stopPropagation()}
@@ -1600,15 +1988,15 @@ export default function SslManager() {
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </PortalModal>
 
       {/* MODAL 2: View Public PEM Content */}
-      {selectedCertForPem && (
-        <div 
-          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-md flex items-center justify-center p-6 animate-in fade-in"
-          onClick={() => setSelectedCertForPem(null)}
-        >
+      <PortalModal
+        isOpen={Boolean(selectedCertForPem)}
+        onClose={() => setSelectedCertForPem(null)}
+      >
+        {selectedCertForPem && (
           <div 
             className="bg-[#181825] border border-white/20 rounded-3xl w-full max-w-xl p-6 shadow-2xl space-y-4 max-h-[85vh] flex flex-col"
             onClick={e => e.stopPropagation()}
@@ -1651,15 +2039,15 @@ export default function SslManager() {
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </PortalModal>
 
       {/* MODAL 3: Delete / Revoke Confirmation */}
-      {certToDelete && (
-        <div 
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-6 animate-in fade-in"
-          onClick={() => setCertToDelete(null)}
-        >
+      <PortalModal
+        isOpen={Boolean(certToDelete)}
+        onClose={() => setCertToDelete(null)}
+      >
+        {certToDelete && (
           <div 
             className="bg-[#181825] border border-white/20 rounded-3xl w-full max-w-md p-6 shadow-2xl space-y-4"
             onClick={e => e.stopPropagation()}
@@ -1716,15 +2104,15 @@ export default function SslManager() {
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </PortalModal>
 
       {/* MODAL 4: Target Web Server / Plugin Missing Modal (Only asked when user selects that webserver) */}
-      {missingDepModal && (
-        <div 
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-200"
-          onClick={() => !installingComponent && setMissingDepModal(null)}
-        >
+      <PortalModal
+        isOpen={Boolean(missingDepModal)}
+        onClose={() => !installingComponent && setMissingDepModal(null)}
+      >
+        {missingDepModal && (
           <div 
             className="bg-[#181825] border border-amber-500/30 rounded-3xl w-full max-w-lg p-6 shadow-2xl space-y-4 animate-in zoom-in-95 duration-200"
             onClick={e => e.stopPropagation()}
@@ -1803,15 +2191,15 @@ export default function SslManager() {
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </PortalModal>
 
       {/* MODAL 5: Certbot Core Installer Modal */}
-      {showInstallAlertModal && (
-        <div 
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-200"
-          onClick={() => !isInstallingCertbot && setShowInstallAlertModal(false)}
-        >
+      <PortalModal
+        isOpen={showInstallAlertModal}
+        onClose={() => !isInstallingCertbot && setShowInstallAlertModal(false)}
+      >
+        {showInstallAlertModal && (
           <div 
             className="bg-[#181825] border border-amber-500/30 rounded-3xl w-full max-w-xl p-6 shadow-2xl space-y-4 max-h-[90vh] flex flex-col animate-in zoom-in-95 duration-200"
             onClick={e => e.stopPropagation()}
@@ -1935,8 +2323,8 @@ export default function SslManager() {
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </PortalModal>
 
     </div>
   );

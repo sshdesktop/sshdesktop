@@ -26,6 +26,7 @@ export default function SshSecurityAuditor({ isLight = false }: { isLight?: bool
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [showAddKeyModal, setShowAddKeyModal] = useState(false);
   const [newKeyText, setNewKeyText] = useState('');
+  const [addKeyError, setAddKeyError] = useState<string | null>(null);
 
   // Revoke Modal State
   const [keyToRevoke, setKeyToRevoke] = useState<RemoteAuthorizedKey | null>(null);
@@ -172,7 +173,7 @@ export default function SshSecurityAuditor({ isLight = false }: { isLight?: bool
       const newContent = remainingLines.join('\n') + (remainingLines.length > 0 ? '\n' : '');
       const b64 = btoa(unescape(encodeURIComponent(newContent)));
 
-      const writeCmd = `mkdir -p ~/.ssh && echo "${b64}" | base64 -d > ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys`;
+      const writeCmd = `mkdir -p ~/.ssh && printf '%s' '${b64}' | base64 -d > ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys`;
       const res = await sshExec(activeConnectionId, writeCmd);
 
       if (res.exit_code === 0) {
@@ -203,13 +204,23 @@ export default function SshSecurityAuditor({ isLight = false }: { isLight?: bool
     e.preventDefault();
     if (!activeConnectionId || !newKeyText.trim()) return;
 
+    const trimmed = newKeyText.trim();
+    // Validate OpenSSH public key pattern: <key-type> <base64> [comment]
+    const sshKeyRegex = /^(ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp\d+|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+([A-Za-z0-9+/=]+)(?:\s+.*)?$/;
+    if (!sshKeyRegex.test(trimmed)) {
+      setAddKeyError('Invalid SSH public key format. Key must start with a valid algorithm (e.g. ssh-ed25519, ssh-rsa, ecdsa-sha2-nistp256) followed by base64-encoded key material.');
+      return;
+    }
+    setAddKeyError(null);
+
     try {
-      const sanitized = newKeyText.trim().replace(/'/g, "'\\''");
-      const appendCmd = `mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo '${sanitized}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys`;
+      const b64 = btoa(unescape(encodeURIComponent(trimmed + '\n')));
+      const appendCmd = `mkdir -p ~/.ssh && chmod 700 ~/.ssh && printf '%s' '${b64}' | base64 -d >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys`;
       const res = await sshExec(activeConnectionId, appendCmd);
       if (res.exit_code === 0) {
         setShowAddKeyModal(false);
         setNewKeyText('');
+        setAddKeyError(null);
         loadRemoteData();
         setToastMessage('Public key added to ~/.ssh/authorized_keys');
         setTimeout(() => setToastMessage(null), 3000);
@@ -222,25 +233,46 @@ export default function SshSecurityAuditor({ isLight = false }: { isLight?: bool
           details: 'Added new public key to ~/.ssh/authorized_keys',
         });
       } else {
-        setError(res.stderr || 'Failed to add key');
+        setAddKeyError(res.stderr || 'Failed to add key');
       }
     } catch (err: any) {
-      setError(`Error: ${err?.message || err}`);
+      setAddKeyError(`Error: ${err?.message || err}`);
     }
   };
 
-  // Delete host from known_hosts
+  // Delete host from known_hosts while preserving permissions/ownership (prefer ssh-keygen -R)
   const handleDeleteKnownHost = async (host: RemoteKnownHost) => {
     if (!activeConnectionId) return;
     try {
+      const sq = (v: string) => `'${String(v).replace(/'/g, "'\\''")}'`;
+      const hostTok = host.host.trim().split(',')[0].trim();
+      const canUseKeygen = Boolean(hostTok && !hostTok.startsWith('|1|') && /^[a-zA-Z0-9.\[\]:_-]+$/.test(hostTok));
+      if (canUseKeygen) {
+        const kgRes = await sshExec(activeConnectionId, `command -v ssh-keygen >/dev/null 2>&1 && ssh-keygen -R ${sq(hostTok)} 2>&1`);
+        if (kgRes.exit_code === 0) {
+          setKnownHosts(prev => prev.filter(h => h.id !== host.id));
+          setToastMessage(`Removed ${host.host} from known_hosts`);
+          setTimeout(() => setToastMessage(null), 3000);
+          return;
+        }
+      }
+
       const readRes = await sshExec(activeConnectionId, 'cat ~/.ssh/known_hosts 2>/dev/null || true');
       const lines = (readRes.stdout || '').split('\n');
       const targetRaw = host.raw.trim();
       const remaining = lines.filter(l => l.trim() && l.trim() !== targetRaw);
       const newContent = remaining.join('\n') + (remaining.length > 0 ? '\n' : '');
-      const b64 = btoa(unescape(encodeURIComponent(newContent)));
 
-      await sshExec(activeConnectionId, `echo "${b64}" | base64 -d > ~/.ssh/known_hosts && chmod 644 ~/.ssh/known_hosts`);
+      const updateScript = `mkdir -p ~/.ssh && chmod 700 ~/.ssh && \
+MODE=$(stat -c %a ~/.ssh/known_hosts 2>/dev/null || stat -f %Lp ~/.ssh/known_hosts 2>/dev/null || echo 600); \
+TMP=$(mktemp ~/.ssh/.known_hosts.XXXXXX) || exit 1; \
+chmod "$MODE" "$TMP" 2>/dev/null || chmod 600 "$TMP"; \
+printf '%s' ${sq(newContent)} > "$TMP" && mv -f "$TMP" ~/.ssh/known_hosts`;
+      const writeRes = await sshExec(activeConnectionId, updateScript);
+      if (writeRes.exit_code !== 0) {
+        setError(writeRes.stderr || 'Failed to update ~/.ssh/known_hosts');
+        return;
+      }
       setKnownHosts(prev => prev.filter(h => h.id !== host.id));
       setToastMessage(`Removed ${host.host} from known_hosts`);
       setTimeout(() => setToastMessage(null), 3000);
@@ -626,6 +658,12 @@ export default function SshSecurityAuditor({ isLight = false }: { isLight?: bool
             </div>
 
             <form onSubmit={handleAddAuthorizedKey} className="space-y-3.5">
+              {addKeyError && (
+                <div className="p-3 rounded-2xl bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs flex items-center space-x-2">
+                  <ShieldAlert className="w-4 h-4 shrink-0 text-rose-400" />
+                  <span>{addKeyError}</span>
+                </div>
+              )}
               <div>
                 <label className="block text-xs font-medium text-gray-300 mb-1">Public Key Text</label>
                 <textarea
@@ -633,7 +671,10 @@ export default function SshSecurityAuditor({ isLight = false }: { isLight?: bool
                   required
                   placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5... user@laptop"
                   value={newKeyText}
-                  onChange={e => setNewKeyText(e.target.value)}
+                  onChange={e => {
+                    setNewKeyText(e.target.value);
+                    if (addKeyError) setAddKeyError(null);
+                  }}
                   className="w-full px-3 py-2 rounded-xl bg-white/5 border border-white/10 text-white font-mono text-xs focus:outline-none focus:ring-2 focus:ring-emerald-500"
                 />
               </div>
@@ -641,7 +682,10 @@ export default function SshSecurityAuditor({ isLight = false }: { isLight?: bool
               <div className="flex items-center justify-end space-x-2 pt-2 border-t border-white/10">
                 <button
                   type="button"
-                  onClick={() => setShowAddKeyModal(false)}
+                  onClick={() => {
+                    setShowAddKeyModal(false);
+                    setAddKeyError(null);
+                  }}
                   className="px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 text-xs font-medium transition-colors cursor-pointer"
                 >
                   Cancel

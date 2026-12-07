@@ -13,11 +13,14 @@ import {
   Layers,
   FileCode2,
   HardDrive,
-  Network
+  Network,
+  Link2
 } from 'lucide-react';
 import { DbEngine, DbConnectionProfile } from '../types';
+import { parseDatabaseConnectionString } from '../database-utils';
 import { dbConnect, dbTestConnection } from '../../../lib/tauri-bridge';
 import { useConnectionStore } from '../../../lib/store';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface ConnectModalProps {
   isOpen: boolean;
@@ -25,6 +28,8 @@ interface ConnectModalProps {
   onConnected: (profile: DbConnectionProfile) => void;
   initialProfile?: DbConnectionProfile | null;
 }
+
+const UNIMPLEMENTED_ENGINES = new Set<DbEngine>(['oracle', 'db2']);
 
 const ENGINE_DEFAULTS: Record<DbEngine, { port: number; user: string; db: string; label: string; icon: string }> = {
   postgresql: { port: 5432, user: 'postgres', db: 'postgres', label: 'PostgreSQL', icon: '🐘' },
@@ -34,11 +39,11 @@ const ENGINE_DEFAULTS: Record<DbEngine, { port: number; user: string; db: string
   mssql: { port: 1433, user: 'sa', db: 'master', label: 'SQL Server (MSSQL)', icon: '🏢' },
   mongodb: { port: 27017, user: 'admin', db: 'admin', label: 'MongoDB', icon: '🍃' },
   redis: { port: 6379, user: 'default', db: '0', label: 'Redis', icon: '⚡' },
-  oracle: { port: 1521, user: 'SYSTEM', db: 'ORCL', label: 'Oracle Database', icon: '🏛️' },
-  dynamodb: { port: 8000, user: '', db: 'default', label: 'Amazon DynamoDB', icon: '📦' },
-  cosmos: { port: 443, user: '', db: 'cosmos-db', label: 'Azure Cosmos DB', icon: '🪐' },
-  cassandra: { port: 9042, user: 'cassandra', db: 'system', label: 'Apache Cassandra', icon: '👁️' },
-  db2: { port: 50000, user: 'db2inst1', db: 'SAMPLE', label: 'IBM DB2', icon: '🔷' },
+  oracle: { port: 1521, user: 'SYSTEM', db: 'ORCL', label: 'Oracle (SDK Req.)', icon: '🏛️' },
+  dynamodb: { port: 8000, user: '', db: 'default', label: 'DynamoDB', icon: '📦' },
+  cosmos: { port: 443, user: '', db: 'cosmos-db', label: 'Cosmos DB', icon: '🪐' },
+  cassandra: { port: 9042, user: 'cassandra', db: 'system', label: 'Cassandra', icon: '👁️' },
+  db2: { port: 50000, user: 'db2inst1', db: 'SAMPLE', label: 'IBM DB2 (CLI Req.)', icon: '🔷' },
 };
 
 export const ConnectModal: React.FC<ConnectModalProps> = ({
@@ -81,6 +86,8 @@ export const ConnectModal: React.FC<ConnectModalProps> = ({
   const [isConnecting, setIsConnecting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [testSuccess, setTestSuccess] = useState<string | null>(null);
+  const [uriInput, setUriInput] = useState('');
+  const [uriNotice, setUriNotice] = useState<string | null>(null);
 
   if (!isOpen) return null;
 
@@ -97,7 +104,38 @@ export const ConnectModal: React.FC<ConnectModalProps> = ({
     setTestSuccess(null);
   };
 
+  const handleApplyUri = (rawUri: string) => {
+    setUriInput(rawUri);
+    if (!rawUri.trim()) {
+      setUriNotice(null);
+      return;
+    }
+    const parsed = parseDatabaseConnectionString(rawUri);
+    if (parsed && parsed.engine) {
+      handleEngineChange(parsed.engine);
+      if (parsed.host) setHost(parsed.host);
+      if (parsed.port) setPort(parsed.port);
+      if (parsed.username !== undefined) setUsername(parsed.username);
+      if (parsed.password !== undefined) setPassword(parsed.password);
+      if (parsed.database) setDatabase(parsed.database);
+      if (parsed.schema !== undefined) setSchema(parsed.schema);
+      if (parsed.useSsl !== undefined) setUseSsl(parsed.useSsl);
+      if (parsed.sslVerify !== undefined) setSslVerify(parsed.sslVerify);
+      if (parsed.sqlitePath) setSqlitePath(parsed.sqlitePath);
+      if (!name.trim()) {
+        setName(`${ENGINE_DEFAULTS[parsed.engine]?.label || parsed.engine} (${parsed.host || 'local'})`);
+      }
+      setUriNotice(`Parsed ${ENGINE_DEFAULTS[parsed.engine]?.label || parsed.engine} URI (${parsed.host}:${parsed.port}/${parsed.database})`);
+      setErrorMessage(null);
+    } else {
+      setUriNotice('Unrecognized URI format. Supports postgresql://, mysql://, redis://, mongodb://, mssql://, sqlite://');
+    }
+  };
+
   const validateInputs = (): string | null => {
+    if (UNIMPLEMENTED_ENGINES.has(engine)) {
+      return `${ENGINE_DEFAULTS[engine].label} driver is planned and not yet implemented in this release.`;
+    }
     if (!name.trim()) return 'Connection Profile Name is required.';
     
     if (engine === 'sqlite') {
@@ -240,8 +278,8 @@ export const ConnectModal: React.FC<ConnectModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-md flex items-center justify-center p-4">
-      <div className="bg-[#1e1e2e]/95 border border-white/10 rounded-2xl shadow-2xl w-full max-w-2xl overflow-hidden flex flex-col max-h-[92vh] animate-in fade-in zoom-in duration-150">
+    <PortalModal isOpen={isOpen} onClose={onClose}>
+      <div className="bg-[#1e1e2e]/95 border border-white/10 rounded-2xl shadow-2xl w-full max-w-2xl overflow-hidden flex flex-col max-h-[92vh] animate-in fade-in zoom-in-95 duration-150">
         
         {/* Header */}
         <div className="px-6 py-4 border-b border-white/10 flex items-center justify-between bg-black/20">
@@ -286,6 +324,15 @@ export const ConnectModal: React.FC<ConnectModalProps> = ({
 
         {/* Form Body */}
         <div className="p-6 overflow-y-auto space-y-4 flex-1">
+          {UNIMPLEMENTED_ENGINES.has(engine) && (
+            <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-200 text-xs flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="flex-1">
+                <strong>Planned Engine:</strong> Native runtime driver and live metadata inspection for {ENGINE_DEFAULTS[engine].label.replace(' (Planned)', '')} are not yet implemented.
+              </div>
+            </div>
+          )}
+
           {/* Alert / Errors */}
           {errorMessage && (
             <div className="p-3 rounded-xl bg-red-500/15 border border-red-500/30 text-red-200 text-xs flex items-start gap-2.5 animate-in fade-in">
@@ -300,6 +347,40 @@ export const ConnectModal: React.FC<ConnectModalProps> = ({
               <div className="flex-1">{testSuccess}</div>
             </div>
           )}
+
+          {/* Quick Import from Connection URI */}
+          <div className="p-3 bg-white/[0.03] border border-white/10 rounded-xl space-y-2">
+            <div className="flex items-center justify-between">
+              <label className="text-xs font-medium text-gray-300 flex items-center gap-1.5">
+                <Link2 className="w-3.5 h-3.5 text-blue-400" />
+                <span>Quick Import from Connection URI</span>
+              </label>
+              <span className="text-[10px] text-gray-500 font-mono">postgres://, mysql://, redis://, mongodb://</span>
+            </div>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={uriInput}
+                onChange={(e) => handleApplyUri(e.target.value)}
+                placeholder="postgresql://user:pass@host:5432/dbname?sslmode=require"
+                className="flex-1 px-3 py-1.5 bg-black/40 border border-white/10 rounded-lg text-xs text-white placeholder-gray-500 font-mono focus:outline-none focus:ring-1 focus:ring-blue-500"
+              />
+              {uriInput && (
+                <button
+                  type="button"
+                  onClick={() => handleApplyUri('')}
+                  className="px-2 py-1 text-xs text-gray-400 hover:text-white bg-white/5 hover:bg-white/10 rounded-lg transition-colors"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+            {uriNotice && (
+              <div className="text-[11px] text-blue-300/90 font-mono px-1">
+                {uriNotice}
+              </div>
+            )}
+          </div>
 
           {/* Profile Name */}
           <div>
@@ -610,9 +691,9 @@ export const ConnectModal: React.FC<ConnectModalProps> = ({
             <div className="flex items-center gap-2">
               <Lock className="w-4 h-4 text-amber-400" />
               <div>
-                <span className="font-medium text-white block">Save Credentials on Server</span>
+                <span className="font-medium text-white block">Remember Credentials (Encrypted Vault)</span>
                 <span className="text-[11px] text-gray-400 block">
-                  Persist username & password securely in ~/.sshdesktop/database_profiles.json
+                  Store secrets in OS Keychain (Desktop) or encrypted Server Vault (Web); never saved to browser localStorage
                 </span>
               </div>
             </div>
@@ -630,7 +711,7 @@ export const ConnectModal: React.FC<ConnectModalProps> = ({
           <button
             type="button"
             onClick={handleTest}
-            disabled={isTesting || isConnecting}
+            disabled={isTesting || isConnecting || UNIMPLEMENTED_ENGINES.has(engine)}
             className="px-4 py-2 rounded-xl text-xs font-medium bg-white/10 text-white hover:bg-white/15 transition-colors flex items-center gap-2 disabled:opacity-50"
           >
             {isTesting && <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />}
@@ -667,6 +748,6 @@ export const ConnectModal: React.FC<ConnectModalProps> = ({
         </div>
 
       </div>
-    </div>
+    </PortalModal>
   );
 };

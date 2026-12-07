@@ -6,7 +6,7 @@ export interface ServerSettingsPayload {
   theme: string;
   accentColor: string;
   wallpaper: string;
-  dockPosition: 'left' | 'right' | 'bottom';
+  dockPosition: 'left' | 'right' | 'bottom' | 'top';
   autoHideDock: boolean;
   terminalFontSize: number;
   desktopIconSize: 'small' | 'medium' | 'large';
@@ -165,18 +165,28 @@ export async function loadSettingsFromServer(
 export function restoreSettingsToStore(payload: Partial<ServerSettingsPayload>): void {
   if (!payload || typeof payload !== 'object') return;
 
+  const raw = payload as any;
+  const dockPos = raw.dockPosition || raw.dock_position;
+  const autoHide = raw.autoHideDock !== undefined ? raw.autoHideDock : raw.auto_hide_dock;
+  const iconSize = raw.desktopIconSize || raw.desktop_icon_size;
+  const termFont = raw.terminalFontSize ?? raw.terminal_font_size;
+  const showHidden = raw.showHiddenFiles !== undefined ? raw.showHiddenFiles : raw.show_hidden_files;
+  const autoFull = raw.autoFullScreen !== undefined ? raw.autoFullScreen : raw.auto_full_screen;
+
   const updates: any = {};
-  if (payload.theme) updates.theme = payload.theme;
-  if (payload.accentColor) updates.accentColor = payload.accentColor;
-  if (payload.wallpaper) updates.wallpaper = payload.wallpaper;
-  if (payload.dockPosition) updates.dockPosition = payload.dockPosition;
-  if (payload.autoHideDock !== undefined) updates.autoHideDock = payload.autoHideDock;
-  if (payload.terminalFontSize) updates.terminalFontSize = payload.terminalFontSize;
-  if (payload.desktopIconSize) updates.desktopIconSize = payload.desktopIconSize;
-  if (payload.showHiddenFiles !== undefined) updates.showHiddenFiles = payload.showHiddenFiles;
-  if (payload.pollingInterval) updates.pollingInterval = payload.pollingInterval;
-  if (payload.autoFullScreen !== undefined) updates.autoFullScreen = payload.autoFullScreen;
-  if (payload.favorites) updates.favorites = payload.favorites;
+  if (raw.theme) updates.theme = raw.theme;
+  if (raw.accentColor || raw.accent_color) updates.accentColor = raw.accentColor || raw.accent_color;
+  if (raw.wallpaper) updates.wallpaper = raw.wallpaper;
+  if (dockPos && ['left', 'right', 'bottom', 'top'].includes(dockPos)) {
+    updates.dockPosition = dockPos;
+  }
+  if (autoHide !== undefined) updates.autoHideDock = Boolean(autoHide);
+  if (termFont) updates.terminalFontSize = termFont;
+  if (iconSize) updates.desktopIconSize = iconSize;
+  if (showHidden !== undefined) updates.showHiddenFiles = Boolean(showHidden);
+  if (raw.pollingInterval) updates.pollingInterval = raw.pollingInterval;
+  if (autoFull !== undefined) updates.autoFullScreen = Boolean(autoFull);
+  if (raw.favorites) updates.favorites = raw.favorites;
 
   if (Object.keys(updates).length > 0) {
     useSettingsStore.getState().updateSettings(updates);

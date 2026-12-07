@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# SSH Desktop 2.0 - Linux Package Generator
+# SSH Desktop 1.0.0 - Linux Package Generator
 # Generates: .deb (Ubuntu/Debian), .rpm (Fedora/RHEL/Rocky), and .tar.gz (Portable)
 # ==============================================================================
 
@@ -8,11 +8,11 @@ set -e
 
 APP_NAME="ssh-desktop"
 APP_TITLE="SSH Desktop"
-VERSION="2.4.0"
+VERSION="1.0.0"
 ARCH="amd64"
 RPM_ARCH="x86_64"
 DESCRIPTION="SSH Desktop macOS Edition for Linux Remote Server Administration"
-HOMEPAGE="https://github.com/sshdesktop/sshdesktop"
+HOMEPAGE="https://sshdesktop.com"
 
 OUTPUT_DIR="$(pwd)/dist-packages"
 BUILD_ROOT="$(pwd)/target/linux-packages"
@@ -40,6 +40,7 @@ mkdir -p "${TAR_DIR}/share/icons/hicolor/128x128/apps"
 cp -r dist "${TAR_DIR}/share/sshdesktop/"
 cp server.js "${TAR_DIR}/share/sshdesktop/"
 cp package.json "${TAR_DIR}/share/sshdesktop/"
+if [ -f "embedded-dist.js" ]; then cp embedded-dist.js "${TAR_DIR}/share/sshdesktop/"; else echo 'export const EMBEDDED_FILES = {};' > "${TAR_DIR}/share/sshdesktop/embedded-dist.js"; fi
 
 if [ -f "src-tauri/icons/128x128.png" ]; then
   cp src-tauri/icons/128x128.png "${TAR_DIR}/share/icons/hicolor/128x128/apps/sshdesktop.png"
@@ -130,6 +131,15 @@ EOF
 cp -r dist "${DEB_DIR}/opt/sshdesktop/"
 cp server.js "${DEB_DIR}/opt/sshdesktop/"
 cp package.json "${DEB_DIR}/opt/sshdesktop/"
+if [ -f "package-lock.json" ]; then cp package-lock.json "${DEB_DIR}/opt/sshdesktop/"; fi
+if [ -f "embedded-dist.js" ]; then cp embedded-dist.js "${DEB_DIR}/opt/sshdesktop/"; else echo 'export const EMBEDDED_FILES = {};' > "${DEB_DIR}/opt/sshdesktop/embedded-dist.js"; fi
+if command -v npm >/dev/null 2>&1; then
+  if [ -f "${DEB_DIR}/opt/sshdesktop/package-lock.json" ]; then
+    (cd "${DEB_DIR}/opt/sshdesktop" && npm ci --omit=dev --no-audit --no-fund)
+  else
+    (cd "${DEB_DIR}/opt/sshdesktop" && npm install --omit=dev --no-audit --no-fund)
+  fi
+fi
 cp "${TAR_DIR}/bin/sshdesktop" "${DEB_DIR}/usr/local/bin/sshdesktop"
 cp "${TAR_DIR}/share/applications/sshdesktop.desktop" "${DEB_DIR}/usr/share/applications/"
 if [ -f "src-tauri/icons/128x128.png" ]; then
@@ -144,12 +154,20 @@ After=network.target
 
 [Service]
 Type=simple
-User=root
-WorkingDirectory=/opt/sshdesktop
+DynamicUser=yes
+StateDirectory=sshdesktop
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/sshdesktop
 Environment=PORT=2222
 Environment=HOST=0.0.0.0
-ExecStart=/usr/bin/node /opt/sshdesktop/server.js
+Environment=BACKEND_HOST=127.0.0.1
+Environment=SSHDESKTOP_DATA_DIR=/var/lib/sshdesktop
+ExecStart=/usr/bin/node /opt/sshdesktop/server.js --data-dir /var/lib/sshdesktop
 Restart=always
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
 
 [Install]
 WantedBy=multi-user.target
@@ -166,7 +184,7 @@ fi
 if command -v ufw >/dev/null 2>&1; then
   ufw allow 2222/tcp comment 'SSH Desktop' >/dev/null 2>&1 || true
 fi
-echo "🎉 SSH Desktop v2.4.0 installed! Run 'sshdesktop' or 'systemctl start sshdesktop'"
+echo "🎉 SSH Desktop v${VERSION} installed! Run 'sshdesktop' or 'systemctl start sshdesktop'"
 EOF
 chmod 755 "${DEB_DIR}/DEBIAN/postinst"
 
@@ -230,11 +248,11 @@ cp ${DEB_DIR}/etc/systemd/system/sshdesktop.service %{buildroot}/etc/systemd/sys
 chmod +x /usr/local/bin/sshdesktop
 systemctl daemon-reload 2>/dev/null || true
 firewall-cmd --permanent --add-port=2222/tcp 2>/dev/null && firewall-cmd --reload 2>/dev/null || true
-echo "🎉 SSH Desktop v2.4.0 installed! Run 'sshdesktop' or 'systemctl start sshdesktop'"
+echo "🎉 SSH Desktop v${VERSION} installed! Run 'sshdesktop' or 'systemctl start sshdesktop'"
 
 %changelog
-* Mon Oct 19 2026 SSH Desktop Team <support@sshdesktop.app> - 2.4.0-1
-- Release v2.4.0 with Port 2222 Architecture, API Studio, and OS Hub
+* Fri Dec 04 2026 SSH Desktop Team <support@sshdesktop.com> - 1.0.0-1
+- Initial v1.0.0 production release for https://sshdesktop.com
 EOF
 
 if command -v rpmbuild >/dev/null 2>&1; then

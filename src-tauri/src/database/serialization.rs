@@ -265,12 +265,19 @@ pub fn serialize_sqlite_row(row: &sqlx::sqlite::SqliteRow) -> (Vec<ColumnMeta>, 
 }
 
 pub fn split_sql_statements(input: &str) -> Vec<String> {
+    split_sql_statements_for_engine(input, "")
+}
+
+pub fn split_sql_statements_for_engine(input: &str, engine: &str) -> Vec<String> {
+    let is_mysql = matches!(engine.to_ascii_lowercase().as_str(), "mysql" | "mariadb");
     let mut statements = Vec::new();
     let mut current_delimiter = ";".to_string();
     let mut current_stmt = String::new();
     let mut in_single_quote = false;
     let mut in_double_quote = false;
     let mut in_backtick = false;
+    let mut in_bracket_identifier = false;
+    let mut dollar_quote: Option<String> = None;
     let mut in_line_comment = false;
     let mut in_block_comment = false;
     let mut begin_end_depth: usize = 0;
@@ -282,6 +289,35 @@ pub fn split_sql_statements(input: &str) -> Vec<String> {
     while i < len {
         let ch = chars[i];
         let next_ch = if i + 1 < len { Some(chars[i + 1]) } else { None };
+
+        if let Some(tag) = dollar_quote.as_ref() {
+            if i + tag.chars().count() <= len
+                && chars[i..i + tag.chars().count()].iter().collect::<String>() == *tag
+            {
+                current_stmt.push_str(tag);
+                i += tag.chars().count();
+                dollar_quote = None;
+                continue;
+            }
+            current_stmt.push(ch);
+            i += 1;
+            continue;
+        }
+
+        // Handle SQL Server bracket-quoted identifiers.
+        if in_bracket_identifier {
+            current_stmt.push(ch);
+            if ch == ']' {
+                if next_ch == Some(']') {
+                    current_stmt.push(']');
+                    i += 2;
+                    continue;
+                }
+                in_bracket_identifier = false;
+            }
+            i += 1;
+            continue;
+        }
 
         // Handle line comment end
         if in_line_comment {
@@ -361,14 +397,18 @@ pub fn split_sql_statements(input: &str) -> Vec<String> {
         }
 
         // Start comments
-        if ch == '-' && next_ch == Some('-') && (i + 2 >= len || chars[i + 2].is_whitespace()) {
+        if ch == '-' && next_ch == Some('-')
+            && (!is_mysql || i + 2 >= len || chars[i + 2].is_whitespace())
+        {
             in_line_comment = true;
             current_stmt.push('-');
             current_stmt.push('-');
             i += 2;
             continue;
         }
-        if ch == '#' {
+        // MySQL treats any unquoted # as a line comment. Other dialects
+        // retain # operators and SQL Server temporary-table identifiers.
+        if ch == '#' && (is_mysql || next_ch.map(|n| n.is_whitespace()).unwrap_or(false)) {
             in_line_comment = true;
             current_stmt.push('#');
             i += 1;
@@ -401,23 +441,45 @@ pub fn split_sql_statements(input: &str) -> Vec<String> {
             i += 1;
             continue;
         }
+        if ch == '[' {
+            in_bracket_identifier = true;
+            current_stmt.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '$' && engine == "postgres" {
+            let mut j = i + 1;
+            while j < len && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                j += 1;
+            }
+            if j < len && chars[j] == '$' {
+                let tag: String = chars[i..=j].iter().collect();
+                current_stmt.push_str(&tag);
+                i = j + 1;
+                dollar_quote = Some(tag);
+                continue;
+            }
+        }
 
-        // Check for DELIMITER keyword
+        // Check for DELIMITER keyword (char-indexed O(1) prefix scan avoids O(N^2) allocation and UTF-8 byte/char mismatch)
         let is_at_start = current_stmt.trim().is_empty();
-        if is_at_start {
-            let remaining: String = chars[i..].iter().collect();
-            let upper = remaining.to_uppercase();
-            if upper.starts_with("DELIMITER ") || upper.starts_with("DELIMITER\t") {
-                let after_kw = &remaining["DELIMITER".len()..];
-                let trimmed_after = after_kw.trim_start();
-                let delim_token: String = trimmed_after
-                    .chars()
-                    .take_while(|c| !c.is_whitespace() && *c != '\n' && *c != '\r')
-                    .collect();
-                if !delim_token.is_empty() {
-                    current_delimiter = delim_token.clone();
-                    let skip_len = "DELIMITER".len() + (after_kw.len() - trimmed_after.len()) + delim_token.len();
-                    i += skip_len;
+        if is_at_start && i + 10 <= len {
+            let matches_kw = chars[i..i + 9]
+                .iter()
+                .zip("DELIMITER".chars())
+                .all(|(c, k)| c.to_ascii_uppercase() == k);
+            if matches_kw && (chars[i + 9] == ' ' || chars[i + 9] == '\t') {
+                let mut k = i + 9;
+                while k < len && (chars[k] == ' ' || chars[k] == '\t') {
+                    k += 1;
+                }
+                let start_tok = k;
+                while k < len && !chars[k].is_whitespace() && chars[k] != '\n' && chars[k] != '\r' {
+                    k += 1;
+                }
+                if k > start_tok {
+                    current_delimiter = chars[start_tok..k].iter().collect();
+                    i = k;
                     while i < len && (chars[i] == ' ' || chars[i] == '\t' || chars[i] == '\r') {
                         i += 1;
                     }
@@ -488,4 +550,45 @@ pub fn split_sql_statements(input: &str) -> Vec<String> {
     }
 
     statements
+}
+
+#[cfg(test)]
+mod dialect_splitter_tests {
+    use super::split_sql_statements_for_engine;
+
+    #[test]
+    fn postgres_json_hash_operators_are_not_comments() {
+        let statements = split_sql_statements_for_engine(
+            "SELECT payload #> '{items}' FROM docs; SELECT 2;",
+            "postgres",
+        );
+        assert_eq!(statements.len(), 2);
+    }
+
+    #[test]
+    fn sql_server_temp_table_names_are_not_comments() {
+        let statements = split_sql_statements_for_engine(
+            "CREATE TABLE #temp (id INT); SELECT * FROM #temp;",
+            "mssql",
+        );
+        assert_eq!(statements.len(), 2);
+    }
+
+    #[test]
+    fn mysql_hash_comments_work_without_a_space() {
+        let statements = split_sql_statements_for_engine(
+            "SELECT 1;#comment without leading space\nSELECT 2;",
+            "mysql",
+        );
+        assert_eq!(statements.len(), 2);
+    }
+
+    #[test]
+    fn postgres_dollar_quoted_semicolons_do_not_split() {
+        let statements = split_sql_statements_for_engine(
+            "DO $$ BEGIN PERFORM 1; PERFORM 2; END $$; SELECT 3;",
+            "postgres",
+        );
+        assert_eq!(statements.len(), 2);
+    }
 }

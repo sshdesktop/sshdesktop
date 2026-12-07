@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Folder, FileText, Edit3, Terminal, AlertTriangle, RefreshCw, X, CheckCircle, ShieldAlert } from 'lucide-react';
 import { sftpMkdir, sftpWriteTextFile, sftpRename } from '../../../lib/tauri-bridge';
 import { RemoteFile } from '../types';
+import { PortalModal } from '../../../components/PortalModal';
 
 interface NewFolderModalProps {
   isOpen: boolean;
@@ -44,7 +45,7 @@ export const NewFolderModal: React.FC<NewFolderModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-6 animate-in fade-in duration-150">
+    <PortalModal isOpen={isOpen} onClose={onClose}>
       <form onSubmit={handleSubmit} className="bg-[#1e1e2e] border border-white/10 rounded-3xl w-full max-w-sm p-6 space-y-4 shadow-2xl">
         <h3 className="font-bold text-base text-white flex items-center space-x-2">
           <Folder className="w-5 h-5 text-blue-400" />
@@ -85,7 +86,7 @@ export const NewFolderModal: React.FC<NewFolderModalProps> = ({
           </button>
         </div>
       </form>
-    </div>
+    </PortalModal>
   );
 };
 
@@ -130,7 +131,7 @@ export const NewFileModal: React.FC<NewFileModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-6 animate-in fade-in duration-150">
+    <PortalModal isOpen={isOpen} onClose={onClose}>
       <form onSubmit={handleSubmit} className="bg-[#1e1e2e] border border-white/10 rounded-3xl w-full max-w-sm p-6 space-y-4 shadow-2xl">
         <h3 className="font-bold text-base text-white flex items-center space-x-2">
           <FileText className="w-5 h-5 text-emerald-400" />
@@ -171,7 +172,7 @@ export const NewFileModal: React.FC<NewFileModalProps> = ({
           </button>
         </div>
       </form>
-    </div>
+    </PortalModal>
   );
 };
 
@@ -197,7 +198,8 @@ export const RenameModal: React.FC<RenameModalProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   React.useEffect(() => {
-    setNewName(target);
+    const base = target.includes('/') ? target.split('/').filter(Boolean).pop() || target : target;
+    setNewName(base);
     setError(null);
   }, [target, isOpen]);
 
@@ -206,14 +208,16 @@ export const RenameModal: React.FC<RenameModalProps> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = newName.trim();
-    if (!trimmed || trimmed === target) {
+    const baseTarget = target.includes('/') ? target.split('/').filter(Boolean).pop() || target : target;
+    if (!trimmed || trimmed === baseTarget) {
       onClose();
       return;
     }
     setIsSubmitting(true);
     setError(null);
-    const oldPath = currentPath === '/' ? `/${target}` : `${currentPath}/${target}`;
-    const newPath = currentPath === '/' ? `/${trimmed}` : `${currentPath}/${trimmed}`;
+    const oldPath = target.startsWith('/') ? target : (currentPath === '/' ? `/${target}` : `${currentPath}/${target}`);
+    const parentDir = target.startsWith('/') ? (target.substring(0, target.lastIndexOf('/')) || '/') : currentPath;
+    const newPath = parentDir === '/' ? `/${trimmed}` : `${parentDir}/${trimmed}`;
     try {
       await sftpRename(activeConnId, oldPath, newPath);
       onSuccess(trimmed);
@@ -226,7 +230,7 @@ export const RenameModal: React.FC<RenameModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-6 animate-in fade-in duration-150">
+    <PortalModal isOpen={isOpen} onClose={onClose}>
       <form onSubmit={handleSubmit} className="bg-[#1e1e2e] border border-white/10 rounded-3xl w-full max-w-sm p-6 space-y-4 shadow-2xl">
         <h3 className="font-bold text-base text-white flex items-center space-x-2">
           <Edit3 className="w-5 h-5 text-purple-400" />
@@ -266,7 +270,7 @@ export const RenameModal: React.FC<RenameModalProps> = ({
           </button>
         </div>
       </form>
-    </div>
+    </PortalModal>
   );
 };
 
@@ -283,7 +287,7 @@ export const ScriptOutputModal: React.FC<ScriptOutputModalProps> = ({ modal, onC
   if (!modal) return null;
 
   return (
-    <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-6 animate-in fade-in duration-150">
+    <PortalModal isOpen={!!modal} onClose={onClose}>
       <div className="bg-[#1e1e2e] border border-white/10 rounded-3xl w-full max-w-2xl max-h-[80vh] flex flex-col shadow-2xl overflow-hidden">
         <div className="p-4 border-b border-white/10 flex items-center justify-between bg-black/20">
           <div className="flex items-center space-x-2">
@@ -317,7 +321,7 @@ export const ScriptOutputModal: React.FC<ScriptOutputModalProps> = ({ modal, onC
           </button>
         </div>
       </div>
-    </div>
+    </PortalModal>
   );
 };
 
@@ -330,7 +334,7 @@ export const PermissionAlertModal: React.FC<PermissionAlertModalProps> = ({ mess
   if (!message) return null;
 
   return (
-    <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-6 animate-in fade-in duration-150">
+    <PortalModal isOpen={!!message} onClose={onClose}>
       <div className="bg-[#1e1e2e] border border-white/10 rounded-3xl w-full max-w-md p-6 space-y-4 shadow-2xl">
         <div className="flex items-center space-x-3 text-amber-400">
           <ShieldAlert className="w-6 h-6" />
@@ -346,6 +350,6 @@ export const PermissionAlertModal: React.FC<PermissionAlertModalProps> = ({ mess
           </button>
         </div>
       </div>
-    </div>
+    </PortalModal>
   );
 };

@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useMemo } from 'react';
 import { Rnd } from 'react-rnd';
 import { useWindowStore, useSettingsStore } from '../lib/store';
+import { appConfirm } from '../lib/app-dialog';
 import { WindowState } from '../lib/types';
 import { useApiStore } from '../apps/api/apiStore';
 import { motion, AnimatePresence } from 'framer-motion';
@@ -8,21 +9,48 @@ import {
   RefreshCw, Maximize2, Minimize2, SplitSquareVertical, 
   LayoutGrid, Columns, Monitor, X
 } from 'lucide-react';
+import {
+  calculateUsableDesktopArea,
+  calculateAeroSnapLayout,
+  clampWindowCoordinates
+} from './window-layout-utils';
+import { WindowContext } from './WindowContext';
 
-export default function Window({ window: win, children }: { window: WindowState; children: React.ReactNode }) {
+export default function Window({
+  window: win,
+  isServerActive = true,
+  children,
+}: {
+  window: WindowState;
+  isServerActive?: boolean;
+  children: React.ReactNode;
+}) {
   const { 
     focusWindow, closeWindow, minimizeWindow, maximizeWindow, 
     snapWindow, toggleFullscreen, updatePosition, updateSize, bringToFront,
     restoreToNormal
   } = useWindowStore();
   const launchingAppId = useWindowStore((state) => state.launchingAppId);
-  const { theme, autoHideDock } = useSettingsStore();
+  const { theme, autoHideDock, dockPosition } = useSettingsStore();
   const isLight = theme === 'light';
 
   const [controlsHovered, setControlsHovered] = useState(false);
   const [showSnapMenu, setShowSnapMenu] = useState(false);
   const snapMenuTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dragStartPos = useRef<{ x: number; y: number } | null>(null);
+  const rndRef = useRef<Rnd | null>(null);
+
+  // Modal portal container for window-scoped dialogs
+  const [modalContainer, setModalContainer] = useState<HTMLDivElement | null>(null);
+
+  const windowContextValue = useMemo(() => ({
+    windowId: win.id,
+    appId: win.appId,
+    isFocused: Boolean(win.focused),
+    modalContainer,
+    focusWindow: () => focusWindow(win.id),
+    bringToFront: () => bringToFront(win.id),
+  }), [win.id, win.appId, win.focused, modalContainer, focusWindow, bringToFront]);
 
   // Viewport tracking for precise pixel math
   const [viewport, setViewport] = useState({
@@ -30,19 +58,38 @@ export default function Window({ window: win, children }: { window: WindowState;
     h: typeof window !== 'undefined' ? window.innerHeight : 800,
   });
 
-  useEffect(() => {
-    const handleResize = () => {
-      setViewport({ w: window.innerWidth, h: window.innerHeight });
-    };
-    window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
-  }, []);
-
   const isBusy = launchingAppId === win.appId;
   const isFullScreen = !!win.fullscreen;
   const isMaximized = !!win.maximized || win.snapState === 'maximize';
   const isSnapped = !!win.snapState && win.snapState !== 'none';
   const isFixedLayout = isFullScreen || isMaximized || isSnapped;
+
+  // Viewport resize tracking and off-screen window reclamation
+  useEffect(() => {
+    const handleResize = () => {
+      const newVp = { w: window.innerWidth, h: window.innerHeight };
+      setViewport(newVp);
+      if (!isFixedLayout && !win.minimized) {
+        const usableArea = calculateUsableDesktopArea(newVp, { autoHideDock, dockPosition });
+        const { x: clampedX, y: clampedY } = clampWindowCoordinates(win.x, win.y, win.width, win.height, usableArea);
+        if (clampedX !== win.x || clampedY !== win.y) {
+          updatePosition(win.id, clampedX, clampedY);
+        }
+      }
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, [isFixedLayout, win.minimized, win.x, win.y, win.width, win.height, autoHideDock, dockPosition, win.id, updatePosition]);
+
+  // Re-clamp floating window coordinates whenever dock position or auto-hide changes
+  useEffect(() => {
+    if (isFixedLayout || win.minimized) return;
+    const usableArea = calculateUsableDesktopArea(viewport, { autoHideDock, dockPosition });
+    const { x: clampedX, y: clampedY } = clampWindowCoordinates(win.x, win.y, win.width, win.height, usableArea);
+    if (clampedX !== win.x || clampedY !== win.y) {
+      updatePosition(win.id, clampedX, clampedY);
+    }
+  }, [dockPosition, autoHideDock]);
 
   // Listen for Escape to exit full screen
   useEffect(() => {
@@ -56,14 +103,10 @@ export default function Window({ window: win, children }: { window: WindowState;
     return () => window.removeEventListener('keydown', handleWindowKeyDown);
   }, [win.focused, isFullScreen, win.id, toggleFullscreen]);
 
-  // Exact desktop boundary geometry:
-  // Top Taskbar is 32px height.
-  // When Dock is auto-hidden, application layout expands to full bottom edge (0px dock reservation)
-  const topBarH = 32;
-  const bottomDockH = autoHideDock ? 0 : 76;
-  const usableH = Math.max(200, viewport.h - topBarH - bottomDockH);
-  const halfW = Math.floor(viewport.w / 2);
-  const halfH = Math.floor(usableH / 2);
+  // Exact desktop boundary geometry using layout engine
+  const usableArea = calculateUsableDesktopArea(viewport, { autoHideDock, dockPosition });
+  const topBarH = usableArea.top;
+  const usableH = usableArea.height;
 
   let currentSize = { width: win.width, height: win.height };
   let currentPos = { x: win.x, y: win.y };
@@ -71,30 +114,45 @@ export default function Window({ window: win, children }: { window: WindowState;
   if (isFullScreen) {
     currentSize = { width: viewport.w, height: viewport.h };
     currentPos = { x: 0, y: 0 };
-  } else if (win.snapState === 'left') {
-    currentSize = { width: halfW, height: usableH };
-    currentPos = { x: 0, y: topBarH };
-  } else if (win.snapState === 'right') {
-    currentSize = { width: viewport.w - halfW, height: usableH };
-    currentPos = { x: halfW, y: topBarH };
-  } else if (win.snapState === 'top-left') {
-    currentSize = { width: halfW, height: halfH };
-    currentPos = { x: 0, y: topBarH };
-  } else if (win.snapState === 'top-right') {
-    currentSize = { width: viewport.w - halfW, height: halfH };
-    currentPos = { x: halfW, y: topBarH };
-  } else if (win.snapState === 'bottom-left') {
-    currentSize = { width: halfW, height: usableH - halfH };
-    currentPos = { x: 0, y: topBarH + halfH };
-  } else if (win.snapState === 'bottom-right') {
-    currentSize = { width: viewport.w - halfW, height: usableH - halfH };
-    currentPos = { x: halfW, y: topBarH + halfH };
+  } else if (win.snapState && win.snapState !== 'none') {
+    const snapBounds = calculateAeroSnapLayout(win.snapState, usableArea);
+    currentSize = { width: snapBounds.width, height: snapBounds.height };
+    currentPos = { x: snapBounds.x, y: snapBounds.y };
   } else if (isMaximized) {
-    currentSize = { width: viewport.w, height: usableH };
-    currentPos = { x: 0, y: topBarH };
+    const maxBounds = calculateAeroSnapLayout('maximize', usableArea);
+    currentSize = { width: maxBounds.width, height: maxBounds.height };
+    currentPos = { x: maxBounds.x, y: maxBounds.y };
   }
 
+  // Prevent react-rnd offsetFromParent drift (e.g. if mounted while hidden via display:none
+  // or minimized, or when toggling maximize/fullscreen across viewport/dock updates).
+  useLayoutEffect(() => {
+    if (!isServerActive || win.minimized || !rndRef.current) return;
+    const rndAny = rndRef.current as any;
+    rndAny.offsetFromParent = { left: 0, top: 0 };
+    rndRef.current.updatePosition(currentPos);
+    rndRef.current.updateSize(currentSize);
+  }, [
+    isServerActive,
+    win.minimized,
+    isFullScreen,
+    isMaximized,
+    win.snapState,
+    currentPos.x,
+    currentPos.y,
+    currentSize.width,
+    currentSize.height,
+  ]);
+
   const [snapPreview, setSnapPreview] = useState<'none' | 'maximize' | 'left' | 'right' | 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right'>('none');
+
+  useEffect(() => {
+    return () => {
+      if (snapMenuTimeoutRef.current) {
+        clearTimeout(snapMenuTimeoutRef.current);
+      }
+    };
+  }, []);
 
   const handleGreenButtonHoverEnter = () => {
     if (snapMenuTimeoutRef.current) clearTimeout(snapMenuTimeoutRef.current);
@@ -110,31 +168,25 @@ export default function Window({ window: win, children }: { window: WindowState;
     }, 350);
   };
 
+  const previewBounds = snapPreview !== 'none' ? calculateAeroSnapLayout(snapPreview, usableArea) : null;
+
   return (
     <>
       {/* Windows-style Aero Snap Preview Box on Screen Edges */}
-      {snapPreview !== 'none' && (
+      {previewBounds && (
         <div 
           className="fixed pointer-events-none z-[99990] bg-blue-500/25 border-2 border-blue-400 rounded-2xl shadow-[0_0_40px_rgba(59,130,246,0.3)] transition-all duration-100"
-          style={
-            snapPreview === 'maximize'
-              ? { top: topBarH, left: 0, width: viewport.w, height: usableH }
-              : snapPreview === 'left'
-              ? { top: topBarH, left: 0, width: halfW, height: usableH }
-              : snapPreview === 'right'
-              ? { top: topBarH, left: halfW, width: viewport.w - halfW, height: usableH }
-              : snapPreview === 'top-left'
-              ? { top: topBarH, left: 0, width: halfW, height: halfH }
-              : snapPreview === 'top-right'
-              ? { top: topBarH, left: halfW, width: viewport.w - halfW, height: halfH }
-              : snapPreview === 'bottom-left'
-              ? { top: topBarH + halfH, left: 0, width: halfW, height: usableH - halfH }
-              : { top: topBarH + halfH, left: halfW, width: viewport.w - halfW, height: usableH - halfH }
-          }
+          style={{
+            top: previewBounds.y,
+            left: previewBounds.x,
+            width: previewBounds.width,
+            height: previewBounds.height,
+          }}
         />
       )}
 
       <Rnd
+        ref={rndRef}
         data-window="true"
         size={currentSize}
         position={currentPos}
@@ -158,8 +210,8 @@ export default function Window({ window: win, children }: { window: WindowState;
             const dist = Math.hypot(mouseX - startX, mouseY - startY);
             if (dist > 10) {
               const restoredWidth = win.width || 850;
-              const newX = mouseX - Math.floor(restoredWidth / 2);
-              const newY = Math.max(topBarH, mouseY - 15);
+              const newX = Math.round(mouseX - Math.floor(restoredWidth / 2));
+              const newY = Math.round(Math.max(topBarH, mouseY - 15));
               restoreToNormal(win.id, newX, newY);
             }
             return;
@@ -238,6 +290,9 @@ export default function Window({ window: win, children }: { window: WindowState;
         }}
         className={`absolute window-shell select-none ${win.minimized ? 'pointer-events-none' : 'pointer-events-auto'}`}
         style={{ 
+          top: 0,
+          left: 0,
+          margin: 0,
           zIndex: isFullScreen ? 1000001 : Math.max(win.zIndex || 100, 100),
           display: win.minimized ? 'none' : 'block'
         }}
@@ -250,8 +305,13 @@ export default function Window({ window: win, children }: { window: WindowState;
           animate={{ opacity: 1, scale: 1 }}
           exit={{ opacity: 0, scale: 0.96 }}
           transition={{ duration: 0.15, ease: 'easeOut' }}
-          className={`window-inner-frame w-full h-full flex flex-col min-w-0 min-h-0 backdrop-blur-3xl overflow-hidden transition-all duration-200 border ${
-            isFullScreen ? 'rounded-none border-none' : 'rounded-2xl'
+          style={{ transform: 'translate3d(0, 0, 0)' }}
+          className={`window-inner-frame relative w-full h-full flex flex-col min-w-0 min-h-0 backdrop-blur-3xl overflow-hidden transition-all duration-200 border ${
+            isFullScreen
+              ? 'rounded-none border-none'
+              : isMaximized
+              ? 'rounded-none border-x-0 border-b-0'
+              : 'rounded-2xl'
           } ${
             isLight
               ? win.focused
@@ -267,6 +327,8 @@ export default function Window({ window: win, children }: { window: WindowState;
             onDoubleClick={() => {
               if (win.fullscreen) {
                 toggleFullscreen(win.id);
+              } else if (isMaximized || isSnapped) {
+                restoreToNormal(win.id, win.x, win.y);
               } else {
                 maximizeWindow(win.id);
               }
@@ -289,13 +351,14 @@ export default function Window({ window: win, children }: { window: WindowState;
               type="button"
               onMouseDown={(e) => e.stopPropagation()}
               onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => { 
+              onClick={async (e) => { 
                 e.stopPropagation(); 
                 if (win.appId === 'api') {
                   const dirtyTabs = useApiStore.getState().tabs.filter(t => t.isDirty);
                   if (dirtyTabs.length > 0) {
-                    const ok = window.confirm(
-                      `API Studio has ${dirtyTabs.length} unsaved request tab(s).\n\nAre you sure you want to close API Studio and discard unsaved changes?`
+                    const ok = await appConfirm(
+                      `API Studio has ${dirtyTabs.length} unsaved request tab(s).\n\nAre you sure you want to close API Studio and discard unsaved changes?`,
+                      { title: 'Close API Studio', confirmText: 'Discard & Close', variant: 'warning' }
                     );
                     if (!ok) return;
                   }
@@ -476,6 +539,31 @@ export default function Window({ window: win, children }: { window: WindowState;
                         <span className="text-[10px] text-gray-400 font-mono">F11</span>
                       </button>
                     </div>
+
+                    {/* 4. Desktop-Wide Tiling & Cascading */}
+                    <div className="pt-1 border-t border-white/10 space-y-1">
+                      <div className="text-[10px] font-semibold text-gray-400 uppercase tracking-wider px-1">
+                        Arrange All Windows
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5 p-1 bg-black/30 rounded-xl border border-white/5">
+                        <button
+                          onClick={() => { useWindowStore.getState().tileWindowsGrid(); setShowSnapMenu(false); }}
+                          className="h-8 rounded-lg bg-white/5 hover:bg-emerald-600/50 border border-white/10 hover:border-emerald-400 flex items-center justify-center space-x-1.5 text-[9px] text-gray-300 hover:text-white transition-all cursor-pointer"
+                          title="Tile all open windows into a 2D grid matrix"
+                        >
+                          <LayoutGrid className="w-3 h-3 text-emerald-400" />
+                          <span>Tile Grid</span>
+                        </button>
+                        <button
+                          onClick={() => { useWindowStore.getState().cascadeWindows(); setShowSnapMenu(false); }}
+                          className="h-8 rounded-lg bg-white/5 hover:bg-amber-600/50 border border-white/10 hover:border-amber-400 flex items-center justify-center space-x-1.5 text-[9px] text-gray-300 hover:text-white transition-all cursor-pointer"
+                          title="Cascade all windows diagonally across desktop"
+                        >
+                          <SplitSquareVertical className="w-3 h-3 text-amber-400" />
+                          <span>Cascade</span>
+                        </button>
+                      </div>
+                    </div>
                   </motion.div>
                 )}
               </AnimatePresence>
@@ -519,8 +607,17 @@ export default function Window({ window: win, children }: { window: WindowState;
         <div className={`window-content-canvas flex-1 min-w-0 min-h-0 overflow-auto relative ${
           isLight ? 'bg-white text-slate-900' : 'bg-[#181825]/90 text-gray-200'
         }`}>
-          {children}
+          <WindowContext.Provider value={windowContextValue}>
+            {children}
+          </WindowContext.Provider>
         </div>
+
+        {/* Modal Portal Container for Window-Scoped Popups / Dialogs */}
+        <div 
+          ref={setModalContainer}
+          data-window-id={win.id}
+          className="window-modal-portal-slot absolute top-10 inset-x-0 bottom-0 pointer-events-none z-50 overflow-hidden rounded-b-[inherit]"
+        />
       </motion.div>
       </Rnd>
     </>

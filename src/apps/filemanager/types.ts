@@ -8,6 +8,7 @@ export interface RemoteFile {
   modified: string;
   extension?: string;
   tag?: string;
+  fullPath?: string;
 }
 
 export interface ClipboardState {
@@ -54,12 +55,26 @@ export const MACOS_TAGS: TagInfo[] = [
   { id: 'gray', name: 'Gray', color: '#8e8e93' },
 ];
 
+export interface TransferQueueItem {
+  id: string;
+  name: string;
+  size?: number | string;
+  bytesTransferred?: number;
+  status: 'pending' | 'transferring' | 'completed' | 'error' | 'cancelled';
+  error?: string;
+  progressPercent?: number;
+}
+
 export interface TransferState {
   isOpen: boolean;
   type: 'move' | 'copy' | 'upload' | 'download';
   title: string;
   items: string[];
   currentItemName: string;
+  currentItemIndex?: number;
+  currentFileBytes?: number;
+  currentFileTotalBytes?: number;
+  currentFilePercent?: number;
   sourcePath: string;
   destPath: string;
   currentCount: number;
@@ -67,8 +82,34 @@ export interface TransferState {
   progressPercent: number;
   bytesTransferred?: number;
   totalBytes?: number;
+  speedBytesPerSec?: number;
+  etaSeconds?: number;
+  startTime?: number;
+  queue?: TransferQueueItem[];
   status: 'running' | 'completed' | 'error' | 'cancelled';
   errorMessage?: string;
+}
+
+export function formatSpeed(bytesPerSec?: number): string {
+  if (!bytesPerSec || isNaN(bytesPerSec) || bytesPerSec <= 0) return '0 B/s';
+  const k = 1024;
+  const sizes = ['B/s', 'KB/s', 'MB/s', 'GB/s'];
+  const i = Math.floor(Math.log(bytesPerSec) / Math.log(k));
+  const safeI = Math.min(Math.max(i, 0), sizes.length - 1);
+  return parseFloat((bytesPerSec / Math.pow(k, safeI)).toFixed(1)) + ' ' + sizes[safeI];
+}
+
+export function formatEta(seconds?: number): string {
+  if (seconds === undefined || isNaN(seconds) || seconds < 0 || !isFinite(seconds)) return '--';
+  if (seconds === 0) return '0s';
+  const s = Math.round(seconds);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const remSec = s % 60;
+  if (m < 60) return `${m}m ${remSec}s`;
+  const h = Math.floor(m / 60);
+  const remMin = m % 60;
+  return `${h}h ${remMin}m`;
 }
 
 export function isMediaFile(file?: RemoteFile | null): boolean {
@@ -77,12 +118,22 @@ export function isMediaFile(file?: RemoteFile | null): boolean {
   return ['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'ico', 'bmp', 'tiff', 'mp4', 'webm', 'ogg', 'mov', 'avi', 'mkv', 'mp3', 'wav', 'flac', 'aac', 'm4a', 'pdf'].includes(ext);
 }
 
-export function formatRawBytes(bytes: number): string {
-  if (!bytes || isNaN(bytes) || bytes === 0) return '0 B';
+export function formatRawBytes(bytes?: number | string): string {
+  if (bytes === undefined || bytes === null || bytes === '') return '0 B';
+  if (typeof bytes === 'string') {
+    const parsed = parseFloat(bytes);
+    if (!isNaN(parsed) && !/[a-zA-Z]/.test(bytes)) {
+      bytes = parsed;
+    } else {
+      return bytes;
+    }
+  }
+  if (!bytes || isNaN(bytes) || bytes <= 0) return '0 B';
   const k = 1024;
   const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
   const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
+  const safeI = Math.min(Math.max(i, 0), sizes.length - 1);
+  return parseFloat((bytes / Math.pow(k, safeI)).toFixed(1)) + ' ' + sizes[safeI];
 }
 
 export function getFileKind(file: RemoteFile): string {

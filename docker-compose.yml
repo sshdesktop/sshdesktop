@@ -1,0 +1,32 @@
+services:
+  sshdesktop:
+    image: sshdesktop/sshdesktop:latest
+    container_name: sshdesktop
+    restart: unless-stopped
+    ports:
+      - "2222:2222"
+    environment:
+      HOST: "0.0.0.0"
+      FRONTEND_PORT: "2222"
+      BACKEND_HOST: "127.0.0.1"
+      BACKEND_PORT: "2020"
+      SSHDESKTOP_DATA_DIR: "/var/lib/sshdesktop"
+    volumes:
+      - sshdesktop_data:/var/lib/sshdesktop
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "/usr/bin/sshdesktop-server", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  sshdesktop_data:
+    driver: local

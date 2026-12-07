@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { appAlert } from '../../../lib/app-dialog';
 import {
   Layers,
   Play,
@@ -291,7 +292,7 @@ export const CosmosStudio: React.FC<CosmosStudioProps> = ({ profile, onDisconnec
       await dbExecuteQuery(profile.id, q);
       loadContainerItems(selectedContainer);
     } catch (e: any) {
-      alert(`Delete Error: ${e?.message || e}`);
+      appAlert(`Delete Error: ${e?.message || e}`);
     }
   };
 
@@ -302,7 +303,7 @@ export const CosmosStudio: React.FC<CosmosStudioProps> = ({ profile, onDisconnec
       loadCosmosContainers();
       if (selectedContainer === cName) setSelectedContainer(null);
     } catch (e: any) {
-      alert(`Drop Container Error: ${e?.message || e}`);
+      appAlert(`Drop Container Error: ${e?.message || e}`);
     }
   };
 

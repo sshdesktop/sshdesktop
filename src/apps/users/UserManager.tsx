@@ -5,8 +5,9 @@ import {
   Terminal, Key, X, Check, Plus, Folder, UserCheck, ShieldAlert, 
   LogOut, Layers, AlertCircle, CheckCircle2, ChevronRight, UserX,
   Settings, ExternalLink, HardDrive, ShieldCheck, Copy, MoreHorizontal,
-  UserMinus, AlertTriangle
+  UserMinus, AlertTriangle, History
 } from 'lucide-react';
+import { UserLogsView } from './components/UserLogsView';
 import { 
   userList, groupList, userAdd, userDelete, userLock, userUnlock, sshExec,
   groupAdd, groupDelete, groupAddUser, groupRemoveUser, whoIsLoggedIn,
@@ -18,6 +19,8 @@ import { useUserPrivilege } from '../../lib/permissions';
 import PermissionAlertBanner from '../../components/PermissionAlertBanner';
 import PermissionAlertModal from '../../components/PermissionAlertModal';
 import { PortalContextMenu } from '../../components/PortalContextMenu';
+import { PortalModal } from '../../components/PortalModal';
+import { notifySuccess, notifyError } from '../../components/alert-utils';
 
 interface UserEntry {
   username: string;
@@ -55,7 +58,16 @@ const AVATAR_COLORS = [
 
 export default function UserManager() {
   const containerRef = useRef<HTMLDivElement>(null);
-  const [tab, setTab] = useState<'users' | 'groups' | 'sessions'>('users');
+  const [tab, setTab] = useState<'users' | 'groups' | 'sessions' | 'logs'>('users');
+  const [selectedLogUser, setSelectedLogUser] = useState<string | null>(null);
+
+  const handleViewUserLogs = useCallback((username?: string) => {
+    if (username) {
+      setSelectedLogUser(username);
+    }
+    setTab('logs');
+    setContextMenu(null);
+  }, []);
   const [users, setUsers] = useState<UserEntry[]>([]);
   const [groups, setGroups] = useState<GroupEntry[]>([]);
   const [sessions, setSessions] = useState<ActiveSession[]>([]);
@@ -121,7 +133,17 @@ export default function UserManager() {
   const [groupStatus, setGroupStatus] = useState<string | null>(null);
 
   // Notification Toast
-  const [notice, setNotice] = useState<{ text: string; isError: boolean } | null>(null);
+  const [notice, setNoticeRaw] = useState<{ text: string; isError: boolean } | null>(null);
+  const setNotice = useCallback((val: { text: string; isError: boolean } | null) => {
+    setNoticeRaw(val);
+    if (val) {
+      if (val.isError) {
+        notifyError(val.text, 'User Manager Error', 'Users');
+      } else {
+        notifySuccess(val.text, 'Users & Groups', 'Users');
+      }
+    }
+  }, []);
   const [restrictedAction, setRestrictedAction] = useState<string | null>(null);
 
   // Popup Window Error Alert Modal
@@ -146,7 +168,7 @@ export default function UserManager() {
   }, []);
 
   const activeConnId = useConnectionStore(s => s.activeConnectionId) || 'default';
-  const { hasSudo, isRoot, username: currentUsername } = useUserPrivilege();
+  const { hasSudo, isRoot, username: currentUsername, isSudoAuthenticated, requestSudoElevation } = useUserPrivilege();
   const { openApp } = useWindowManager();
   const { navigateFinder, runTerminalCommand } = useEditorStore();
 
@@ -379,6 +401,12 @@ export default function UserManager() {
   const handleAddUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newUser.username.trim()) return;
+    if (!isRoot && !isSudoAuthenticated) {
+      requestSudoElevation('Create User Account', () => {
+        handleAddUser(e);
+      }, 'Users & Groups');
+      return;
+    }
     setIsAddingUser(true);
     setAddUserError(null);
     try {
@@ -422,6 +450,12 @@ export default function UserManager() {
   const handleCreateGroup = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newGroupName.trim()) return;
+    if (!isRoot && !isSudoAuthenticated) {
+      requestSudoElevation('Create User Group', () => {
+        handleCreateGroup(e);
+      }, 'Users & Groups');
+      return;
+    }
     setIsAddingGroup(true);
     setAddGroupError(null);
     try {
@@ -704,8 +738,14 @@ export default function UserManager() {
       ),
       onConfirm: async () => {
         try {
+          const cleanTty = (session.tty || '').trim().replace(/^\/dev\//, '');
+          if (!/^[a-zA-Z0-9_\/-]+$/.test(cleanTty)) {
+            showErrorModal('Invalid Terminal Session', 'Session terminal device name contains invalid characters.');
+            return;
+          }
+          const sq = (s: string) => "'" + s.replace(/'/g, "'\\''") + "'";
           setConfirmModal(prev => prev ? { ...prev, isExecuting: true } : null);
-          const res = await sshExec(activeConnId, `sudo pkill -9 -t '${session.tty}' 2>&1 || sudo fuser -k '/dev/${session.tty}' 2>&1`);
+          const res = await sshExec(activeConnId, `sudo pkill -9 -t ${sq(cleanTty)} 2>&1 || sudo fuser -k ${sq(`/dev/${cleanTty}`)} 2>&1`);
           if (res.exit_code !== 0 && !res.stdout.includes('killed')) {
             throw new Error(res.stderr || res.stdout || 'Command failed to kill session process');
           }
@@ -833,6 +873,7 @@ export default function UserManager() {
             { id: 'users', label: 'Users', count: users.length, icon: Users },
             { id: 'groups', label: 'Groups', count: groups.length, icon: Layers },
             { id: 'sessions', label: 'Active Logins', count: sessions.length, icon: UserCheck },
+            { id: 'logs', label: 'User Logs', count: undefined, icon: History },
           ].map(t => {
             const isActive = tab === t.id;
             const Icon = t.icon;
@@ -846,11 +887,13 @@ export default function UserManager() {
               >
                 <Icon className={`w-3.5 h-3.5 ${isActive ? 'text-blue-400' : 'text-gray-400'}`} />
                 <span>{t.label}</span>
-                <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono transition-colors ${
-                  isActive ? 'bg-blue-500/25 text-blue-300 font-bold' : 'bg-white/5 text-gray-500'
-                }`}>
-                  {t.count}
-                </span>
+                {t.count !== undefined && (
+                  <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono transition-colors ${
+                    isActive ? 'bg-blue-500/25 text-blue-300 font-bold' : 'bg-white/5 text-gray-500'
+                  }`}>
+                    {t.count}
+                  </span>
+                )}
 
                 {/* Animated Straight Line Moving Left Right */}
                 {isActive && (
@@ -899,30 +942,34 @@ export default function UserManager() {
             </button>
           )}
 
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400" />
-            <input
-              type="text"
-              placeholder="Filter..."
-              value={search}
-              onChange={e => setSearch(e.target.value)}
-              className="bg-[#101018] border border-white/10 rounded-xl pl-8 pr-7 py-1 text-xs text-gray-200 focus:outline-none focus:border-blue-500 w-36 focus:w-48 transition-all shadow-inner"
-            />
-            {search && (
-              <button onClick={() => setSearch('')} className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-500 hover:text-white p-0.5 cursor-pointer">
-                <X className="w-3 h-3" />
-              </button>
-            )}
-          </div>
+          {tab !== 'logs' && (
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400" />
+              <input
+                type="text"
+                placeholder="Filter..."
+                value={search}
+                onChange={e => setSearch(e.target.value)}
+                className="bg-[#101018] border border-white/10 rounded-xl pl-8 pr-7 py-1 text-xs text-gray-200 focus:outline-none focus:border-blue-500 w-36 focus:w-48 transition-all shadow-inner"
+              />
+              {search && (
+                <button onClick={() => setSearch('')} className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-500 hover:text-white p-0.5 cursor-pointer">
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+          )}
 
-          <button
-            onClick={loadData}
-            disabled={loading}
-            className="p-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-xl text-gray-300 hover:text-white transition-all active:scale-95 disabled:opacity-50 cursor-pointer"
-            title="Refresh Users & Groups"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-blue-400' : ''}`} />
-          </button>
+          {tab !== 'logs' && (
+            <button
+              onClick={loadData}
+              disabled={loading}
+              className="p-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-xl text-gray-300 hover:text-white transition-all active:scale-95 disabled:opacity-50 cursor-pointer"
+              title="Refresh Users & Groups"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-blue-400' : ''}`} />
+            </button>
+          )}
         </div>
       </div>
 
@@ -1035,12 +1082,20 @@ export default function UserManager() {
 
                     <div className="flex items-center space-x-2">
                       <button
+                        onClick={() => handleViewUserLogs(selectedUserObj.username)}
+                        className="px-3 py-1.5 bg-purple-500/15 hover:bg-purple-500/25 border border-purple-500/30 text-purple-200 rounded-xl text-xs font-semibold shadow-sm transition-all active:scale-95 flex items-center space-x-1.5 cursor-pointer"
+                        title="View authentication and activity audit logs for this user"
+                      >
+                        <History className="w-3.5 h-3.5 text-purple-300" />
+                        <span>View Logs</span>
+                      </button>
+                      <button
                         onClick={() => {
                           setPasswordModalUser(selectedUserObj.username);
                           setNewPassword('');
                           setPasswordStatus(null);
                         }}
-                        className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-semibold shadow-md transition-all active:scale-95 flex items-center space-x-1.5"
+                        className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-semibold shadow-md transition-all active:scale-95 flex items-center space-x-1.5 cursor-pointer"
                       >
                         <Key className="w-3.5 h-3.5" />
                         <span>Change Password</span>
@@ -1359,11 +1414,21 @@ export default function UserManager() {
             </table>
           </div>
         )}
+
+        {/* 4. USER LOGS & AUDIT TRAIL TAB */}
+        {tab === 'logs' && (
+          <UserLogsView
+            connId={activeConnId}
+            initialSelectedUser={selectedLogUser}
+            onClearInitialUser={() => setSelectedLogUser(null)}
+            availableUsers={users.map(u => u.username)}
+          />
+        )}
       </div>
 
       {/* Add User Modal */}
       {showAddModal && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-150">
+        <PortalModal isOpen={showAddModal} onClose={() => setShowAddModal(false)}>
           <form onSubmit={handleAddUser} className="bg-[#181a2c] border border-white/15 rounded-3xl w-full max-w-md p-6 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between pb-2 border-b border-white/10">
               <h3 className="font-bold text-base text-white">Create New Remote User</h3>
@@ -1447,12 +1512,12 @@ export default function UserManager() {
               </button>
             </div>
           </form>
-        </div>
+        </PortalModal>
       )}
 
       {/* Add Group Modal */}
       {showAddGroupModal && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-150">
+        <PortalModal isOpen={showAddGroupModal} onClose={() => { setShowAddGroupModal(false); setAddGroupError(null); }}>
           <form onSubmit={handleCreateGroup} className="bg-[#181a2c] border border-white/15 rounded-3xl w-full max-w-sm p-6 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between pb-2 border-b border-white/10">
               <h3 className="font-bold text-base text-white">Create New Group</h3>
@@ -1499,12 +1564,12 @@ export default function UserManager() {
               </button>
             </div>
           </form>
-        </div>
+        </PortalModal>
       )}
 
       {/* Set Password Modal */}
       {passwordModalUser && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-150">
+        <PortalModal isOpen={!!passwordModalUser} onClose={() => setPasswordModalUser(null)}>
           <form onSubmit={handleSetPassword} className="bg-[#181a2c] border border-white/15 rounded-3xl w-full max-w-sm p-6 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between pb-2 border-b border-white/10">
               <div className="flex items-center space-x-2 text-white font-bold text-sm">
@@ -1562,12 +1627,12 @@ export default function UserManager() {
               </button>
             </div>
           </form>
-        </div>
+        </PortalModal>
       )}
 
       {/* Manage Groups Modal */}
       {groupModalUser && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-150">
+        <PortalModal isOpen={!!groupModalUser} onClose={() => setGroupModalUser(null)}>
           <div className="bg-[#181a2c] border border-white/15 rounded-3xl w-full max-w-md p-6 space-y-4 shadow-2xl flex flex-col max-h-[85vh]">
             <div className="flex items-center justify-between pb-2 border-b border-white/10">
               <div className="flex items-center space-x-2 text-white font-bold text-sm">
@@ -1661,12 +1726,16 @@ export default function UserManager() {
               </button>
             </div>
           </div>
-        </div>
+        </PortalModal>
       )}
 
       {/* Edit Group Modal (Add / Remove Users) */}
       {editGroupModal && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-md z-50 flex items-center justify-center p-6 animate-in fade-in duration-150">
+        <PortalModal isOpen={!!editGroupModal} onClose={() => {
+          setEditGroupModal(null);
+          setEditGroupError(null);
+          setSelectedUserToAdd('');
+        }}>
           <div className="bg-[#181a2c] border border-white/15 rounded-3xl w-full max-w-lg p-6 space-y-4 shadow-2xl flex flex-col max-h-[85vh]">
             <div className="flex items-center justify-between pb-3 border-b border-white/10">
               <div className="flex items-center space-x-2.5">
@@ -1792,7 +1861,7 @@ export default function UserManager() {
               </button>
             </div>
           </div>
-        </div>
+        </PortalModal>
       )}
 
       {/* Clamped Portal Context Menu */}
@@ -1853,6 +1922,13 @@ export default function UserManager() {
                 >
                   {contextMenu.data.isLocked ? <Unlock className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
                   <span>{contextMenu.data.isLocked ? 'Unlock Account' : 'Lock Account'}</span>
+                </button>
+                <button
+                  onClick={() => handleViewUserLogs(contextMenu.data.username)}
+                  className="w-full flex items-center space-x-2 px-2.5 py-1.5 hover:bg-purple-600 hover:text-white rounded-xl transition-colors text-left"
+                >
+                  <History className="w-3.5 h-3.5 text-purple-300" />
+                  <span>View Activity Logs</span>
                 </button>
               </div>
               <div className="py-1">
@@ -2005,7 +2081,7 @@ export default function UserManager() {
 
       {/* Confirmation Alert Modal (Delete User, Delete Group, and Kick Session) */}
       {confirmModal && confirmModal.isOpen && (
-        <div className="fixed inset-0 bg-black/65 backdrop-blur-md z-50 flex items-center justify-center p-4 animate-in fade-in duration-150">
+        <PortalModal isOpen={confirmModal.isOpen} onClose={() => setConfirmModal(null)}>
           <div className="bg-[#181a2c] border border-white/15 rounded-3xl w-full max-w-md p-6 space-y-4 shadow-2xl animate-in zoom-in-95 duration-150">
             {/* Header */}
             <div className="flex items-center justify-between pb-3 border-b border-white/10">
@@ -2062,7 +2138,7 @@ export default function UserManager() {
               </button>
             </div>
           </div>
-        </div>
+        </PortalModal>
       )}
 
       {/* Permission Denied Alert Modal */}

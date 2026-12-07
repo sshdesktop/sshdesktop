@@ -1,9 +1,10 @@
+use futures::TryStreamExt;
 use std::time::Instant;
 use super::types::{
     ActiveDatabaseSession, BatchStatementResult, ColumnMeta, DatabaseConnectionConfig,
     DatabaseObject, DriverInstance, QueryResult, ServerCapabilities, urlencoding,
 };
-use super::serialization::{serialize_pg_row, split_sql_statements};
+use super::serialization::{serialize_pg_row, split_sql_statements_for_engine};
 
 pub async fn connect_postgres(
     effective_host: &str,
@@ -23,19 +24,34 @@ pub async fn connect_postgres(
         config.database.trim()
     };
 
+    let host_part = if effective_host.contains(':') && !effective_host.starts_with('[') {
+        format!("[{}]", effective_host)
+    } else {
+        effective_host.to_string()
+    };
+
     let url = format!(
         "postgres://{}:{}@{}:{}/{}{}",
         urlencoding(&config.username),
         urlencoding(pwd),
-        effective_host,
+        host_part,
         effective_port,
-        db_name,
+        urlencoding(db_name),
         ssl_param
     );
 
+    let read_only_flag = config.read_only;
     let connect_res = sqlx::postgres::PgPoolOptions::new()
         .max_connections(5)
         .acquire_timeout(std::time::Duration::from_secs(config.timeout_seconds.unwrap_or(8)))
+        .after_connect(move |conn, _meta| {
+            Box::pin(async move {
+                if read_only_flag {
+                    sqlx::Executor::execute(conn, "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY").await?;
+                }
+                Ok(())
+            })
+        })
         .connect(&url)
         .await;
 
@@ -48,13 +64,21 @@ pub async fn connect_postgres(
                     "postgres://{}:{}@{}:{}/postgres{}",
                     urlencoding(&config.username),
                     urlencoding(pwd),
-                    effective_host,
+                    host_part,
                     effective_port,
                     ssl_param
                 );
                 sqlx::postgres::PgPoolOptions::new()
                     .max_connections(5)
                     .acquire_timeout(std::time::Duration::from_secs(config.timeout_seconds.unwrap_or(8)))
+                    .after_connect(move |conn, _meta| {
+                        Box::pin(async move {
+                            if read_only_flag {
+                                sqlx::Executor::execute(conn, "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY").await?;
+                            }
+                            Ok(())
+                        })
+                    })
                     .connect(&fallback_url)
                     .await
                     .map_err(|fe| format!("PostgreSQL connection error: {} (fallback to 'postgres' db also failed: {})", e, fe))?
@@ -90,6 +114,29 @@ pub async fn connect_postgres(
     Ok((DriverInstance::Postgres(pool), capabilities))
 }
 
+async fn exec_pg_stmt(
+    pool: &sqlx::PgPool,
+    stmt: &str,
+) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+    sqlx::raw_sql(stmt).execute(pool).await
+}
+
+async fn fetch_pg_stmt(
+    pool: &sqlx::PgPool,
+    stmt: &str,
+    max_rows: usize,
+) -> Result<Vec<sqlx::postgres::PgRow>, sqlx::Error> {
+    let mut rows = Vec::with_capacity(max_rows.min(1024));
+    let mut row_stream = sqlx::raw_sql(stmt).fetch(pool);
+    while let Some(row) = row_stream.try_next().await? {
+        rows.push(row);
+        if rows.len() > max_rows {
+            break;
+        }
+    }
+    Ok(rows)
+}
+
 pub async fn execute_query_postgres(
     pool: &sqlx::PgPool,
     query: &str,
@@ -97,31 +144,37 @@ pub async fn execute_query_postgres(
     session: &ActiveDatabaseSession,
     start: Instant,
 ) -> Result<QueryResult, String> {
-    let statements = split_sql_statements(query);
+    let server_version = session.capabilities.server_version.clone();
+
+    let statements = split_sql_statements_for_engine(query, "postgres");
     if statements.is_empty() {
         return Err("Query string is empty".to_string());
     }
+    let num_stmts = statements.len();
 
     let mut final_cols = Vec::new();
     let mut final_rows = Vec::new();
     let mut total_affected = 0u64;
     let mut warnings = Vec::new();
     let mut batch_results = Vec::new();
-    let num_stmts = statements.len();
 
-    for (stmt_idx, stmt) in statements.iter().enumerate() {
+    let mut remaining_rows = limit;
+    for (stmt_idx, stmt) in statements.into_iter().enumerate() {
         let stmt_start = Instant::now();
         let s_upper = stmt.trim().to_uppercase();
-        let is_mutation = !s_upper.starts_with("SELECT")
-            && !s_upper.starts_with("SHOW")
-            && !s_upper.starts_with("DESCRIBE")
-            && !s_upper.starts_with("EXPLAIN")
-            && !s_upper.starts_with("WITH")
-            && !s_upper.contains("RETURNING");
+        let is_write_query = s_upper.starts_with("INSERT")
+            || s_upper.starts_with("UPDATE")
+            || s_upper.starts_with("DELETE")
+            || s_upper.starts_with("REPLACE")
+            || s_upper.starts_with("CREATE")
+            || s_upper.starts_with("DROP")
+            || s_upper.starts_with("ALTER")
+            || (s_upper.starts_with("WITH") && (s_upper.contains("INSERT") || s_upper.contains("UPDATE") || s_upper.contains("DELETE")));
+
+        let is_mutation = is_write_query && !s_upper.contains("RETURNING");
 
         if is_mutation {
-            let res = sqlx::raw_sql(stmt)
-                .execute(pool)
+            let res = exec_pg_stmt(pool, &stmt)
                 .await
                 .map_err(|e| format!("PostgreSQL error (statement {}/{}): {}", stmt_idx + 1, num_stmts, e))?;
 
@@ -131,7 +184,7 @@ pub async fn execute_query_postgres(
                 warnings.push(format!("Statement {}/{}: {} rows affected", stmt_idx + 1, num_stmts, aff));
             }
             batch_results.push(BatchStatementResult {
-                statement: stmt.to_string(),
+                statement: stmt,
                 columns: Vec::new(),
                 rows: Vec::new(),
                 affected_rows: aff,
@@ -140,10 +193,14 @@ pub async fn execute_query_postgres(
                 error: None,
             });
         } else {
-            let rows = sqlx::raw_sql(stmt)
-                .fetch_all(pool)
+            let mut rows = fetch_pg_stmt(pool, &stmt, remaining_rows)
                 .await
                 .map_err(|e| format!("PostgreSQL error (statement {}/{}): {}", stmt_idx + 1, num_stmts, e))?;
+            let truncated = rows.len() > remaining_rows;
+            if truncated {
+                rows.truncate(remaining_rows);
+                warnings.push(format!("Statement {}/{}: result truncated to {} rows", stmt_idx + 1, num_stmts, remaining_rows));
+            }
 
             let mut cols_meta = Vec::new();
             let mut json_rows = Vec::new();
@@ -159,6 +216,7 @@ pub async fn execute_query_postgres(
                 json_rows.push(val);
             }
 
+            remaining_rows = remaining_rows.saturating_sub(rows.len());
             if num_stmts > 1 {
                 warnings.push(format!("Statement {}/{}: {} rows returned", stmt_idx + 1, num_stmts, rows.len()));
             }
@@ -167,13 +225,14 @@ pub async fn execute_query_postgres(
                 final_cols = cols_meta.clone();
                 final_rows = json_rows.clone();
             }
-            total_affected += rows.len() as u64;
+            let stmt_affected = if is_write_query { rows.len() as u64 } else { 0 };
+            total_affected += stmt_affected;
 
             batch_results.push(BatchStatementResult {
-                statement: stmt.to_string(),
+                statement: stmt,
                 columns: cols_meta,
                 rows: json_rows,
-                affected_rows: rows.len() as u64,
+                affected_rows: stmt_affected,
                 last_insert_id: None,
                 execution_time_ms: stmt_start.elapsed().as_secs_f64() * 1000.0,
                 error: None,
@@ -188,7 +247,7 @@ pub async fn execute_query_postgres(
         last_insert_id: None,
         execution_time_ms: start.elapsed().as_secs_f64() * 1000.0,
         command_type: "SQL".to_string(),
-        server_version: Some(session.capabilities.server_version.clone()),
+        server_version: Some(server_version),
         warnings,
         all_results: if batch_results.len() > 1 { Some(batch_results) } else { None },
     })

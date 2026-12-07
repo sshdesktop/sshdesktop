@@ -1,27 +1,52 @@
 import React, { useEffect } from 'react';
 import { useConnectionStore, useWindowStore, useSettingsStore, useNotificationStore } from './lib/store';
-import { storeSaveConnection, settingsGet, isConnectionClosed } from './lib/tauri-bridge';
+import { isTauri, storeSaveConnection, settingsGet, isConnectionClosed, markWebSessionAuthenticated } from './lib/tauri-bridge';
 import ConnectionScreen from './pages/ConnectionScreen';
 import Desktop from './shell/Desktop';
 import DisconnectAlertModal from './shell/DisconnectAlertModal';
+import AlertToastContainer from './components/AlertToastContainer';
+import NotificationCenterDrawer from './shell/NotificationCenterDrawer';
+import SoftwareUpdateModal from './components/SoftwareUpdateModal';
+import AppDialogModal from './components/AppDialogModal';
+import HostKeyVerifyModal from './components/HostKeyVerifyModal';
 import WebAuthGate, { isWebAuthenticated } from './shell/WebAuthGate';
+import { checkForUpdates } from './lib/update-checker';
 
 export default function App() {
-  const isTauriNative = typeof window !== 'undefined' && Boolean((window as any).__TAURI_INTERNALS__);
+  const isNative = isTauri();
   const [isAuthenticated, setIsAuthenticated] = React.useState<boolean>(() => {
-    return isTauriNative || isWebAuthenticated();
+    return isNative || isWebAuthenticated();
   });
 
-  // Automatically enforce 1-hour session timeout & session expiration events
+  // Re-verify on mount in case Tauri v2 window bindings settle after first millisecond
+  useEffect(() => {
+    if (!isAuthenticated && isTauri()) {
+      setIsAuthenticated(true);
+    }
+  }, [isAuthenticated]);
+
+  const expireWebSession = React.useCallback(() => {
+    if (isTauri()) return;
+    setIsAuthenticated(false);
+    // Clear transient runtime SSH desktop/terminal state because backend destroyed session sockets on expiry
+    useConnectionStore.setState({ activeConnectionId: null, connectedServers: new Map() });
+  }, []);
+
+  const handleAuthenticated = React.useCallback(() => {
+    markWebSessionAuthenticated();
+    setIsAuthenticated(true);
+  }, []);
+
+  // Automatically enforce session timeout for web mode (native desktop mode does not expire)
   useEffect(() => {
     const handleSessionExpired = () => {
-      setIsAuthenticated(false);
+      expireWebSession();
     };
     window.addEventListener('sshdesktop-session-expired', handleSessionExpired);
 
     const interval = setInterval(() => {
-      if (!isTauriNative && !isWebAuthenticated()) {
-        setIsAuthenticated(false);
+      if (!isTauri() && !isWebAuthenticated()) {
+        expireWebSession();
       }
     }, 15000);
 
@@ -29,27 +54,46 @@ export default function App() {
       window.removeEventListener('sshdesktop-session-expired', handleSessionExpired);
       clearInterval(interval);
     };
-  }, [isTauriNative]);
+  }, [expireWebSession]);
   const activeConnectionId = useConnectionStore((state) => state.activeConnectionId);
   const theme = useSettingsStore((state) => state.theme);
   const launchingAppId = useWindowStore((state) => state.launchingAppId);
 
+  // Load persisted settings once authenticated (Tauri immediately, Web after login)
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    settingsGet()
+      .then((saved: any) => {
+        if (saved && typeof saved === 'object') {
+          useSettingsStore.getState().hydrateFromBackend(saved);
+        }
+      })
+      .catch(() => {});
+  }, [isAuthenticated]);
+
+  // Check for application updates every time SSH Desktop opens and display modal if newer version exists
+  const startupUpdateCheckedRef = React.useRef(false);
+  useEffect(() => {
+    if (!isAuthenticated || startupUpdateCheckedRef.current) return;
+    startupUpdateCheckedRef.current = true;
+    const timer = setTimeout(() => {
+      checkForUpdates(false)
+        .then((res) => {
+          if (res.hasUpdate && !res.isSnoozed && !res.isSkipped && res.manifest) {
+            window.dispatchEvent(
+              new CustomEvent('sshdesktop:open-update-modal', {
+                detail: { manifest: res.manifest },
+              })
+            );
+          }
+        })
+        .catch(() => {});
+    }, 1200);
+    return () => clearTimeout(timer);
+  }, [isAuthenticated]);
+
   // Sync connections to backend disk storage & auto-restore backend session on boot
   useEffect(() => {
-    // Auto-create & load settings from ~/.sshdesktop/settings.json
-    settingsGet().then((saved: any) => {
-      if (saved && typeof saved === 'object') {
-        const toUpdate: any = {};
-        if (saved.theme) toUpdate.theme = saved.theme;
-        if (saved.wallpaper) toUpdate.wallpaper = saved.wallpaper;
-        if (saved.dock_position) toUpdate.dockPosition = saved.dock_position;
-        if (saved.terminal_font_size) toUpdate.terminalFontSize = saved.terminal_font_size;
-        if (saved.editor_font_size) toUpdate.editorFontSize = saved.editor_font_size;
-        if (Object.keys(toUpdate).length > 0) {
-          useSettingsStore.getState().updateSettings(toUpdate);
-        }
-      }
-    }).catch(() => {});
     const { connections, activeConnectionId, connect } = useConnectionStore.getState();
     if (connections.length > 0) {
       for (const c of connections) {
@@ -67,6 +111,8 @@ export default function App() {
           color: c.color,
           group: c.group,
           tags: c.tags || [],
+          keepalive_interval_sec: (c as any).keepalive_interval_sec ?? (c as any).keepaliveIntervalSec,
+          proxy_jump: (c as any).proxy_jump || (c as any).proxyJump,
         }).catch(() => {});
       }
     }
@@ -88,6 +134,11 @@ export default function App() {
 
     // Global listener for SSH disconnect events dispatched by bridge
     const handleDisconnectEvent = (e: any) => {
+      // 0. If application is shutting down, NEVER open disconnect alert!
+      if (useConnectionStore.getState().isShuttingDown) {
+        return;
+      }
+
       const connId = e?.detail?.connId;
       const { activeConnectionId, connectedServers, isAlertDismissed, dismissedServerId } = useConnectionStore.getState();
 
@@ -115,11 +166,55 @@ export default function App() {
       const reason = e?.detail?.reason || 'SSH connection was lost or server was stopped.';
       useConnectionStore.getState().triggerDisconnectAlert(reason, connId || activeConnectionId);
     };
+
+    // Global listener for cryptographic host key warnings and security alerts
+    const handleSecurityAlertEvent = (e: any) => {
+      const reason = e?.detail?.reason || 'Untrusted remote host key or cryptographic verification failure.';
+      useNotificationStore.getState().addNotification({
+        title: 'Security Alert: Untrusted Host Key',
+        message: reason,
+        type: 'error',
+      });
+    };
+
+    const handleGenericNotify = (e: any) => {
+      // Prevent duplicate notification ingestion if already processed by direct window hook
+      if (!e?.detail || e.detail.__handled) return;
+      useNotificationStore.getState().addNotification({
+        id: e.detail.id,
+        title: e.detail.title || 'Notification',
+        message: e.detail.message || '',
+        type: e.detail.type || 'info',
+        duration: e.detail.duration,
+        actionLabel: e.detail.actionLabel,
+        actionId: e.detail.actionId,
+        source: e.detail.source,
+      });
+    };
+
+    // Direct store hookup for universal alert helpers
+    (window as any).__sshdesktop_add_notification = (notif: any) => {
+      useNotificationStore.getState().addNotification(notif);
+    };
+
+    // User gesture listener for OS native desktop notification permissions
+    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
+      const handleUserClick = () => {
+        Notification.requestPermission().catch(() => {});
+      };
+      window.addEventListener('click', handleUserClick, { once: true });
+    }
+
     window.addEventListener('sshdesktop-ssh-disconnected', handleDisconnectEvent);
     window.addEventListener('clouddesk-ssh-disconnected', handleDisconnectEvent);
+    window.addEventListener('sshdesktop-security-alert', handleSecurityAlertEvent);
+    window.addEventListener('sshdesktop:notify', handleGenericNotify);
     return () => {
+      delete (window as any).__sshdesktop_add_notification;
       window.removeEventListener('sshdesktop-ssh-disconnected', handleDisconnectEvent);
       window.removeEventListener('clouddesk-ssh-disconnected', handleDisconnectEvent);
+      window.removeEventListener('sshdesktop-security-alert', handleSecurityAlertEvent);
+      window.removeEventListener('sshdesktop:notify', handleGenericNotify);
     };
   }, []);
 
@@ -222,12 +317,15 @@ export default function App() {
         return;
       }
 
-      // Intercept browser "Print" (Ctrl+P / Cmd+P)
+      // Intercept browser "Print" (Ctrl+P / Cmd+P) without blocking Code Editor Quick Open
       if (isCtrlOrMeta && key === 'p') {
         const target = e.target as HTMLElement | null;
         if (!target?.closest('.spotlight-search')) {
           e.preventDefault();
-          e.stopPropagation();
+          const isEditorFocused = Boolean(target?.closest('.code-editor, .monaco-editor'));
+          if (!isEditorFocused) {
+            e.stopPropagation();
+          }
         }
         return;
       }
@@ -252,7 +350,13 @@ export default function App() {
   const isLight = theme === 'light' || (theme === 'auto' && !window.matchMedia('(prefers-color-scheme: dark)').matches);
 
   if (!isAuthenticated) {
-    return <WebAuthGate onAuthenticated={() => setIsAuthenticated(true)} />;
+    return (
+      <>
+        <WebAuthGate onAuthenticated={handleAuthenticated} />
+        <AppDialogModal />
+        <HostKeyVerifyModal />
+      </>
+    );
   }
 
   return (
@@ -260,6 +364,11 @@ export default function App() {
       <div className="flex-1 w-full h-full overflow-hidden relative">
         {activeConnectionId ? <Desktop /> : <ConnectionScreen />}
         <DisconnectAlertModal />
+        <AlertToastContainer />
+        <NotificationCenterDrawer />
+        <SoftwareUpdateModal />
+        <AppDialogModal />
+        <HostKeyVerifyModal />
       </div>
     </div>
   );

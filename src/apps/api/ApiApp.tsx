@@ -1,11 +1,12 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { 
   Plus, X, Globe, Server, Shield, Layers, Code2, 
-  Settings2, SplitSquareVertical, Save, Check, AlertCircle, Sparkles, FolderPlus, Cloud, RefreshCw 
+  Settings2, SplitSquareVertical, Save, Check, AlertCircle, Sparkles, FolderPlus, Cloud, RefreshCw, Terminal 
 } from 'lucide-react';
 import { useApiStore } from './apiStore';
 import { useConnectionStore } from '../../lib/store';
 import { apiSendRequest, ApiRequestPayload, ApiHeader, ApiQueryParam } from '../../lib/tauri-bridge';
+import { clampRequestTimeoutSeconds } from '../../lib/security-utils';
 import RequestUrlBar from './components/RequestUrlBar';
 import RequestConfigTabs from './components/RequestConfigTabs';
 import ResponseViewer from './components/ResponseViewer';
@@ -43,6 +44,8 @@ export default function ApiApp() {
     resolveVariables,
     hydrateFromServer,
     syncToServer,
+    exportSanitizedBundle,
+    importFromCurl,
     isSyncingServer,
     lastServerSync
   } = useApiStore();
@@ -97,6 +100,10 @@ export default function ApiApp() {
   const [newCollectionName, setNewCollectionName] = useState('');
   const [newCollectionDesc, setNewCollectionDesc] = useState('');
   const [showCodeModal, setShowCodeModal] = useState(false);
+  const [tabToCloseDirty, setTabToCloseDirty] = useState<string | null>(null);
+  const [showCurlModal, setShowCurlModal] = useState(false);
+  const [curlInput, setCurlInput] = useState('');
+  const [curlError, setCurlError] = useState<string | null>(null);
 
   // In-flight abort controller reference
   const isCancelledRef = useRef(false);
@@ -195,7 +202,7 @@ export default function ApiApp() {
         body_type: activeTab.bodyType,
         raw_body: activeTab.bodyType !== 'none' ? resolvedRawBody : undefined,
         form_data: activeTab.bodyType === 'form-data' ? activeTab.formData : undefined,
-        timeout_seconds: activeTab.timeoutSeconds || 30,
+        timeout_seconds: clampRequestTimeoutSeconds(activeTab.timeoutSeconds, 30),
         follow_redirects: activeTab.followRedirects ?? true,
         verify_ssl: activeTab.verifySsl ?? false,
       };
@@ -234,10 +241,8 @@ export default function ApiApp() {
   const handleCloseTab = (tabId: string) => {
     const target = tabs.find(t => t.id === tabId);
     if (target?.isDirty) {
-      const confirmed = window.confirm(
-        `Request "${target.name || 'Untitled'}" has unsaved changes.\n\nAre you sure you want to close this tab and discard changes?`
-      );
-      if (!confirmed) return;
+      setTabToCloseDirty(tabId);
+      return;
     }
     closeTab(tabId);
   };
@@ -342,10 +347,43 @@ export default function ApiApp() {
           >
             <Plus className="w-4 h-4" />
           </button>
+
+          {/* Import cURL button */}
+          <button
+            type="button"
+            onClick={() => {
+              setCurlInput('');
+              setCurlError(null);
+              setShowCurlModal(true);
+            }}
+            className="flex items-center space-x-1 px-2 py-1 rounded-xl bg-white/5 hover:bg-white/10 text-gray-400 hover:text-white border border-white/10 text-xs transition-colors cursor-pointer"
+            title="Import request from cURL command"
+          >
+            <Terminal className="w-3 h-3 text-blue-400" />
+            <span className="font-mono text-[11px]">cURL</span>
+          </button>
         </div>
 
         {/* Right: Remote Storage Sync & SSH Server Indicator */}
         <div className="flex items-center space-x-2 text-xs font-mono text-gray-400 shrink-0 pl-2">
+          <button
+            type="button"
+            onClick={() => {
+              const json = exportSanitizedBundle();
+              const blob = new Blob([json], { type: 'application/json' });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = `sshdesktop-api-sanitized-${new Date().toISOString().slice(0, 10)}.json`;
+              a.click();
+              URL.revokeObjectURL(url);
+            }}
+            className="flex items-center space-x-1 bg-white/5 hover:bg-white/10 border border-white/10 px-2.5 py-1 rounded-xl text-gray-300 hover:text-white transition-colors cursor-pointer"
+            title="Export API collections and environments with Authorization headers, bearer tokens, and secrets stripped"
+          >
+            <Shield className="w-3.5 h-3.5 text-emerald-400" />
+            <span>Safe Export</span>
+          </button>
           {activeServer && activeConnectionId ? (
             <button
               type="button"
@@ -403,6 +441,11 @@ export default function ApiApp() {
               setShowSaveModal(true);
             }}
             onOpenCodeModal={() => setShowCodeModal(true)}
+            onOpenCurlModal={() => {
+              setCurlInput('');
+              setCurlError(null);
+              setShowCurlModal(true);
+            }}
           />
 
           {/* Split: Request Options (Top) & Response Inspector (Bottom) */}
@@ -574,6 +617,120 @@ export default function ApiApp() {
         onClose={() => setShowCodeModal(false)}
         request={activeTab}
       />
+
+      {/* 6. DIRTY TAB CLOSE CONFIRMATION MODAL */}
+      {tabToCloseDirty && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+          <div className="w-full max-w-sm bg-[#1e1e2e] border border-white/15 rounded-2xl shadow-2xl p-5 space-y-4">
+            <div className="flex items-center space-x-2.5">
+              <div className="p-2 rounded-xl bg-amber-500/10 text-amber-400">
+                <AlertCircle className="w-5 h-5" />
+              </div>
+              <h3 className="font-semibold text-sm text-gray-100">Unsaved Changes</h3>
+            </div>
+            <p className="text-xs text-gray-400 leading-relaxed">
+              Request "{tabs.find(t => t.id === tabToCloseDirty)?.name || 'Untitled'}" has unsaved modifications. Closing this tab will discard any unsaved changes.
+            </p>
+            <div className="flex justify-end space-x-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setTabToCloseDirty(null)}
+                className="px-3.5 py-1.5 text-xs text-gray-300 hover:text-white rounded-xl bg-white/5 hover:bg-white/10 transition-colors cursor-pointer"
+              >
+                Keep Editing
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  closeTab(tabToCloseDirty);
+                  setTabToCloseDirty(null);
+                }}
+                className="px-4 py-1.5 rounded-xl text-xs font-semibold text-white bg-rose-600 hover:bg-rose-500 transition-colors cursor-pointer"
+              >
+                Discard & Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 7. IMPORT FROM CURL MODAL */}
+      {showCurlModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-md p-4">
+          <div className="w-full max-w-lg bg-[#1e1e2e] border border-white/15 rounded-2xl shadow-2xl p-5 space-y-4 font-sans">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center space-x-2">
+                <Terminal className="w-4 h-4 text-blue-400" />
+                <span className="font-semibold text-sm text-gray-200">Import from cURL</span>
+              </div>
+              <button 
+                onClick={() => setShowCurlModal(false)} 
+                className="p-1 rounded-lg hover:bg-white/10 text-gray-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-gray-400">
+              Paste a raw cURL command from your browser DevTools, Postman, or terminal. Method, headers, query parameters, auth tokens, and request body will be automatically extracted.
+            </p>
+
+            <div className="space-y-1.5">
+              <textarea
+                value={curlInput}
+                onChange={(e) => {
+                  setCurlInput(e.target.value);
+                  if (curlError) setCurlError(null);
+                }}
+                rows={6}
+                placeholder={"curl 'https://api.example.com/v1/items' \\\n  -H 'Authorization: Bearer token123' \\\n  -H 'Content-Type: application/json' \\\n  --data '{\"query\":\"active\"}'"}
+                className="w-full bg-[#11111b] border border-white/10 rounded-xl p-3 text-xs font-mono text-gray-200 placeholder-gray-600 focus:outline-none focus:border-blue-500 resize-none"
+                autoFocus
+              />
+              {curlError && (
+                <div className="text-xs text-rose-400 flex items-center space-x-1.5 pt-1">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{curlError}</span>
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between pt-1">
+              <span className="text-[11px] text-gray-500 font-mono">
+                Supports -X, -H, -d, --data-raw, -u, --url
+              </span>
+              <div className="flex space-x-2">
+                <button
+                  type="button"
+                  onClick={() => setShowCurlModal(false)}
+                  className="px-3.5 py-1.5 rounded-xl text-xs font-semibold text-gray-400 hover:text-white cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!curlInput.trim()) {
+                      setCurlError('Please paste a cURL command');
+                      return;
+                    }
+                    try {
+                      importFromCurl(curlInput.trim());
+                      setShowCurlModal(false);
+                      setCurlInput('');
+                    } catch (err: any) {
+                      setCurlError(err?.message || 'Failed to parse cURL command');
+                    }
+                  }}
+                  className="px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-semibold shadow-md cursor-pointer"
+                >
+                  Import Request
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# SSH Desktop 2.0 - macOS Package Generator (.app & .dmg)
+# SSH Desktop 1.0.0 - macOS Package Generator (.app & .dmg)
 # ==============================================================================
 
 set -e
 
 APP_NAME="SSH Desktop"
-VERSION="2.4.0"
+VERSION="1.0.0"
 OUTPUT_DIR="$(pwd)/dist-packages"
 BUILD_ROOT="$(pwd)/target/macos-packages"
 

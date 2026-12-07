@@ -24,7 +24,7 @@ export const PortalContextMenu: React.FC<PortalContextMenuProps> = ({
   onClose,
   children,
   className = '',
-  zIndex = 999999,
+  zIndex = 1000050,
 }) => {
   const menuRef = useRef<HTMLDivElement>(null);
   const [coords, setCoords] = useState<{ left: number; top: number }>({

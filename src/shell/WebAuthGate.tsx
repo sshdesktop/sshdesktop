@@ -1,12 +1,12 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   Lock, User, KeyRound, ArrowRight, ShieldCheck, CheckCircle2, 
   AlertCircle, Eye, EyeOff, Globe, HardDrive, AlertTriangle, RefreshCw , Copy, Check
 } from 'lucide-react';
 import SshDesktopLogo from '../components/SshDesktopLogo';
 import { 
-  authGetStatus, authLogin, authChangeCredentials, AuthStatusResponse,
-  AUTH_STORAGE_KEY, LEGACY_AUTH_STORAGE_KEY
+  authGetStatus, authLogin, authChangeCredentials, authLogout, AuthStatusResponse,
+  isTauri, AUTH_STORAGE_KEY, getStoredSession, clearStoredSession, markWebSessionAuthenticated
 } from '../lib/tauri-bridge';
 
 interface WebAuthGateProps {
@@ -19,6 +19,8 @@ export default function WebAuthGate({ onAuthenticated }: WebAuthGateProps) {
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [totpCode, setTotpCode] = useState('');
+  const [mfaRequired, setMfaRequired] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -36,19 +38,34 @@ export default function WebAuthGate({ onAuthenticated }: WebAuthGateProps) {
   const [isChanging, setIsChanging] = useState(false);
 
   const [sessionExpiredNotice, setSessionExpiredNotice] = useState(false);
+  const [ssoStatus, setSsoStatus] = useState<{ enabled: boolean; provider_name: string } | null>(null);
+  const onAuthenticatedRef = useRef(onAuthenticated);
+  onAuthenticatedRef.current = onAuthenticated;
 
   useEffect(() => {
     let mounted = true;
+    if (!isTauri()) {
+      fetch('/api/sso/status')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (mounted && data?.enabled) setSsoStatus(data);
+        })
+        .catch(() => {});
+    }
     authGetStatus()
       .then((status) => {
         if (!mounted) return;
         setAuthStatus(status);
         if (status.is_authenticated && !status.must_change_password) {
-          onAuthenticated();
+          markWebSessionAuthenticated();
+          onAuthenticatedRef.current();
         } else if (status.is_authenticated && status.must_change_password) {
           setShowChangeModal(true);
         } else if (status.session_expired) {
           setSessionExpiredNotice(true);
+        }
+        if (status.totp_enabled) {
+          setMfaRequired(true);
         }
         if (status.is_first_login) {
           setUsername((prev) => prev || 'admin');
@@ -56,9 +73,8 @@ export default function WebAuthGate({ onAuthenticated }: WebAuthGateProps) {
       })
       .catch((err) => console.warn('Web auth status init notice:', err));
 
-    const handleSessionExpired = (e: any) => {
+    const handleSessionExpired = () => {
       if (!mounted) return;
-      setError(e?.detail?.reason || 'Your session has expired (1 hour limit). Please sign in again.');
       setSessionExpiredNotice(true);
     };
 
@@ -68,74 +84,52 @@ export default function WebAuthGate({ onAuthenticated }: WebAuthGateProps) {
       mounted = false; 
       window.removeEventListener('sshdesktop-session-expired', handleSessionExpired);
     };
-  }, [onAuthenticated]);
+  }, []);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setSessionExpiredNotice(false);
     setIsLoading(true);
 
     try {
-      const res = await authLogin(username.trim(), password);
+      const res = await authLogin(username.trim(), password, totpCode.trim() || undefined);
       if (res.success) {
-        const expiresAt = res.expires_at || (Date.now() + 60 * 60 * 1000);
+        const expiresInSeconds = Number((res as any).expires_in_seconds);
+        const ttlMs = Number.isFinite(expiresInSeconds) && expiresInSeconds > 0
+          ? expiresInSeconds * 1000
+          : 60 * 60 * 1000;
+        const expiresAt = Date.now() + ttlMs;
+        // Never persist bearer/session tokens in browser storage; web sessions use HttpOnly SameSite=Strict cookies
         const payload = JSON.stringify({
           username: res.username,
-          token: res.token || ('ssh_token_' + Date.now()),
           loginAt: Date.now(),
           expiresAt
         });
+        clearStoredSession();
         if (rememberMe) {
           localStorage.setItem(AUTH_STORAGE_KEY, payload);
         } else {
           sessionStorage.setItem(AUTH_STORAGE_KEY, payload);
         }
+        markWebSessionAuthenticated();
 
         if (res.must_change_password) {
           setCurrentPassword(password);
           setNewUsername(username.trim());
           setShowChangeModal(true);
         } else {
-          onAuthenticated();
+          onAuthenticatedRef.current();
         }
       } else {
+        if (res.mfa_required) {
+          setMfaRequired(true);
+        }
         setError(res.message || 'Invalid username or password.');
       }
     } catch (err: any) {
-      // Fallback local verification for web-only static deployment without backend IPC
-      const inputUser = username.trim();
-      const inputPass = password;
-      const customUser = localStorage.getItem('sshdesktop_custom_uname');
-      const customPass = localStorage.getItem('sshdesktop_custom_pwd');
-      const hasChanged = localStorage.getItem('sshdesktop_credentials_changed') === 'true';
-
-      const isValid = hasChanged
-        ? (customUser && customPass && inputUser === customUser && inputPass === customPass)
-        : (inputUser.toLowerCase() === 'admin');
-      if (isValid) {
-        const payload = JSON.stringify({
-          username: inputUser,
-          token: 'ssh_token_' + Date.now(),
-          loginAt: Date.now(),
-          expiresAt: Date.now() + 60 * 60 * 1000
-        });
-        if (rememberMe) {
-          localStorage.setItem(AUTH_STORAGE_KEY, payload);
-        } else {
-          sessionStorage.setItem(AUTH_STORAGE_KEY, payload);
-        }
-
-        const hasChanged = localStorage.getItem('sshdesktop_credentials_changed') === 'true';
-        if (!hasChanged && inputPass === 'admin') {
-          setCurrentPassword(password);
-          setNewUsername(inputUser);
-          setShowChangeModal(true);
-        } else {
-          onAuthenticated();
-        }
-      } else {
-        setError(err?.message || 'Invalid username or password.');
-      }
+      console.warn('Backend authentication unreachable:', err);
+      setError(err?.message || 'Authentication service unavailable. Please check backend connection.');
     } finally {
       setIsLoading(false);
     }
@@ -149,8 +143,8 @@ export default function WebAuthGate({ onAuthenticated }: WebAuthGateProps) {
       setChangeError('New username must be at least 3 characters.');
       return;
     }
-    if (newPassword.trim().length < 6) {
-      setChangeError('New password must be at least 6 characters.');
+    if (newPassword.trim().length < 12) {
+      setChangeError('New password must contain at least 12 characters.');
       return;
     }
     if (newPassword.trim() === 'admin' || newPassword.trim() === 'sshdesktop') {
@@ -168,26 +162,19 @@ export default function WebAuthGate({ onAuthenticated }: WebAuthGateProps) {
       if (res.success) {
         localStorage.setItem('sshdesktop_credentials_changed', 'true');
         localStorage.setItem('sshdesktop_custom_uname', newUsername.trim());
-        localStorage.setItem('sshdesktop_custom_pwd', newPassword);
+        localStorage.removeItem('sshdesktop_custom_pwd');
         setAuthStatus(prev => prev ? { ...prev, is_first_login: false, must_change_password: false } : null);
         setChangeSuccess(true);
         setTimeout(() => {
           setShowChangeModal(false);
-          onAuthenticated();
+          markWebSessionAuthenticated();
+          onAuthenticatedRef.current();
         }, 1200);
       } else {
         setChangeError(res.message || 'Failed to update credentials.');
       }
     } catch (err: any) {
-      // Local fallback for static web server deployment
-      localStorage.setItem('sshdesktop_credentials_changed', 'true');
-      localStorage.setItem('sshdesktop_custom_uname', newUsername.trim());
-      localStorage.setItem('sshdesktop_custom_pwd', newPassword);
-      setChangeSuccess(true);
-      setTimeout(() => {
-        setShowChangeModal(false);
-        onAuthenticated();
-      }, 1200);
+      setChangeError(err?.message || 'Failed to update credentials on server.');
     } finally {
       setIsChanging(false);
     }
@@ -354,6 +341,28 @@ export default function WebAuthGate({ onAuthenticated }: WebAuthGateProps) {
             </div>
           </div>
 
+          {mfaRequired && (
+            <div className="space-y-1.5 animate-in fade-in">
+              <label className="text-xs font-semibold text-gray-300 flex items-center justify-between">
+                <span>Authenticator Code (2FA TOTP)</span>
+                <span className="text-[10px] text-blue-400 font-normal">6-digit code</span>
+              </label>
+              <div className="relative">
+                <ShieldCheck className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-blue-400" />
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={8}
+                  placeholder="000000"
+                  value={totpCode}
+                  onChange={(e) => setTotpCode(e.target.value.replace(/[^0-9\s]/g, ''))}
+                  className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-black/40 border border-blue-500/40 text-white placeholder-gray-500 text-sm tracking-[0.25em] focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition-all font-mono"
+                />
+              </div>
+            </div>
+          )}
+
           {/* Options Row */}
           <div className="flex items-center justify-between pt-1">
             <label className="flex items-center space-x-2 cursor-pointer text-xs text-gray-300">
@@ -383,6 +392,16 @@ export default function WebAuthGate({ onAuthenticated }: WebAuthGateProps) {
               </>
             )}
           </button>
+
+          {ssoStatus?.enabled && (
+            <a
+              href="/api/sso/start"
+              className="w-full py-2.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-white font-semibold text-xs flex items-center justify-center space-x-2 transition-colors"
+            >
+              <ShieldCheck className="w-4 h-4 text-sky-400" />
+              <span>Sign in with {ssoStatus.provider_name || 'OIDC SSO'}</span>
+            </a>
+          )}
         </form>
 
         {/* Footer Info */}
@@ -492,34 +511,19 @@ export default function WebAuthGate({ onAuthenticated }: WebAuthGateProps) {
 }
 
 export function isWebAuthenticated(): boolean {
-  try {
-    const raw = sessionStorage.getItem(AUTH_STORAGE_KEY) || 
-                localStorage.getItem(AUTH_STORAGE_KEY) ||
-                sessionStorage.getItem(LEGACY_AUTH_STORAGE_KEY) || 
-                localStorage.getItem(LEGACY_AUTH_STORAGE_KEY);
-    if (!raw) return false;
-    const parsed = JSON.parse(raw);
-    if (parsed && parsed.expiresAt && Date.now() >= parsed.expiresAt) {
-      sessionStorage.removeItem(AUTH_STORAGE_KEY);
-      localStorage.removeItem(AUTH_STORAGE_KEY);
-      sessionStorage.removeItem(LEGACY_AUTH_STORAGE_KEY);
-      localStorage.removeItem(LEGACY_AUTH_STORAGE_KEY);
-      return false;
-    }
-    return Boolean(parsed.token || parsed.username);
-  } catch {
-    return false;
-  }
+  const parsed = getStoredSession();
+  // Auth relies on HttpOnly cookies; browser storage stores username & expiration
+  return Boolean(
+    parsed && (
+      (typeof parsed.username === 'string' && parsed.username.length > 0) ||
+      (typeof parsed.token === 'string' && parsed.token.length > 0)
+    )
+  );
 }
 
 export function logoutWebSession(): void {
-  try {
-    sessionStorage.removeItem(AUTH_STORAGE_KEY);
-    localStorage.removeItem(AUTH_STORAGE_KEY);
-    sessionStorage.removeItem(LEGACY_AUTH_STORAGE_KEY);
-    localStorage.removeItem(LEGACY_AUTH_STORAGE_KEY);
+  clearStoredSession();
+  authLogout().catch(() => {}).finally(() => {
     window.location.reload();
-  } catch {
-    // ignore
-  }
+  });
 }

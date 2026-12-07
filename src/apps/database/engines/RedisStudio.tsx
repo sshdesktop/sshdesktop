@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { appAlert } from '../../../lib/app-dialog';
 import {
   Zap,
   Play,
@@ -135,9 +136,9 @@ export const RedisStudio: React.FC<RedisStudioProps> = ({ profile, onDisconnect 
         keyTtl > 0 ? keyTtl : undefined
       );
       loadKeys();
-      alert('Key value saved successfully.');
+      appAlert('Key value saved successfully.', { title: 'Saved', variant: 'success' });
     } catch (e: any) {
-      alert(`Save error: ${e?.message || e}`);
+      appAlert(`Save error: ${e?.message || e}`);
     }
   };
 
@@ -151,7 +152,7 @@ export const RedisStudio: React.FC<RedisStudioProps> = ({ profile, onDisconnect 
       }
       loadKeys();
     } catch (e: any) {
-      alert(`Delete error: ${e?.message || e}`);
+      appAlert(`Delete error: ${e?.message || e}`);
     }
   };
 

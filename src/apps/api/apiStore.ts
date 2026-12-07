@@ -1,6 +1,8 @@
 import { create } from 'zustand';
 import { ApiTabState, ApiCollection, HistoryItem, ApiEnvironment, SavedRequest, HttpMethod } from './types';
 import { sftpReadTextFile, sftpWriteTextFile, sftpMkdir } from '../../lib/tauri-bridge';
+import { sanitizeApiBundleForExport } from '../../lib/security-utils';
+import { parseCurlCommand } from './api-utils';
 
 const STORAGE_KEY_COLLECTIONS = 'sshdesktop_api_collections_v1';
 const LEGACY_STORAGE_KEY_COLLECTIONS = 'clouddesk_api_collections_v1';
@@ -79,6 +81,9 @@ interface ApiStore {
   // Remote Server Persistence (~/.sshdesktop/api_studio.json)
   hydrateFromServer: (connId: string, userHome: string) => Promise<boolean>;
   syncToServer: (connId: string, userHome: string) => Promise<boolean>;
+  exportSanitizedBundle: () => string;
+  importCollections: (newCols: ApiCollection[], newEnvs?: ApiEnvironment[]) => void;
+  importFromCurl: (curlStr: string) => void;
 }
 
 export const useApiStore = create<ApiStore>((set, get) => {
@@ -426,8 +431,9 @@ export const useApiStore = create<ApiStore>((set, get) => {
       let resolved = input;
       for (const v of currentEnv.variables) {
         if (v.enabled && v.key.trim()) {
-          const pattern = new RegExp(`{{\\s*${v.key.trim()}\\s*}}`, 'g');
-          resolved = resolved.replace(pattern, v.value);
+          const escapedKey = v.key.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const pattern = new RegExp(`{{\\s*${escapedKey}\\s*}}`, 'g');
+          resolved = resolved.replace(pattern, () => v.value);
         }
       }
       return resolved;
@@ -498,6 +504,31 @@ export const useApiStore = create<ApiStore>((set, get) => {
         set({ isSyncingServer: false });
         return false;
       }
+    },
+
+    exportSanitizedBundle: () => {
+      const bundle = sanitizeApiBundleForExport(get().collections, get().environments);
+      return JSON.stringify(bundle, null, 2);
+    },
+
+    importCollections: (newCols, newEnvs) => {
+      const mergedCols = [...get().collections, ...newCols];
+      set({ collections: mergedCols });
+      try { localStorage.setItem(STORAGE_KEY_COLLECTIONS, JSON.stringify(mergedCols)); } catch {}
+
+      if (newEnvs && newEnvs.length > 0) {
+        const mergedEnvs = [...get().environments, ...newEnvs];
+        set({ environments: mergedEnvs });
+        try { localStorage.setItem(STORAGE_KEY_ENVS, JSON.stringify(mergedEnvs)); } catch {}
+      }
+    },
+
+    importFromCurl: (curlStr) => {
+      const parsed = parseCurlCommand(curlStr);
+      get().addTab({
+        name: parsed.url ? `${parsed.method} ${parsed.url.replace(/^https?:\/\//, '').slice(0, 24)}` : 'Imported cURL',
+        ...parsed,
+      });
     },
   };
 });
