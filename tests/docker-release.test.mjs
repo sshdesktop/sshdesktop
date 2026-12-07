@@ -46,6 +46,7 @@ test('Dockerfile, docker-compose.yml, .dockerignore, and release workflow implem
   // Hardened non-root runtime with tini, volume, and built-in healthcheck
   assert.match(dockerfile, /FROM node:22-bookworm-slim AS builder/);
   assert.match(dockerfile, /FROM debian:bookworm-slim AS runtime/);
+  assert.match(dockerfile, /apt-get upgrade -y --no-install-recommends/);
   assert.match(dockerfile, /USER 10001:10001/);
   assert.match(dockerfile, /EXPOSE 2222/);
   assert.match(dockerfile, /VOLUME \["\/var\/lib\/sshdesktop"\]/);
@@ -73,4 +74,11 @@ test('Dockerfile, docker-compose.yml, .dockerignore, and release workflow implem
   assert.match(workflow, /aquasecurity\/trivy-action/);
   assert.match(workflow, /sbom:\s*true/);
   assert.match(workflow, /provenance:\s*mode=max/);
+
+  // Dev branch workflow publishes multi-arch dev images to Docker Hub on pushes to dev
+  const devWorkflow = fs.readFileSync(path.resolve('.github/workflows/docker-dev.yml'), 'utf8');
+  assert.match(devWorkflow, /branches:\s*\n\s*-\s*dev/);
+  assert.match(devWorkflow, /docker\.io\/sshdesktop\/sshdesktop/);
+  assert.match(devWorkflow, /aquasecurity\/trivy-action@v0\.36\.0/);
+  assert.match(devWorkflow, /\$\{REPO\}:dev/);
 });

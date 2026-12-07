@@ -1,0 +1,201 @@
+name: Docker Hub Dev Image
+
+on:
+  push:
+    branches:
+      - dev
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-dev-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docker-build:
+    name: Docker Hub Dev Build - ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            os: ubuntu-22.04
+          - arch: arm64
+            platform: linux/arm64
+            os: ubuntu-22.04-arm
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Resolve build metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./package.json').version")"
+          echo "version=${VERSION}-dev.${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Check Docker Hub credentials
+        id: creds
+        shell: bash
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -n "${DOCKERHUB_USERNAME:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ]; then
+            echo "dockerhub_enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "dockerhub_enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Notice: DOCKERHUB_USERNAME / DOCKERHUB_TOKEN secrets are not set; skipping Docker Hub push."
+          fi
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to Docker Hub
+        if: steps.creds.outputs.dockerhub_enabled == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build container image for security scan
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          pull: true
+          load: true
+          tags: sshdesktop-dev-scan:${{ matrix.arch }}
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            VCS_REF=${{ github.sha }}
+            BUILD_DATE=${{ steps.meta.outputs.build_date }}
+          cache-from: type=gha,scope=docker-dev-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=docker-dev-${{ matrix.arch }}
+
+      - name: Smoke test hardened container runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="sshdesktop-dev-scan:${{ matrix.arch }}"
+          docker run --rm --entrypoint /usr/bin/sshdesktop-server "$IMAGE" --version | grep -F "sshdesktop ${{ steps.meta.outputs.version }}"
+          RUNTIME_UID="$(docker run --rm --entrypoint /usr/bin/id "$IMAGE" -u)"
+          test "$RUNTIME_UID" = "10001"
+          echo "Verified non-root UID $RUNTIME_UID and CLI --version output."
+
+      - name: Run Trivy container vulnerability scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: sshdesktop-dev-scan:${{ matrix.arch }}
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+
+      - name: Push Docker Hub architecture digest with SBOM and provenance
+        if: steps.creds.outputs.dockerhub_enabled == 'true'
+        id: push_hub
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=docker.io/sshdesktop/sshdesktop,push-by-digest=true,name-canonical=true,push=true
+          provenance: mode=max
+          sbom: true
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            VCS_REF=${{ github.sha }}
+            BUILD_DATE=${{ steps.meta.outputs.build_date }}
+          cache-from: type=gha,scope=docker-dev-${{ matrix.arch }}
+
+      - name: Export pushed Docker Hub digest
+        if: steps.creds.outputs.dockerhub_enabled == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p digests
+          printf '%s\n' "${{ steps.push_hub.outputs.digest }}" > "digests/hub-${{ matrix.arch }}.txt"
+
+      - name: Upload Docker Hub digest artifact
+        if: steps.creds.outputs.dockerhub_enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-dev-digest-${{ matrix.arch }}
+          path: digests/*
+          if-no-files-found: error
+          retention-days: 7
+
+  docker-manifest:
+    name: Docker Hub Dev Multi-Arch Manifest
+    needs:
+      - docker-build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check Docker Hub credentials
+        id: creds
+        shell: bash
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -n "${DOCKERHUB_USERNAME:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ]; then
+            echo "dockerhub_enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "dockerhub_enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Notice: DOCKERHUB_USERNAME / DOCKERHUB_TOKEN secrets are not set; skipping manifest push."
+          fi
+
+      - name: Download Docker Hub digests
+        if: steps.creds.outputs.dockerhub_enabled == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          path: digests
+          pattern: docker-dev-digest-*
+          merge-multiple: true
+
+      - name: Setup Docker Buildx
+        if: steps.creds.outputs.dockerhub_enabled == 'true'
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to Docker Hub
+        if: steps.creds.outputs.dockerhub_enabled == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Publish multi-arch dev manifest to Docker Hub
+        if: steps.creds.outputs.dockerhub_enabled == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO="docker.io/sshdesktop/sshdesktop"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          AMD64_DIGEST="$(tr -d '[:space:]' < digests/hub-amd64.txt)"
+          ARM64_DIGEST="$(tr -d '[:space:]' < digests/hub-arm64.txt)"
+
+          docker buildx imagetools create \
+            -t "${REPO}:dev" \
+            -t "${REPO}:dev-${SHORT_SHA}" \
+            "${REPO}@${AMD64_DIGEST}" \
+            "${REPO}@${ARM64_DIGEST}"
+          docker buildx imagetools inspect "${REPO}:dev"

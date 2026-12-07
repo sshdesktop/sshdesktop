@@ -496,6 +496,7 @@ jobs:
         with:
           context: .
           platforms: ${{ matrix.platform }}
+          pull: true
           load: true
           tags: sshdesktop-scan:${{ matrix.arch }}
           build-args: |

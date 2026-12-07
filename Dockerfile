@@ -45,7 +45,9 @@ LABEL org.opencontainers.image.title="SSH Desktop" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates tini && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates tini && \
+    apt-get clean && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd --gid 10001 --system sshdesktop && \
     useradd --uid 10001 --gid 10001 --system --home-dir /var/lib/sshdesktop --shell /usr/sbin/nologin sshdesktop && \
