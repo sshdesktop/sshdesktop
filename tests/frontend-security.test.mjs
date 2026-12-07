@@ -359,15 +359,16 @@ test('getStoredSession scrubs legacy bearer tokens and expired sessions from sto
   assert.equal(mockLocalStorage.getItem(bridge.AUTH_STORAGE_KEY), null);
 });
 
-test('getProxiedBrowserUrl builds gateway URLs cleanly and preserves special URLs', () => {
+test('getProxiedBrowserUrl builds proxy URLs cleanly and preserves special URLs', () => {
   assert.equal(bridge.getProxiedBrowserUrl('about:blank', 'srv-1'), 'about:blank');
+  assert.equal(bridge.getProxiedBrowserUrl('about:newtab', 'srv-1'), 'about:newtab');
   assert.equal(
     bridge.getProxiedBrowserUrl('http://127.0.0.1:8080/admin?tab=1#top', 'srv 1'),
-    '/api/browser/gateway/srv%201/http/127.0.0.1:8080/admin?tab=1#top',
+    '/api/browser/proxy?url=http%3A%2F%2F127.0.0.1%3A8080%2Fadmin%3Ftab%3D1%23top&connId=srv%201',
   );
   assert.equal(
     bridge.getProxiedBrowserUrl('localhost:3000', 'default'),
-    '/api/browser/gateway/default/http/localhost:3000/',
+    '/api/browser/proxy?url=http%3A%2F%2Flocalhost%3A3000&connId=default',
   );
 });
 

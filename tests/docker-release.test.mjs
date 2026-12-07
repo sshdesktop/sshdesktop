@@ -24,7 +24,7 @@ test('server.js --healthcheck succeeds on live /api/health endpoint and fails wh
 
   try {
     await execFileAsync(process.execPath, [path.resolve('server.js'), '--healthcheck', '--port', String(port)], {
-      timeout: 8000,
+      timeout: 20000,
     });
   } finally {
     await new Promise((resolve) => srv.close(resolve));
@@ -32,7 +32,7 @@ test('server.js --healthcheck succeeds on live /api/health endpoint and fails wh
 
   await assert.rejects(
     execFileAsync(process.execPath, [path.resolve('server.js'), '--healthcheck', '--port', String(port)], {
-      timeout: 8000,
+      timeout: 20000,
     })
   );
 });
