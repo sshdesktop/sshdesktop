@@ -590,7 +590,8 @@ pub async fn terminal_close(
     state: tauri::State<'_, AppState>,
     terminal_id: String,
 ) -> Result<(), String> {
-    if let Some(session) = state.terminals.lock().remove(&terminal_id) {
+    let session_opt = { state.terminals.lock().remove(&terminal_id) };
+    if let Some(session) = session_opt {
         if let Some(ref action_tx) = session.action_tx {
             let _ = action_tx.try_send(TerminalAction::Close);
         }
