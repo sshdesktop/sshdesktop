@@ -47,6 +47,7 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="$(node -p "require('./package.json').version")"
+          echo "pkg_version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}-dev.${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
           echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
           echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
@@ -95,7 +96,7 @@ jobs:
         run: |
           set -euo pipefail
           IMAGE="sshdesktop-dev-scan:${{ matrix.arch }}"
-          docker run --rm --entrypoint /usr/bin/sshdesktop-server "$IMAGE" --version | grep -F "sshdesktop ${{ steps.meta.outputs.version }}"
+          docker run --rm --entrypoint /usr/bin/sshdesktop-server "$IMAGE" --version | grep -F "sshdesktop ${{ steps.meta.outputs.pkg_version }}"
           RUNTIME_UID="$(docker run --rm --entrypoint /usr/bin/id "$IMAGE" -u)"
           test "$RUNTIME_UID" = "10001"
           echo "Verified non-root UID $RUNTIME_UID and CLI --version output."
