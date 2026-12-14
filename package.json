@@ -49,7 +49,7 @@
     "react-dom": "^19.0.0",
     "react-rnd": "^10.4.0",
     "react-router-dom": "^7.1.0",
-    "recharts": "^2.15.0",
+    "recharts": "^3.11.3",
     "ssh2": "^1.17.0",
     "tailwind-merge": "^2.6.0",
     "ws": "^8.22.0",
