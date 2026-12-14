@@ -19,7 +19,7 @@ notify = "6"
 walkdir = "2"
 zip = "2"
 flate2 = "1.0"
-russh = "0.46"
+russh = "0.66"
 russh-keys = "0.46"
 russh-sftp = "4.0"
 tokio = { version = "1", features = ["full"] }
