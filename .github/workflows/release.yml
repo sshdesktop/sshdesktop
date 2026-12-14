@@ -492,7 +492,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build container image for security scan
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: ${{ matrix.platform }}
@@ -527,7 +527,7 @@ jobs:
 
       - name: Push GHCR architecture digest with SBOM and provenance
         id: push_ghcr
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: ${{ matrix.platform }}
@@ -543,7 +543,7 @@ jobs:
       - name: Push Docker Hub architecture digest with SBOM and provenance
         if: steps.creds.outputs.dockerhub_enabled == 'true'
         id: push_hub
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: ${{ matrix.platform }}
