@@ -217,7 +217,7 @@ jobs:
           ls -lh build-output
 
       - name: Upload desktop installers
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sshdesktop-${{ matrix.id }}
           path: build-output/*
@@ -405,7 +405,7 @@ jobs:
           ls -lh "$OUTPUT"
 
       - name: Upload Linux server packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sshdesktop-server-linux-${{ matrix.arch }}
           path: server-output/*
@@ -567,7 +567,7 @@ jobs:
           fi
 
       - name: Upload Docker image digests
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: docker-digest-${{ matrix.arch }}
           path: digests/*

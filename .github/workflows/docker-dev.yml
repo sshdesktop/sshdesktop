@@ -136,7 +136,7 @@ jobs:
 
       - name: Upload Docker Hub digest artifact
         if: steps.creds.outputs.dockerhub_enabled == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: docker-dev-digest-${{ matrix.arch }}
           path: digests/*
